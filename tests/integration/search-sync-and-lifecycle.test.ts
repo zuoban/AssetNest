@@ -4,6 +4,9 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
+import type { UpdateProductInput } from "../../src/server/modules/products/service.js";
+import type { SearchEntityType } from "../../src/server/modules/search/service.js";
+import type { ProductDetail } from "../../src/shared/types.js";
 
 const tempDirs: string[] = [];
 const runtimes: AppRuntime[] = [];
@@ -69,7 +72,7 @@ afterEach(async () => {
 });
 
 describe("Listing search index synchronization & app lifecycle", () => {
-  it("syncs linked active listing search documents when product SPU/names or store metadata are updated", async () => {
+  it("rebuilds only affected search documents on product updates and syncs active listings on store updates", async () => {
     const { runtime } = await bootApp();
     const csrfHeaders = { "x-assetnest-request": "1" };
 
@@ -81,11 +84,38 @@ describe("Listing search index synchronization & app lifecycle", () => {
       payload: {
         spu: "SPU-OLD-LAMP",
         nameZh: "复古折叠台灯",
-        nameEn: "Retro Folding Lamp"
+        nameEn: "Retro Folding Lamp",
+        category: "家用照明",
+        brandModel: "RetroModel",
+        supplierName: "OriginalSupplier",
+        notes: " 旧备注 "
       }
     });
     expect(productRes.statusCode).toBe(201);
     const productId = productRes.json().id as string;
+    const productUrl = `/api/v1/products/${productId}`;
+
+    const boundary = "AssetNestSearchTest";
+    const assetRes = await runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/assets/upload",
+      headers: { ...csrfHeaders, "content-type": `multipart/form-data; boundary=${boundary}` },
+      payload: [
+        `--${boundary}`,
+        'Content-Disposition: form-data; name="productId"',
+        "",
+        productId,
+        `--${boundary}`,
+        'Content-Disposition: form-data; name="file"; filename="reference.txt"',
+        "Content-Type: text/plain",
+        "",
+        "Product reference",
+        `--${boundary}--`,
+        ""
+      ].join("\r\n")
+    });
+    expect(assetRes.statusCode).toBe(201);
+    const assetId = assetRes.json<{ items: Array<{ id: string }> }>().items[0]!.id;
 
     const storeRes = await runtime.app.inject({
       method: "POST",
@@ -137,32 +167,111 @@ describe("Listing search index synchronization & app lifecycle", () => {
     });
     expect(deleteTrashedRes.statusCode).toBe(200);
 
-    // Baseline search finds active listing via old product & store fields
-    const queryListings = async (q: string): Promise<string[]> => {
+    const queryEntities = async (path: string, q: string): Promise<string[]> => {
       const res = await runtime.app.inject({
         method: "GET",
-        url: `/api/v1/listings?q=${encodeURIComponent(q)}`
+        url: `/api/v1/${path}?q=${encodeURIComponent(q)}`
       });
       expect(res.statusCode).toBe(200);
-      return (res.json().items as Array<{ id: string }>).map((item) => item.id);
+      return res.json<{ items: Array<{ id: string }> }>().items.map((item) => item.id);
     };
+    const queryListings = (q: string) => queryEntities("listings", q);
 
     expect(await queryListings("SPU-OLD-LAMP")).toEqual([activeListingId]);
     expect(await queryListings("复古折叠台灯")).toEqual([activeListingId]);
     expect(await queryListings("AlphaStoreOld")).toEqual([activeListingId]);
 
-    // 3. Update product SPU, Chinese name, and English name
-    const updateProductRes = await runtime.app.inject({
-      method: "PATCH",
-      url: `/api/v1/products/${productId}`,
-      headers: csrfHeaders,
-      payload: {
-        spu: "SPU-NEW-LANTERN",
-        nameZh: "极简露营手提灯",
-        nameEn: "Minimalist Camp Lantern"
-      }
-    });
-    expect(updateProductRes.statusCode).toBe(200);
+    const ftsContent = runtime.db.raw.prepare(
+      "SELECT entity_type, entity_id, search_text FROM search_fts ORDER BY entity_type"
+    );
+    // Mark existing documents so even an upsert with identical text is observable.
+    const marker = "2000-01-01T00:00:00.000Z";
+    const updateProductAndCheckSearchWrites = async (
+      payload: UpdateProductInput,
+      rebuilt: SearchEntityType[]
+    ) => {
+      runtime.db.raw.prepare("UPDATE search_documents SET updated_at = ?").run(marker);
+      const res = await runtime.app.inject({
+        method: "PATCH",
+        url: productUrl,
+        headers: csrfHeaders,
+        payload
+      });
+      expect(res.statusCode).toBe(200);
+      const docs = runtime.db.raw
+        .prepare("SELECT entity_type, entity_id, search_text, updated_at FROM search_documents ORDER BY entity_type")
+        .all();
+      expect(docs).toMatchObject([
+        { entity_type: "asset", entity_id: assetId, updated_at: expect.any(String) },
+        { entity_type: "listing", entity_id: activeListingId, updated_at: expect.any(String) },
+        { entity_type: "product", entity_id: productId, updated_at: expect.any(String) }
+      ]);
+      expect(docs.filter((doc) => doc.updated_at !== marker).map((doc) => doc.entity_type))
+        .toEqual(rebuilt);
+      expect(ftsContent.all()).toEqual(docs.map(({ entity_type, entity_id, search_text }) => ({
+        entity_type, entity_id, search_text
+      })));
+      return res.json<ProductDetail>();
+    };
+
+    const costs = { purchasePrice: 12.5, cartonLengthCm: 32, unitsPerCarton: 8 };
+    await updateProductAndCheckSearchWrites(costs, []);
+    const savedProduct = await runtime.app.inject({ method: "GET", url: productUrl });
+    expect(savedProduct.statusCode).toBe(200);
+    expect(savedProduct.json()).toMatchObject(costs);
+
+    await updateProductAndCheckSearchWrites({
+      spu: " SPU-OLD-LAMP ",
+      nameZh: " 复古折叠台灯 ",
+      nameEn: " Retro Folding Lamp ",
+      category: " 家用照明 ",
+      brandModel: " RetroModel ",
+      supplierName: " OriginalSupplier ",
+      notes: " 旧备注 "
+    }, []);
+
+    await updateProductAndCheckSearchWrites({ supplierName: "NewSupplier" }, ["product"]);
+    expect(await queryEntities("products", "NewSupplier")).toEqual([productId]);
+    expect(await queryEntities("products", "OriginalSupplier")).toEqual([]);
+
+    const withNotes = await updateProductAndCheckSearchWrites({ notes: " NewNote " }, ["product"]);
+    expect(withNotes.notes).toBe(" NewNote ");
+    expect(await queryEntities("products", "NewNote")).toEqual([productId]);
+
+    const specs = [{ specKey: "Housing", specValue: "Aluminium" }];
+    const firstSpecs = await updateProductAndCheckSearchWrites({ specs }, ["product"]);
+    const replacedSpecs = await updateProductAndCheckSearchWrites({ specs }, ["product"]);
+    expect(replacedSpecs.specs).toHaveLength(1);
+    expect(replacedSpecs.specs[0]!.id).not.toBe(firstSpecs.specs[0]!.id);
+    expect(await queryEntities("products", "Aluminium")).toEqual([productId]);
+
+    await updateProductAndCheckSearchWrites({ category: "户外照明" }, ["asset", "product"]);
+    for (const [path, id] of [["assets", assetId], ["products", productId]]) {
+      expect(await queryEntities(path, "户外照明")).toEqual([id]);
+      expect(await queryEntities(path, "家用照明")).toEqual([]);
+    }
+    expect(await queryListings("户外照明")).toEqual([]);
+
+    await updateProductAndCheckSearchWrites({ brandModel: "LanternModel" }, ["asset", "product"]);
+    const matchFts = runtime.db.raw.prepare(
+      "SELECT entity_type, entity_id FROM search_fts WHERE search_fts MATCH ? ORDER BY entity_type"
+    );
+    expect(matchFts.all("LanternModel")).toEqual([
+      { entity_type: "asset", entity_id: assetId },
+      { entity_type: "product", entity_id: productId }
+    ]);
+    expect(matchFts.all("RetroModel")).toEqual([]);
+
+    const allSearchTypes: SearchEntityType[] = ["asset", "listing", "product"];
+    await updateProductAndCheckSearchWrites({ spu: "SPU-NEW-LANTERN" }, allSearchTypes);
+    await updateProductAndCheckSearchWrites({ nameZh: "极简露营手提灯" }, allSearchTypes);
+    await updateProductAndCheckSearchWrites({ nameEn: "Minimalist Camp Lantern" }, allSearchTypes);
+    for (const [path, id] of [["assets", assetId], ["products", productId]]) {
+      expect(await queryEntities(path, "SPU-NEW-LANTERN")).toEqual([id]);
+      expect(await queryEntities(path, "极简露营手提灯")).toEqual([id]);
+      expect(await queryEntities(path, "Minimalist Camp Lantern")).toEqual([id]);
+      expect(await queryEntities(path, "SPU-OLD-LAMP")).toEqual([]);
+    }
 
     // Active listing search immediately reflects new product metadata and drops stale tokens
     expect(await queryListings("SPU-NEW-LANTERN")).toEqual([activeListingId]);

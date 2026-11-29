@@ -420,8 +420,14 @@ export function updateProduct(
   try {
     db.transaction(() => {
       const existing = db.raw
-        .prepare("SELECT id, spu FROM products WHERE id = ? AND deleted_at IS NULL")
-        .get(productId) as { id: string; spu: string } | undefined;
+        .prepare(
+          `SELECT spu, name_zh, name_en, category, brand_model, supplier_name, notes
+           FROM products WHERE id = ? AND deleted_at IS NULL`
+        )
+        .get(productId) as Pick<
+          ProductRow,
+          "spu" | "name_zh" | "name_en" | "category" | "brand_model" | "supplier_name" | "notes"
+        > | undefined;
 
       if (!existing) {
         throw new AppError(404, "NOT_FOUND", "商品不存在或已进入回收站");
@@ -448,30 +454,34 @@ export function updateProduct(
         }
       }
 
-      if (input.spu !== undefined) {
-        sets.push("spu = ?");
-        params.push(input.spu.trim());
+      // Each group lists the fields shared with an additional search document type.
+      const listingSearchFields = [
+        ["spu", input.spu?.trim()],
+        ["name_zh", input.nameZh?.trim()],
+        ["name_en", input.nameEn?.trim()]
+      ] as const;
+      const assetSearchFields = [
+        ["category", input.category?.trim()],
+        ["brand_model", input.brandModel?.trim()]
+      ] as const;
+      const productSearchFields = [
+        ["supplier_name", input.supplierName?.trim()],
+        ["notes", input.notes]
+      ] as const;
+
+      for (const [column, value] of [...listingSearchFields, ...assetSearchFields, ...productSearchFields]) {
+        if (value !== undefined) {
+          sets.push(`${column} = ?`);
+          params.push(value);
+        }
       }
-      if (input.nameZh !== undefined) {
-        sets.push("name_zh = ?");
-        params.push(input.nameZh.trim());
-      }
-      if (input.nameEn !== undefined) {
-        sets.push("name_en = ?");
-        params.push(input.nameEn.trim());
-      }
-      if (input.category !== undefined) {
-        sets.push("category = ?");
-        params.push(input.category.trim());
-      }
-      if (input.brandModel !== undefined) {
-        sets.push("brand_model = ?");
-        params.push(input.brandModel.trim());
-      }
-      if (input.supplierName !== undefined) {
-        sets.push("supplier_name = ?");
-        params.push(input.supplierName.trim());
-      }
+
+      const fieldChanged = ([column, value]: readonly [keyof typeof existing, string | undefined]) =>
+        value !== undefined && value !== existing[column];
+      const listingSearchChanged = listingSearchFields.some(fieldChanged);
+      const assetSearchChanged = listingSearchChanged || assetSearchFields.some(fieldChanged);
+      const productSearchChanged =
+        assetSearchChanged || productSearchFields.some(fieldChanged) || input.specs !== undefined;
       if (input.supplierUrl !== undefined) {
         sets.push("supplier_url = ?");
         params.push(input.supplierUrl.trim());
@@ -483,10 +493,6 @@ export function updateProduct(
       if (input.status !== undefined) {
         sets.push("status = ?");
         params.push(input.status);
-      }
-      if (input.notes !== undefined) {
-        sets.push("notes = ?");
-        params.push(input.notes);
       }
       if (input.appearanceConstraints !== undefined) {
         sets.push("appearance_constraints_json = ?");
@@ -518,9 +524,15 @@ export function updateProduct(
         });
       }
 
-      rebuildProductSearchDocument(db, productId);
-      rebuildProductLinkedAssetSearchDocuments(db, productId);
-      rebuildProductLinkedListingSearchDocuments(db, productId);
+      if (productSearchChanged) {
+        rebuildProductSearchDocument(db, productId);
+      }
+      if (assetSearchChanged) {
+        rebuildProductLinkedAssetSearchDocuments(db, productId);
+      }
+      if (listingSearchChanged) {
+        rebuildProductLinkedListingSearchDocuments(db, productId);
+      }
       recordActivity(db, {
         actorUserId,
         action: "product.update",

@@ -6,7 +6,8 @@ export function upsertSearchDocument(
   db: AppDatabase,
   entityType: SearchEntityType,
   entityId: string,
-  searchText: string
+  searchText: string,
+  options?: { insertOnlyFts?: boolean }
 ): void {
   const normalized = searchText.replace(/\s+/g, " ").trim();
   const now = new Date().toISOString();
@@ -21,9 +22,11 @@ export function upsertSearchDocument(
     )
     .run(entityType, entityId, normalized, now);
 
-  db.raw
-    .prepare("DELETE FROM search_fts WHERE entity_type = ? AND entity_id = ?")
-    .run(entityType, entityId);
+  if (!options?.insertOnlyFts) {
+    db.raw
+      .prepare("DELETE FROM search_fts WHERE entity_type = ? AND entity_id = ?")
+      .run(entityType, entityId);
+  }
 
   if (normalized.length > 0) {
     db.raw
@@ -228,7 +231,11 @@ export function rebuildStoreLinkedListingSearchDocuments(db: AppDatabase, storeI
   }
 }
 
-export function rebuildListingSearchDocument(db: AppDatabase, listingId: string): void {
+export function rebuildListingSearchDocument(
+  db: AppDatabase,
+  listingId: string,
+  options?: { insertOnlyFts?: boolean }
+): void {
   const exists = db.raw
     .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'listings'")
     .get() as { ok: number } | undefined;
@@ -308,7 +315,7 @@ export function rebuildListingSearchDocument(db: AppDatabase, listingId: string)
     ...pdpParts
   ];
 
-  upsertSearchDocument(db, "listing", listingId, parts.filter(Boolean).join(" "));
+  upsertSearchDocument(db, "listing", listingId, parts.filter(Boolean).join(" "), options);
 }
 
 function escapeFtsPhrase(term: string): string {

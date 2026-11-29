@@ -93,6 +93,84 @@ describe("SQLite database & migrator", () => {
     }
   });
 
+  it("backfills active listing search once when upgrading from v8 to v9", () => {
+    const dir = makeTempDir();
+    const previousMigrationsDir = path.join(dir, "previous-migrations");
+    fs.mkdirSync(previousMigrationsDir);
+    const migrationsDir = getDefaultMigrationsDir();
+    for (const file of fs.readdirSync(migrationsDir).filter((name) => /^000[1-8]_.*\.sql$/.test(name))) {
+      fs.copyFileSync(path.join(migrationsDir, file), path.join(previousMigrationsDir, file));
+    }
+    const db = openDatabase({ dbPath: path.join(dir, "assetnest.db") });
+
+    try {
+      runMigrations(db, previousMigrationsDir);
+      expect(getCurrentSchemaVersion(db)).toBe(8);
+      db.raw.exec(`
+        INSERT INTO products (id, spu, name_zh, created_at, updated_at)
+        VALUES ('stale', 'OLDSPU', '旧商品', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+        INSERT INTO stores (id, name, platform, market, default_language, created_at, updated_at)
+        VALUES ('store', 'OldStore', 'shopee', 'PH', 'en', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+        INSERT INTO listings (id, product_id, store_id, display_name, language, created_at, updated_at, deleted_at)
+        VALUES
+          ('stale', 'stale', 'store', 'Existing listing', 'en', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL),
+          ('missing', 'stale', 'store', 'Missing listing', 'en', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL),
+          ('trashed', 'stale', 'store', 'Trashed listing', 'en', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+      `);
+      upsertSearchDocument(db, "listing", "stale", "Existing listing en OLDSPU 旧商品 OldStore shopee PH");
+      db.raw.exec(`
+        UPDATE products SET spu = 'CURRENTSPU', name_zh = '新商品' WHERE id = 'stale';
+        UPDATE stores SET name = 'CurrentStore' WHERE id = 'store';
+      `);
+      upsertSearchDocument(db, "product", "stale", "CURRENTSPU 新商品");
+      upsertSearchDocument(db, "asset", "reference", "Asset reference");
+
+      const history = db.raw.prepare("SELECT * FROM schema_migrations WHERE version <= 8 ORDER BY version");
+      const otherDocs = db.raw.prepare("SELECT * FROM search_documents WHERE entity_type <> 'listing' ORDER BY entity_type");
+      const otherFts = db.raw.prepare("SELECT rowid, * FROM search_fts WHERE entity_type <> 'listing' ORDER BY entity_type");
+      const previousHistory = history.all();
+      const previousOtherDocs = otherDocs.all();
+      const previousOtherFts = otherFts.all();
+      const listingDocs = db.raw.prepare(
+        "SELECT entity_id, search_text FROM search_documents WHERE entity_type = 'listing' ORDER BY entity_id"
+      );
+      const listingFts = db.raw.prepare(
+        "SELECT entity_id, search_text FROM search_fts WHERE entity_type = 'listing' ORDER BY entity_id"
+      );
+      const matchListing = db.raw.prepare(
+        "SELECT entity_id FROM search_fts WHERE entity_type = 'listing' AND search_fts MATCH ? ORDER BY entity_id"
+      );
+      expect(listingDocs.all()).toEqual([
+        { entity_id: "stale", search_text: "Existing listing en OLDSPU 旧商品 OldStore shopee PH" }
+      ]);
+      expect(listingFts.all()).toEqual(listingDocs.all());
+      expect(matchListing.all("OLDSPU")).toEqual([{ entity_id: "stale" }]);
+
+      expect(runMigrations(db).map(({ version }) => version)).toEqual([9]);
+      expect(getCurrentSchemaVersion(db)).toBe(9);
+      expect(history.all()).toEqual(previousHistory);
+      const expectedListings = [
+        { entity_id: "missing", search_text: "Missing listing en CURRENTSPU 新商品 CurrentStore shopee PH" },
+        { entity_id: "stale", search_text: "Existing listing en CURRENTSPU 新商品 CurrentStore shopee PH" }
+      ];
+      expect(listingDocs.all()).toEqual(expectedListings);
+      expect(listingFts.all()).toEqual(expectedListings);
+      expect(matchListing.all("OLDSPU")).toEqual([]);
+      expect(matchListing.all("OldStore")).toEqual([]);
+      expect(matchListing.all("CURRENTSPU")).toEqual([{ entity_id: "missing" }, { entity_id: "stale" }]);
+      expect(otherDocs.all()).toEqual(previousOtherDocs);
+      expect(otherFts.all()).toEqual(previousOtherFts);
+
+      const totalChanges = db.raw.prepare("SELECT total_changes() AS writes");
+      const beforeRetry = totalChanges.get();
+      expect(runMigrations(db)).toEqual([]);
+      expect(totalChanges.get()).toEqual(beforeRetry);
+      expect(() => runMigrations(db, previousMigrationsDir)).toThrow(/v9.*v8.*禁止降级启动/);
+    } finally {
+      db.close();
+    }
+  });
+
   it("enables WAL and foreign_keys, applies migrations idempotently, and blocks downgrades", () => {
     const dir = makeTempDir();
     const dbPath = path.join(dir, "assetnest.db");

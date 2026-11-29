@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { rebuildAssetSearchDocument } from "../modules/search/service.js";
+import { rebuildAssetSearchDocument, rebuildListingSearchDocument } from "../modules/search/service.js";
 import type { AppDatabase } from "./database.js";
 
 export interface AppliedMigration {
@@ -76,6 +76,13 @@ export function runMigrations(
           .all() as Array<{ asset_id: string }>;
         for (const { asset_id } of affectedAssets) {
           rebuildAssetSearchDocument(db, asset_id);
+        }
+      } else if (migration.name === "0009_backfill_listing_search.sql") {
+        const activeListings = db.raw
+          .prepare("SELECT id FROM listings WHERE deleted_at IS NULL")
+          .all() as Array<{ id: string }>;
+        for (const { id } of activeListings) {
+          rebuildListingSearchDocument(db, id, { insertOnlyFts: true });
         }
       }
       db.raw
