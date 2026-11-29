@@ -171,6 +171,30 @@ export function retryJob(db: AppDatabase, actorUserId: string, jobId: string): J
   return getJobById(db, jobId);
 }
 
+// Call inside the transaction that marks the job cancelled.
+export function failUnfinishedCancelledJobArtifacts(
+  db: AppDatabase, job: Pick<JobRow, "id" | "type">, now: string
+): void {
+  const reason = "任务已被取消";
+  if (job.type === "backup") {
+    db.raw
+      .prepare(
+        `UPDATE backups
+         SET status = 'failed', last_error = ?
+         WHERE job_id = ? AND status = 'creating'`
+      )
+      .run(reason, job.id);
+  } else if (job.type === "export_zip") {
+    db.raw
+      .prepare(
+        `UPDATE exports
+         SET status = 'failed', last_error = ?, updated_at = ?
+         WHERE job_id = ? AND status IN ('queued', 'running')`
+      )
+      .run(reason, now, job.id);
+  }
+}
+
 export function cancelJob(db: AppDatabase, actorUserId: string, jobId: string): JobRecord {
   const now = new Date().toISOString();
 
@@ -195,24 +219,7 @@ export function cancelJob(db: AppDatabase, actorUserId: string, jobId: string): 
         )
         .run(now, now, jobId);
 
-      const reason = "任务已被取消";
-      if (existing.type === "backup") {
-        db.raw
-          .prepare(
-            `UPDATE backups
-             SET status = 'failed', last_error = ?
-             WHERE job_id = ? AND status = 'creating'`
-          )
-          .run(reason, jobId);
-      } else if (existing.type === "export_zip") {
-        db.raw
-          .prepare(
-            `UPDATE exports
-             SET status = 'failed', last_error = ?, updated_at = ?
-             WHERE job_id = ? AND status IN ('queued', 'running')`
-          )
-          .run(reason, now, jobId);
-      }
+      failUnfinishedCancelledJobArtifacts(db, existing, now);
     } else if (existing.status === "running") {
       db.raw
         .prepare(

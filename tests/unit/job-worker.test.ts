@@ -360,14 +360,18 @@ describe("Persistent JobWorker", () => {
     }
   });
 
-  it.each(["start", "poll"])("finalizes an abandoned cancellation during %s recovery", async (recovery) => {
+  it.each([
+    ["start", "backup"],
+    ["poll", "export_zip"]
+  ] as const)("finalizes an abandoned cancellation during %s recovery (%s)", async (recovery, type) => {
     const db = createTempDb();
-    vi.useFakeTimers({ now: new Date("2026-01-01T00:00:00.000Z") });
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    vi.useFakeTimers({ now: new Date(createdAt) });
     const worker = new JobWorker(db, { pollIntervalMs: 1000 });
     const tick = vi.spyOn(worker, "tick");
     const recover = vi.spyOn(worker, "recoverStaleJobs");
     const handler = vi.fn(async () => ({ completed: true }));
-    worker.registerHandler("search_reindex", handler);
+    worker.registerHandler(type, handler);
 
     try {
       if (recovery === "poll") {
@@ -375,7 +379,39 @@ describe("Persistent JobWorker", () => {
         await vi.advanceTimersByTimeAsync(0);
       }
 
-      const job = enqueueJob(db, { type: "search_reindex", payload: {} });
+      const job = enqueueJob(db, { type, payload: {} });
+      if (type === "backup") {
+        db.raw.prepare(
+          `INSERT INTO backups (id, kind, job_id, file_path, schema_version, created_at)
+           VALUES ('backup', 'metadata', ?, 'backup.zip', 1, ?)`
+        ).run(job.id, createdAt);
+      } else {
+        db.raw.exec(`
+          INSERT INTO products (id, spu, name_zh, created_at, updated_at)
+          VALUES ('product', 'TEST', '测试商品', '${createdAt}', '${createdAt}');
+          INSERT INTO stores (id, name, platform, market, default_language, created_at, updated_at)
+          VALUES ('store', 'Test store', 'shopee', 'PH', 'en', '${createdAt}', '${createdAt}');
+          INSERT INTO listings (id, product_id, store_id, display_name, language, created_at, updated_at)
+          VALUES ('listing', 'product', 'store', 'Test listing', 'en', '${createdAt}', '${createdAt}');
+          INSERT INTO releases (id, listing_id, release_no, release_code, template_id, template_version,
+                                validation_summary_json, immutable_snapshot_json, created_at)
+          VALUES ('release', 'listing', 1, 'TEST-1', 'tpl_shopee_ph_default', 1, '{}', '{}', '${createdAt}');
+        `);
+        db.raw.prepare(
+          `INSERT INTO exports (id, release_id, job_id, status, file_name, created_at, updated_at)
+           VALUES ('export', 'release', ?, 'running', 'export.zip', ?, ?)`
+        ).run(job.id, createdAt, createdAt);
+      }
+      const history = db.raw.prepare(type === "backup"
+        ? "SELECT status, last_error FROM backups WHERE job_id = ?"
+        : "SELECT status, last_error, updated_at FROM exports WHERE job_id = ?");
+      const pending = {
+        status: type === "backup" ? "creating" : "running",
+        last_error: null,
+        ...(type === "export_zip" ? { updated_at: createdAt } : {})
+      };
+      expect(history.get(job.id)).toEqual(pending);
+
       const leaseUntil = new Date(Date.now() + 2000).toISOString();
       db.raw.prepare(
         `UPDATE jobs SET status = 'running', cancel_requested = 1, attempts = 1,
@@ -390,6 +426,7 @@ describe("Persistent JobWorker", () => {
         await vi.advanceTimersByTimeAsync(1000);
         expect(getJobById(db, job.id)).toMatchObject({ status: "running", attempts: 1 });
         expect(getLock.get(job.id)).toEqual({ job_id: job.id });
+        expect(history.get(job.id)).toEqual(pending);
       }
       tick.mockClear();
       recover.mockClear();
@@ -419,9 +456,52 @@ describe("Persistent JobWorker", () => {
       expect(db.raw.prepare("SELECT lease_owner, lease_until FROM jobs WHERE id = ?").get(job.id))
         .toEqual({ lease_owner: null, lease_until: null });
       expect(getLock.get(job.id)).toBeUndefined();
+      expect(history.get(job.id)).toEqual({
+        status: "failed",
+        last_error: "任务已被取消",
+        ...(type === "export_zip" ? { updated_at: now } : {})
+      });
     } finally {
       await worker.stop();
       vi.useRealTimers();
+      db.close();
+    }
+  });
+
+  it("finalizes unfinished backup history when a running job acknowledges user cancellation", async () => {
+    const db = createTempDb();
+    const worker = new JobWorker(db);
+    const { promise: releaseJob, resolve: finishJob } = Promise.withResolvers<void>();
+    worker.registerHandler("backup", async (_payload, ctx) => {
+      await releaseJob;
+      ctx.throwIfCancelled();
+    });
+
+    try {
+      const job = enqueueJob(db, { type: "backup", payload: {} });
+      db.raw.prepare(
+        `INSERT INTO backups (id, kind, job_id, file_path, schema_version, status, last_error, created_at)
+         VALUES ('unfinished', 'metadata', ?, 'backup.zip', 1, 'creating', NULL, ?),
+                ('failed', 'metadata', ?, 'failed.zip', 1, 'failed', '处理器错误', ?)`
+      ).run(job.id, job.createdAt, job.id, job.createdAt);
+      db.raw.prepare(
+        `INSERT INTO users (id, username, display_name, password_hash, role, created_at, updated_at)
+         VALUES ('admin', 'admin', 'Admin', 'hash', 'admin', ?, ?)`
+      ).run(job.createdAt, job.createdAt);
+      const history = db.raw.prepare("SELECT status, last_error FROM backups WHERE id = ?");
+
+      expect(await worker.tick()).toBe(1);
+      expect(cancelJob(db, "admin", job.id)).toMatchObject({ status: "running", cancelRequested: true });
+      expect(history.get("unfinished")).toEqual({ status: "creating", last_error: null });
+      finishJob();
+      await worker.waitForIdle();
+
+      expect(getJobById(db, job.id).status).toBe("cancelled");
+      expect(history.get("unfinished")).toEqual({ status: "failed", last_error: "任务已被取消" });
+      expect(history.get("failed")).toEqual({ status: "failed", last_error: "处理器错误" });
+    } finally {
+      finishJob();
+      await worker.stop();
       db.close();
     }
   });
