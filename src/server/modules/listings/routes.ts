@@ -119,7 +119,8 @@ const syncListingSkusSchema = z.object({
         displayName: z.string().max(200).optional()
       })
     )
-    .max(200)
+    .max(200),
+  expectedRemovedSkuImageIds: z.array(z.string().uuid()).optional()
 });
 
 const replaceAssetSetSchema = z.object({
@@ -268,7 +269,7 @@ export function registerListingRoutes(
   app.put("/api/v1/listings/:id/skus", { preHandler: requireAuth }, async (request) => {
     const { id } = request.params as { id: string };
     const body = syncListingSkusSchema.parse(request.body);
-    return syncListingSkus(db, request.authUser!.id, id, body.items);
+    return syncListingSkus(db, request.authUser!.id, id, body.items, body.expectedRemovedSkuImageIds);
   });
 
   // Listing Asset Sets

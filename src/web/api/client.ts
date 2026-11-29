@@ -1006,11 +1006,12 @@ export const api = {
   },
   syncListingSkus(
     id: string,
-    items: Array<{ skuId: string; channelCode?: string; displayName?: string }>
+    items: Array<{ skuId: string; channelCode?: string; displayName?: string }>,
+    expectedRemovedSkuImageIds?: string[]
   ): Promise<ListingDetail> {
     return requestJson(`/api/v1/listings/${encodeURIComponent(id)}/skus`, {
       method: "PUT",
-      body: JSON.stringify({ items })
+      body: JSON.stringify({ items, expectedRemovedSkuImageIds })
     });
   },
   getListingAssetSets(id: string, options?: ApiRequestOptions): Promise<ListingAssetSetsResponse> {

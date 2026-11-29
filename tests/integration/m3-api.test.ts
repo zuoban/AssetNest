@@ -989,5 +989,84 @@ describe("M3 API integration (Master Images, Versions, Multi-Store Listings, Ass
       )
       .get(referencedAsset.currentVersionId) as { id: string } | undefined;
     expect(fileCheck).toBeDefined();
+
+    // A SKU sync must only cascade image references the caller has confirmed.
+    const listingUrl = `/api/v1/listings/${listingPhShopee.id}`;
+    const keptSkus = phShopeeDetail.skus.slice(1);
+    const keptBindings = keptSkus.map(({ skuId, channelCode, displayName }: typeof phListingSku1) => ({
+      skuId, channelCode, displayName
+    }));
+    const syncBindings = (expectedRemovedSkuImageIds?: string[]) => runtime.app.inject({
+      method: "PUT",
+      url: `${listingUrl}/skus`,
+      headers: authHeaders,
+      payload: { items: keptBindings, expectedRemovedSkuImageIds }
+    });
+    const wasRemovedSkuImage = (item: { listingSkuId: string }) => item.listingSkuId === phListingSku0.id;
+    const staleImageId = skuSet1.json().sets.sku.items.find(wasRemovedSkuImage).id;
+    const currentImageId = skuItems.find(wasRemovedSkuImage).id;
+    expect(staleImageId).not.toBe(currentImageId);
+    const countSyncEvents = () => runtime.db.raw.prepare(
+      "SELECT COUNT(*) AS count FROM activity_events WHERE action = 'listing.skus.sync' AND object_id = ?"
+    ).get(listingPhShopee.id);
+    const eventsBeforeConflict = countSyncEvents();
+
+    for (const expected of [[], [staleImageId], [currentImageId, staleImageId], [currentImageId, currentImageId]]) {
+      const conflict = await syncBindings(expected);
+      expect(conflict.statusCode).toBe(409);
+      expect(conflict.json().error.code).toBe("CONFLICT");
+    }
+    const afterConflict = await runtime.app.inject({ method: "GET", url: listingUrl, headers: authHeaders });
+    expect(afterConflict.json().skus).toEqual(phShopeeDetail.skus);
+    const setsAfterConflict = await runtime.app.inject({
+      method: "GET", url: `${listingUrl}/asset-sets`, headers: authHeaders
+    });
+    expect(setsAfterConflict.json().sets.sku.items).toEqual(skuItems);
+    expect(countSyncEvents()).toEqual(eventsBeforeConflict);
+
+    const updateImages = (
+      items: Array<{ assetVersionId: string; listingSkuId: string }>,
+      expectedItemIds: string[]
+    ) => runtime.app.inject({
+      method: "PUT",
+      url: `${listingUrl}/asset-sets/sku`,
+      headers: authHeaders,
+      payload: { items, expectedItemIds }
+    });
+    const imageIds = skuItems.map(({ id }: { id: string }) => id);
+    const imageInputs = skuItems.map(({ assetVersionId, listingSkuId }: {
+      assetVersionId: string;
+      listingSkuId: string;
+    }) => ({ assetVersionId, listingSkuId }));
+    const reorderedImages = await updateImages([...imageInputs].reverse(), imageIds);
+    expect(reorderedImages.statusCode).toBe(200);
+    const reorderedIds = [...imageIds].reverse();
+    expect(reorderedImages.json().sets.sku.items.map(({ id }: { id: string }) => id)).toEqual(reorderedIds);
+    expect((await updateImages(imageInputs, imageIds)).statusCode).toBe(409);
+
+    const retainedImageEdit = await updateImages([
+      { assetVersionId: carouselAssets[0].currentVersionId, listingSkuId: phListingSku1.id },
+      { assetVersionId: firstAssetV2Id, listingSkuId: phListingSku0.id }
+    ], reorderedIds);
+    expect(retainedImageEdit.statusCode).toBe(200);
+    const [retainedImage] = retainedImageEdit.json().sets.sku.items;
+    const confirmedUnbind = await syncBindings([currentImageId]);
+    expect(confirmedUnbind.statusCode).toBe(200);
+    expect(confirmedUnbind.json().skus.map(({ id }: typeof phListingSku1) => id)).toEqual(
+      keptSkus.map(({ id }: typeof phListingSku1) => id)
+    );
+    expect((await runtime.app.inject({
+      method: "GET", url: `${listingUrl}/asset-sets`, headers: authHeaders
+    })).json().sets.sku.items).toEqual([retainedImage]);
+    expect((await syncBindings([])).statusCode).toBe(200);
+
+    const legacyUnbind = await runtime.app.inject({
+      method: "PUT", url: `${listingUrl}/skus`, headers: authHeaders, payload: { items: [] }
+    });
+    expect(legacyUnbind.statusCode).toBe(200);
+    expect(legacyUnbind.json().skus).toEqual([]);
+    expect((await runtime.app.inject({
+      method: "GET", url: `${listingUrl}/asset-sets`, headers: authHeaders
+    })).json().sets.sku.items).toEqual([]);
   });
 });

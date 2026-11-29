@@ -623,7 +623,8 @@ export function syncListingSkus(
   db: AppDatabase,
   actorUserId: string,
   listingId: string,
-  items: SyncListingSkuItem[]
+  items: SyncListingSkuItem[],
+  expectedRemovedSkuImageIds?: string[]
 ): ListingDetail {
   // Ensure no duplicate skuId in payload
   const seenSkuIds = new Set<string>();
@@ -635,7 +636,7 @@ export function syncListingSkus(
   }
 
   const now = new Date().toISOString();
-  db.transaction(() => {
+  return db.transaction(() => {
     const listing = getListingDetail(db, listingId);
 
     if (items.length > 0) {
@@ -654,12 +655,30 @@ export function syncListingSkus(
       .all(listingId) as Array<{ id: string; sku_id: string }>;
     const existingBySkuId = new Map(existingRows.map((row) => [row.sku_id, row.id]));
 
-    // Delete removed SKUs (preserving IDs of retained SKUs so their SKU image bindings stay intact)
-    const deleteStmt = db.raw.prepare("DELETE FROM listing_skus WHERE id = ?");
-    for (const row of existingRows) {
-      if (!seenSkuIds.has(row.sku_id)) {
-        deleteStmt.run(row.id);
+    const removedRows = existingRows.filter((row) => !seenSkuIds.has(row.sku_id));
+    if (expectedRemovedSkuImageIds !== undefined) {
+      const removedBindingIds = new Set(removedRows.map((row) => row.id));
+      const references = db.raw.prepare(
+        `SELECT asi.id, asi.listing_sku_id
+         FROM listing_skus ls
+         JOIN asset_set_items asi ON asi.listing_sku_id = ls.id
+         WHERE ls.listing_id = ?`
+      ).all(listingId) as Array<{ id: string; listing_sku_id: string }>;
+      const removedReferences = references.filter((row) => removedBindingIds.has(row.listing_sku_id));
+      const expected = new Set(expectedRemovedSkuImageIds);
+      if (
+        expected.size !== expectedRemovedSkuImageIds.length ||
+        expected.size !== removedReferences.length ||
+        removedReferences.some((row) => !expected.has(row.id))
+      ) {
+        throw new AppError(409, "CONFLICT", "本次移除的 SKU 所关联的图片引用已变化，请检查最新图组后重新保存 SKU 映射");
       }
+    }
+
+    // Preserve IDs of retained SKUs so their SKU image bindings stay intact.
+    const deleteStmt = db.raw.prepare("DELETE FROM listing_skus WHERE id = ?");
+    for (const row of removedRows) {
+      deleteStmt.run(row.id);
     }
 
     const updateStmt = db.raw.prepare(
@@ -696,7 +715,6 @@ export function syncListingSkus(
       objectId: listingId,
       details: { skuCount: items.length }
     });
+    return getListingDetail(db, listingId);
   });
-
-  return getListingDetail(db, listingId);
 }

@@ -332,22 +332,33 @@ export function replaceListingAssetSet(
       }
     }
 
-    db.raw.prepare("DELETE FROM asset_set_items WHERE set_id = ?").run(setId);
+    if (kind !== "sku") {
+      db.raw.prepare("DELETE FROM asset_set_items WHERE set_id = ?").run(setId);
+    }
 
     const insertItem = db.raw.prepare(
       `INSERT INTO asset_set_items (id, set_id, asset_version_id, listing_sku_id, position, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`
     );
+    const reusableItems = kind === "sku" ? currentItems : [];
+    const retainedIds = new Set<string>();
+    const moveItem = db.raw.prepare("UPDATE asset_set_items SET position = ? WHERE id = ? AND position <> ?");
     normalizedItems.forEach((item, index) => {
-      insertItem.run(
-        crypto.randomUUID(),
-        setId,
-        item.assetVersionId,
-        kind === "sku" ? item.listingSkuId : null,
-        index,
-        now
+      // Keep the identity of unchanged SKU references even if other images change.
+      const existing = reusableItems.find((row) =>
+        row.listing_sku_id === item.listingSkuId && row.asset_version_id === item.assetVersionId && !retainedIds.has(row.id)
       );
+      if (existing) {
+        retainedIds.add(existing.id);
+        moveItem.run(index, existing.id, index);
+      } else {
+        insertItem.run(crypto.randomUUID(), setId, item.assetVersionId, item.listingSkuId, index, now);
+      }
     });
+    const deleteItem = db.raw.prepare("DELETE FROM asset_set_items WHERE id = ?");
+    for (const row of reusableItems) {
+      if (!retainedIds.has(row.id)) deleteItem.run(row.id);
+    }
 
     db.raw.prepare("UPDATE asset_sets SET updated_at = ? WHERE id = ?").run(now, setId);
     db.raw

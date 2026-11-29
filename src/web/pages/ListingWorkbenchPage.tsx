@@ -949,25 +949,27 @@ function ListingWorkbench({ id }: { id?: string }) {
       }] : [];
     });
     const selected = new Set(items.map((item) => item.skuId));
-    const unbinding = (currentListing: ListingDetail, sets: ListingAssetSetsResponse) => {
-      const pictured = new Set(sets.sets.sku.items.map((item) => item.listingSkuId));
-      return currentListing.skus.filter((sku) => !selected.has(sku.skuId) && pictured.has(sku.id));
+    const getRemovedSkuImages = (currentListing: ListingDetail, sets: ListingAssetSetsResponse) => {
+      const removedBindingIds = new Set(
+        currentListing.skus.filter((sku) => !selected.has(sku.skuId)).map((sku) => sku.id)
+      );
+      return sets.sets.sku.items.filter((item) => item.listingSkuId && removedBindingIds.has(item.listingSkuId));
     };
-    const save = async (confirmed: string[] = []) => {
+    const save = async (confirmed = new Set<string>()) => {
       if (writeLock.current) return;
       writeLock.current = true;
       setSavingSkus(true);
       setError(null);
       try {
         const [latestListing, latestSets] = await Promise.all([api.getListing(id), api.getListingAssetSets(id)]);
-        const impacted = unbinding(latestListing, latestSets);
-        if (impacted.some((sku) => !confirmed.includes(sku.id))) {
+        const impacted = getRemovedSkuImages(latestListing, latestSets);
+        if (impacted.some((item) => !confirmed.has(item.id))) {
           setListing(latestListing);
           setAssetSets(latestSets);
           showConfirmation(impacted);
           return;
         }
-        const updated = await api.syncListingSkus(id, items);
+        const updated = await api.syncListingSkus(id, items, impacted.map((item) => item.id));
         setListing(updated);
         setAssetSets(await api.getListingAssetSets(id));
         setSelectedSkuIds((current) => current.filter((skuId) => updated.skus.some((sku) => sku.id === skuId)));
@@ -975,23 +977,38 @@ function ListingWorkbench({ id }: { id?: string }) {
         flashNotice(`已更新当前上架链接的 ${items.length} 个 SKU 映射`);
       } catch (err) {
         setError(err instanceof Error ? err.message : "保存 SKU 映射失败");
+        if (err instanceof ApiClientError && err.status === 409) {
+          setConfirmDialog(null);
+          const [refreshedListing, refreshedSets] = await Promise.allSettled([
+            api.getListing(id), api.getListingAssetSets(id)
+          ]);
+          if (refreshedListing.status === "fulfilled") {
+            const latest = refreshedListing.value;
+            setListing(latest);
+            setSelectedSkuIds((current) => current.filter((skuId) => latest.skus.some((sku) => sku.id === skuId)));
+          }
+          if (refreshedSets.status === "fulfilled") setAssetSets(refreshedSets.value);
+        }
       } finally {
         writeLock.current = false;
         setSavingSkus(false);
       }
     };
-    const showConfirmation = (impacted: ListingDetail["skus"]) => setConfirmDialog({
-      title: "确认移除有图的上架 SKU",
-      description: `以下 ${impacted.length} 个 SKU 将从本链接移除，同时解除 SKU 图引用：${impacted.map((sku) => sku.skuCode).join("、")}。`,
-      confirmLabel: "移除 SKU 并解除图片引用",
-      tone: "warning",
-      onConfirm: async () => {
-        setConfirmBusy(true);
-        await save(impacted.map((sku) => sku.id));
-        setConfirmBusy(false);
-      }
-    });
-    const impacted = listing && assetSets ? unbinding(listing, assetSets) : [];
+    const showConfirmation = (impacted: AssetSetItemRecord[]) => {
+      const skuCodes = new Set(impacted.map((item) => item.skuCode));
+      setConfirmDialog({
+        title: "确认移除有图的上架 SKU",
+        description: `将移除 ${Array.from(skuCodes).join("、")}，并解除 ${impacted.length} 项 SKU 图引用。`,
+        confirmLabel: "移除 SKU 并解除图片引用",
+        tone: "warning",
+        onConfirm: async () => {
+          setConfirmBusy(true);
+          await save(new Set(impacted.map((item) => item.id)));
+          setConfirmBusy(false);
+        }
+      });
+    };
+    const impacted = listing && assetSets ? getRemovedSkuImages(listing, assetSets) : [];
     if (impacted.length) showConfirmation(impacted);
     else void save();
   };
