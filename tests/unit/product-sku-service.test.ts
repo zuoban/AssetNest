@@ -155,7 +155,7 @@ describe("canonicalizeSkuAttributes", () => {
     );
   });
 
-  it("preserves legacy English collation ordering, Unicode equivalence policy, and own __proto__ keys", () => {
+  it("preserves legacy English collation ordering, keeps distinct Unicode keys, and rejects own __proto__ keys", () => {
     const a = canonicalizeSkuAttributes({ Size: "M", Color: "  ", color: " Red " });
     const b = canonicalizeSkuAttributes({ color: "Red", Size: "M" });
     expect(a.normalized).toEqual({ color: "Red", Size: "M" });
@@ -430,6 +430,65 @@ describe("product and SKU service hardening", () => {
       "NOT_FOUND",
       "不存在或已删除"
     );
+  });
+
+  it("checks legacy SKU combinations regardless of pair order and preserves unchanged historical rows", () => {
+    const { db, actorUserId } = createTestEnv();
+    const product = createProduct(db, actorUserId, { spu: "LEGACY-SKU", nameZh: "历史规格" });
+    const otherProduct = createProduct(db, actorUserId, { spu: "OTHER-SKU", nameZh: "其他商品" });
+    const attributes = { "\u00e9": "Red", "e\u0301": "Blue" };
+    const legacy = createSku(db, actorUserId, product.id, {
+      code: "LEGACY", name: "Legacy", attributes
+    });
+    const legacyCanonical = JSON.stringify([["\u00e9", "red"], ["e\u0301", "blue"]]);
+    expect(legacyCanonical).not.toBe(legacy.attributesCanonical);
+    db.raw.prepare("UPDATE skus SET attributes_canonical = ? WHERE id = ?")
+      .run(legacyCanonical, legacy.id);
+
+    const otherSku = createSku(db, actorUserId, product.id, {
+      code: "SWAPPED", name: "Swapped", attributes: { "\u00e9": "Blue", "e\u0301": "Red" }
+    });
+    const duplicate = { code: "DUPLICATE", name: "Duplicate", attributes };
+    expectAppError(
+      () => createSku(db, actorUserId, product.id, duplicate),
+      409,
+      "CONFLICT",
+      "相同规格组合"
+    );
+    expectAppError(
+      () => updateSku(db, actorUserId, product.id, otherSku.id, { attributes }),
+      409,
+      "CONFLICT",
+      "相同规格组合"
+    );
+    expect(db.raw.prepare("SELECT attributes_canonical FROM skus WHERE id = ?").get(otherSku.id))
+      .toEqual({ attributes_canonical: otherSku.attributesCanonical });
+    expectAppError(
+      () => createSku(db, actorUserId, product.id, { ...duplicate, code: legacy.code }),
+      409,
+      "CONFLICT",
+      "全局已存在"
+    );
+    expectAppError(
+      () => updateSku(db, actorUserId, product.id, otherSku.id, {
+        attributes,
+        primaryAssetVersionId: "missing-version"
+      }),
+      404,
+      "NOT_FOUND",
+      "主图素材版本不存在"
+    );
+
+    // Reuse the rejected code on another product, then simulate a pre-existing duplicate group.
+    const existingDuplicate = createSku(db, actorUserId, otherProduct.id, duplicate);
+    db.raw.prepare("UPDATE skus SET product_id = ? WHERE id = ?").run(product.id, existingDuplicate.id);
+    const renamed = updateSku(db, actorUserId, product.id, legacy.id, {
+      name: "RenamedLegacy",
+      attributes
+    });
+    expect(renamed.attributesCanonical).toBe(legacyCanonical);
+    expect(renamed.name).toBe("RenamedLegacy");
+    expect(matchProductFtsIds(db, "RenamedLegacy")).toContain(product.id);
   });
 
   it("rejects whitespace-colliding SKU attribute keys over HTTP instead of silently overwriting", async () => {

@@ -166,6 +166,46 @@ function safeJsonParse<T>(raw: string, fallback: T): T {
   }
 }
 
+function skuAttributePairSignature(canonical: string): string | undefined {
+  const pairs = safeJsonParse<unknown>(canonical, null);
+  if (!Array.isArray(pairs)) {
+    return undefined;
+  }
+
+  const serializedPairs: string[] = [];
+  for (const pair of pairs) {
+    if (
+      !Array.isArray(pair) ||
+      pair.length !== 2 ||
+      typeof pair[0] !== "string" ||
+      typeof pair[1] !== "string"
+    ) {
+      return undefined;
+    }
+    serializedPairs.push(JSON.stringify(pair));
+  }
+  return JSON.stringify(serializedPairs.sort());
+}
+
+function ensureUniqueSkuAttributePairs(
+  db: AppDatabase,
+  productId: string,
+  skuId: string,
+  signature: string | undefined
+): void {
+  if (signature === undefined) {
+    return;
+  }
+
+  // Older canonical strings can store the same pairs in a different order.
+  const rows = db.raw
+    .prepare("SELECT attributes_canonical FROM skus WHERE product_id = ? AND id <> ?")
+    .all(productId, skuId) as Array<{ attributes_canonical: string }>;
+  if (rows.some((row) => skuAttributePairSignature(row.attributes_canonical) === signature)) {
+    throw new AppError(409, "CONFLICT", "当前商品下已存在相同规格组合的 SKU");
+  }
+}
+
 function mapProductSummary(row: ProductRow): ProductSummary {
   return {
     id: row.id,
@@ -771,6 +811,7 @@ export function createSku(
           now
         );
 
+      ensureUniqueSkuAttributePairs(db, productId, skuId, skuAttributePairSignature(canonical));
       rebuildProductSearchDocument(db, productId);
       recordActivity(db, {
         actorUserId,
@@ -855,6 +896,7 @@ export function updateSku(
       const sets: string[] = ["updated_at = ?"];
       const params: Array<string | null> = [now];
       let productSearchChanged = false;
+      let changedAttributeSignature: string | undefined;
 
       if (nextCode !== undefined) {
         sets.push("code = ?");
@@ -873,8 +915,14 @@ export function updateSku(
       if (input.attributes !== undefined) {
         const { normalized, canonical } = canonicalizeSkuAttributes(input.attributes);
         const nextAttributesJson = JSON.stringify(normalized);
-        sets.push("attributes_json = ?", "attributes_canonical = ?");
-        params.push(nextAttributesJson, canonical);
+        sets.push("attributes_json = ?");
+        params.push(nextAttributesJson);
+        const nextSignature = skuAttributePairSignature(canonical);
+        if (nextSignature !== skuAttributePairSignature(existing.attributes_canonical)) {
+          sets.push("attributes_canonical = ?");
+          params.push(canonical);
+          changedAttributeSignature = nextSignature;
+        }
         if (nextAttributesJson !== existing.attributes_json) {
           productSearchChanged = true;
         }
@@ -896,6 +944,7 @@ export function updateSku(
         .prepare(`UPDATE skus SET ${sets.join(", ")} WHERE id = ? AND product_id = ?`)
         .run(...params, skuId, productId);
 
+      ensureUniqueSkuAttributePairs(db, productId, skuId, changedAttributeSignature);
       if (productSearchChanged) {
         rebuildProductSearchDocument(db, productId);
       }
