@@ -263,7 +263,7 @@ function verifySqliteIntegrity(db: DatabaseSync): void {
   }
 }
 
-function verifyStagedSqliteDatabase(stagedDbPath: string): void {
+function verifyStagedSqliteDatabase(stagedDbPath: string, kind: BackupKind, allowPostSnapshotFiles: boolean) {
   let probe: DatabaseSync | null = null;
   try {
     probe = new DatabaseSync(stagedDbPath, { readOnly: true });
@@ -295,6 +295,12 @@ function verifyStagedSqliteDatabase(stagedDbPath: string): void {
         );
       }
     }
+
+    const snapshotFiles = kind === "full"
+      ? probe.prepare(`SELECT id, storage_id, object_key, sha256, size_bytes, state FROM files
+                       ${allowPostSnapshotFiles ? "" : "WHERE state = 'ready'"}`).all()
+      : [];
+    return new Map(snapshotFiles.map((row) => [row.id as string, row]));
   } catch (err) {
     if (err instanceof AppError) throw err;
     throw new AppError(
@@ -308,6 +314,45 @@ function verifyStagedSqliteDatabase(stagedDbPath: string): void {
     } catch {
       // ignore
     }
+  }
+}
+
+function remapStagedFileStorage(db: AppDatabase, mapping: ReadonlyMap<string, string>): void {
+  const moves = Array.from(mapping).filter(([sourceId, targetId]) => sourceId !== targetId);
+  if (moves.length === 0) return;
+
+  const reservedIds = new Set([...mapping.keys(), ...mapping.values()]);
+  const hasFiles = db.raw.prepare("SELECT 1 FROM files WHERE storage_id = ? LIMIT 1");
+  const update = db.raw.prepare("UPDATE files SET storage_id = ? WHERE storage_id = ?");
+
+  // Temporary IDs and targets first introduced by bootstrap have no parent row yet.
+  db.raw.exec("PRAGMA foreign_keys = OFF;");
+  try {
+    db.transaction(() => {
+      const finalMoves = moves.map(([sourceId, targetId]) => {
+        let temporaryId: string;
+        do {
+          temporaryId = `restore:${crypto.randomUUID()}`;
+        } while (reservedIds.has(temporaryId) || hasFiles.get(temporaryId));
+        reservedIds.add(temporaryId);
+        update.run(temporaryId, sourceId);
+        return { temporaryId, targetId };
+      });
+
+      for (const { temporaryId, targetId } of finalMoves) {
+        try {
+          update.run(targetId, temporaryId);
+        } catch (err) {
+          // SQLITE_CONSTRAINT_UNIQUE
+          if (err instanceof Error && "errcode" in err && err.errcode === 2067) {
+            throw new AppError(409, "CONFLICT", `映射到目标存储空间 "${targetId}" 后违反文件唯一约束（storage_id, sha256），已中止恢复`);
+          }
+          throw err;
+        }
+      }
+    });
+  } finally {
+    db.raw.exec("PRAGMA foreign_keys = ON;");
   }
 }
 
@@ -346,6 +391,19 @@ export async function restoreFromBackupZip(
 
   if (!fs.existsSync(zipPath)) {
     throw new AppError(404, "NOT_FOUND", "指定的备份压缩包不存在");
+  }
+
+  const storageMapping = new Map(Object.entries(targetStorageMapping ?? {}));
+  const targetFor = (sourceId: string) => storageMapping.get(sourceId) ?? sourceId;
+  for (const targetId of new Set(storageMapping.values())) {
+    const providers = config.storage.providers;
+    if (!Object.hasOwn(providers, targetId) || !providers[targetId]?.enabled) {
+      throw new AppError(
+        400,
+        "VALIDATION_ERROR",
+        `映射目标存储空间 "${targetId}" 未配置或未启用`
+      );
+    }
   }
 
   const stagingRoot = path.join(
@@ -393,7 +451,9 @@ export async function restoreFromBackupZip(
     if (["-wal", "-shm", "-journal"].some((suffix) => fs.existsSync(`${stagedDbPath}${suffix}`))) {
       throw new AppError(400, "VALIDATION_ERROR", "备份数据库必须是独立的 SQLite 文件，不能包含日志附属文件");
     }
-    verifyStagedSqliteDatabase(stagedDbPath);
+    // v0.2.0 listed ready files from the live database after taking the snapshot.
+    const allowPostSnapshotFiles = manifest.kind === "full" && manifest.appVersion === "0.2.0";
+    const snapshotFiles = verifyStagedSqliteDatabase(stagedDbPath, manifest.kind, allowPostSnapshotFiles);
 
     const verifiedFiles: Array<{
       entry: BackupManifestFileEntry;
@@ -403,8 +463,17 @@ export async function restoreFromBackupZip(
 
     if (manifest.kind === "full") {
       const stagedDbStat = await fsp.stat(stagedDbPath, { bigint: true });
+      const seenFileIds = new Set<string>();
 
       for (const fileEntry of manifest.files) {
+        const { fileId } = fileEntry;
+        const source = snapshotFiles.get(fileId);
+        const duplicate = seenFileIds.has(fileId);
+        seenFileIds.add(fileId);
+        if (allowPostSnapshotFiles && !source && !duplicate && typeof fileId === "string" && fileId.length > 0) {
+          continue;
+        }
+
         const safeZipPath = assertSafeZipEntryPath(fileEntry.zipPath);
         if (!extracted.has(safeZipPath)) {
           throw new AppError(
@@ -432,11 +501,30 @@ export async function restoreFromBackupZip(
           );
         }
 
+        if (
+          duplicate ||
+          source?.state !== "ready" ||
+          source.storage_id !== fileEntry.storageId ||
+          source.object_key !== fileEntry.objectKey ||
+          source.sha256 !== fileEntry.sha256 ||
+          source.size_bytes !== fileEntry.sizeBytes
+        ) {
+          throw new AppError(
+            400,
+            "VALIDATION_ERROR",
+            `备份清单文件 "${fileEntry.fileId}" 与数据库原始文件记录不一致或重复，已中止恢复`
+          );
+        }
         verifiedFiles.push({
           entry: fileEntry,
           stagedPath: stagedFilePath,
-          targetStorageId: targetStorageMapping?.[fileEntry.storageId] ?? fileEntry.storageId
+          targetStorageId: targetFor(fileEntry.storageId)
         });
+      }
+      for (const [fileId, file] of snapshotFiles) {
+        if (file.state === "ready" && !seenFileIds.has(fileId)) {
+          throw new AppError(400, "VALIDATION_ERROR", "完整备份清单缺少数据库中的就绪文件，已中止恢复");
+        }
       }
 
       for (const targetStorageId of new Set(verifiedFiles.map((item) => item.targetStorageId))) {
@@ -507,24 +595,12 @@ export async function restoreFromBackupZip(
           throw new Error("无法将暂存数据库切换到 DELETE 日志模式");
         }
 
-        if (targetStorageMapping && Object.keys(targetStorageMapping).length > 0) {
-          stagedDb.raw.exec("PRAGMA foreign_keys = OFF;");
-          try {
-            stagedDb.transaction(() => {
-              for (const [oldId, newId] of Object.entries(targetStorageMapping)) {
-                if (oldId === newId) continue;
-                stagedDb.raw
-                  .prepare("UPDATE files SET storage_id = ? WHERE storage_id = ?")
-                  .run(newId, oldId);
-              }
-            });
-          } finally {
-            stagedDb.raw.exec("PRAGMA foreign_keys = ON;");
-          }
-        }
-
+        remapStagedFileStorage(stagedDb, storageMapping);
         runMigrations(stagedDb);
         syncSystemBootstrapState(stagedDb, config);
+        if (storageMapping.size > 0 && stagedDb.raw.prepare("PRAGMA foreign_key_check(files);").get()) {
+          throw new AppError(400, "VALIDATION_ERROR", "恢复后的文件记录存在无效的存储空间引用，已中止恢复");
+        }
         reindexed = rebuildAllSearchDocuments(stagedDb);
         verifySqliteIntegrity(stagedDb.raw);
 

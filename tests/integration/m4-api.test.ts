@@ -156,6 +156,7 @@ async function bootApp(options?: {
   s3Server?: TestS3Server;
   maxFileSizeMb?: number;
   startWorker?: boolean;
+  extraLocalStorageIds?: string[];
 }) {
   const dir = makeTempDir();
   const dataDir = path.join(dir, "data");
@@ -175,6 +176,12 @@ async function bootApp(options?: {
       forcePathStyle: true`
     : "";
 
+  const extraStorageBlock = options?.extraLocalStorageIds?.map((id) => `
+    ${id}:
+      type: local
+      root: ./data/storage-${id}
+      enabled: ${id !== "disabled"}`).join("") ?? "";
+
   const uploadsBlock = options?.maxFileSizeMb
     ? `
 uploads:
@@ -188,7 +195,7 @@ storage:
     local:
       type: local
       name: 本地存储
-      root: ./data/storage${s3Block}${uploadsBlock}
+      root: ./data/storage${s3Block}${extraStorageBlock}${uploadsBlock}
 `;
   fs.writeFileSync(configPath, yaml, "utf8");
 
@@ -1272,8 +1279,235 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     expect(verifyProdB.json().items.some((p: { spu: string }) => p.spu === "SPU-RESTORE-99")).toBe(true);
   });
 
+  it("restores v0.2.0 full backups with post-snapshot files without accessing their storage", async () => {
+    const source = await bootApp({ extraLocalStorageIds: ["second"] });
+    const createFullBackup = async () => {
+      const backup = await source.runtime.app.inject({
+        method: "POST", url: "/api/v1/backups", headers: source.authHeaders, payload: { kind: "full" }
+      });
+      expect(backup.statusCode, backup.body).toBe(202);
+      expect((await waitForJob(source.runtime, source.authHeaders, backup.json().job.id)).status).toBe("succeeded");
+      const download = await source.runtime.app.inject({
+        method: "GET", url: `/api/v1/backups/${backup.json().backup.id}/download`, headers: source.authHeaders
+      });
+      expect(download.statusCode).toBe(200);
+      return readZipEntries(download.rawPayload);
+    };
+
+    const coveredBytes = await makePng(10, 20, 30, 32, 32);
+    await uploadAsset(source.runtime, source.authHeaders, { filename: "before-snapshot.png", data: coveredBytes });
+    const snapshot = await createFullBackup();
+    await uploadAsset(source.runtime, source.authHeaders, {
+      filename: "after-snapshot.png", data: await makePng(30, 20, 10, 32, 32), storageId: "second"
+    });
+    const entries = await createFullBackup();
+    const manifest = JSON.parse(entries.get("manifest.json")!.toString("utf8")) as {
+      appVersion: string;
+      database: { zipPath: string };
+      files: Array<{ fileId: string; storageId: string; objectKey: string; zipPath: string }>;
+    };
+    const originalAppVersion = manifest.appVersion;
+    expect(manifest.files).toHaveLength(2);
+    const covered = manifest.files[0]!;
+    const extra = manifest.files[1]!;
+    expect([covered.storageId, extra.storageId]).toEqual(["local", "second"]);
+
+    // v0.2.0 packaged the earlier database snapshot with the later live file listing.
+    const dbPath = manifest.database.zipPath;
+    const snapshotDb = snapshot.get(dbPath)!;
+    const nonReadyPath = path.join(source.dir, "non-ready.sqlite");
+    fs.writeFileSync(nonReadyPath, entries.get(dbPath)!);
+    const nonReadyDb = new DatabaseSync(nonReadyPath);
+    try {
+      nonReadyDb.prepare("UPDATE files SET state = 'staging' WHERE id = ?").run(extra.fileId);
+    } finally {
+      nonReadyDb.close();
+    }
+
+    const target = await bootApp({ extraLocalStorageIds: ["second"] });
+    const restore = async (files: typeof manifest.files, appVersion = "0.2.0", database = snapshotDb) => {
+      const restoreManifest = {
+        ...manifest, appVersion, files, fileCount: files.length,
+        database: { zipPath: dbPath, sha256: sha256Hex(database), sizeBytes: database.length }
+      };
+      const zip = await buildZipBuffer([
+        { name: dbPath, data: database },
+        { name: "manifest.json", data: Buffer.from(JSON.stringify(restoreManifest)) },
+        ...Array.from(new Set(files.map((file) => file.zipPath)),
+          (name) => ({ name, data: entries.get(name)! }))
+      ]);
+      const multipart = buildMultipartPayload([
+        { name: "file", filename: "restore.zip", contentType: "application/zip", data: zip }
+      ]);
+      return target.runtime.app.inject({
+        method: "POST", url: "/api/v1/backups/restore",
+        headers: { ...target.authHeaders, "content-type": multipart.contentType }, payload: multipart.body
+      });
+    };
+
+    const local = target.runtime.storageRegistry.require("local");
+    const second = target.runtime.storageRegistry.require("second");
+    const spies = [vi.spyOn(second, "testConnection"), vi.spyOn(second, "exists"), vi.spyOn(second, "put")];
+    try {
+      const missing = await restore([extra]);
+      expect(missing.statusCode, missing.body).toBe(400);
+      expect(missing.json().error.message).toContain("缺少数据库中的就绪文件");
+      for (const result of [
+        await restore([covered, extra, extra]),
+        await restore([{ ...covered, objectKey: extra.objectKey }, extra]),
+        await restore([covered, extra], originalAppVersion),
+        await restore([covered, extra], "0.2.0", fs.readFileSync(nonReadyPath))
+      ]) {
+        expect(result.statusCode, result.body).toBe(400);
+        expect(result.json().error.message).toContain("与数据库原始文件记录不一致或重复");
+      }
+      expect(await local.exists(covered.objectKey)).toBe(false);
+
+      const restored = await restore([covered, extra]);
+      expect(restored.statusCode, restored.body).toBe(200);
+      expect(restored.json()).toMatchObject({ restoredFileCount: 1, reusedFileCount: 0 });
+      expect(target.runtime.db.raw.prepare("SELECT id FROM files").all()).toEqual([{ id: covered.fileId }]);
+      const { stream } = await local.get(covered.objectKey);
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(chunk);
+      expect(Buffer.concat(chunks)).toEqual(coveredBytes);
+      for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+
+  it.each(["chain", "swap"] as const)("restores full backup objects and file rows with a one-hop %s mapping", async (mode) => {
+    const source = await bootApp({ extraLocalStorageIds: ["second"] });
+    const sharedBytes = await makePng(10, 20, 30, 32, 32);
+    const localAsset = await uploadAsset(source.runtime, source.authHeaders, {
+      filename: "local.png", data: sharedBytes
+    });
+    const secondAsset = await uploadAsset(source.runtime, source.authHeaders, {
+      filename: "second.png", data: sharedBytes, storageId: "second"
+    });
+    const distinctAsset = await uploadAsset(source.runtime, source.authHeaders, {
+      filename: "distinct.png", data: await makePng(30, 20, 10, 32, 32), storageId: "second"
+    });
+    const backup = await source.runtime.app.inject({
+      method: "POST", url: "/api/v1/backups", headers: source.authHeaders, payload: { kind: "full" }
+    });
+    expect(backup.statusCode).toBe(202);
+    expect((await waitForJob(source.runtime, source.authHeaders, backup.json().job.id)).status).toBe("succeeded");
+    const download = await source.runtime.app.inject({
+      method: "GET", url: `/api/v1/backups/${backup.json().backup.id}/download`, headers: source.authHeaders
+    });
+    expect(download.statusCode).toBe(200);
+
+    const target = await bootApp({ extraLocalStorageIds: ["second", "third"] });
+    const restore = (mapping: Record<string, string>) => {
+      const multipart = buildMultipartPayload([
+        { name: "file", filename: "restore.zip", contentType: "application/zip", data: download.rawPayload },
+        { name: "targetStorageMapping", value: JSON.stringify(mapping) }
+      ]);
+      return target.runtime.app.inject({
+        method: "POST", url: "/api/v1/backups/restore",
+        headers: { ...target.authHeaders, "content-type": multipart.contentType }, payload: multipart.body
+      });
+    };
+    const fetchContent = (asset: typeof localAsset, headers: Record<string, string>) => target.runtime.app.inject({
+      method: "GET", url: `/api/v1/assets/${asset.id}/versions/${asset.currentVersionId}/content`, headers
+    });
+
+    if (mode === "chain") {
+      const liveAsset = await uploadAsset(target.runtime, target.authHeaders, {
+        filename: "live.png", data: await makePng(40, 50, 60, 32, 32), storageId: "second"
+      });
+      const put = vi.spyOn(target.runtime.storageRegistry.require("second"), "put");
+      try {
+        const conflict = await restore({ local: "second" });
+        expect(conflict.statusCode).toBe(409);
+        expect(conflict.json().error).toMatchObject({
+          code: "CONFLICT", message: expect.stringContaining("违反文件唯一约束")
+        });
+        expect(put.mock.calls.map(([key]) => key)).toEqual([expect.stringMatching(/^_assetnest_probe\//)]);
+        expect(target.runtime.db.raw.prepare("SELECT id FROM assets WHERE id = ?").get(liveAsset.id))
+          .toEqual({ id: liveAsset.id });
+        const liveContent = await fetchContent(liveAsset, target.authHeaders);
+        expect(liveContent.statusCode).toBe(200);
+        expect(sha256Hex(liveContent.rawPayload)).toBe(liveAsset.sha256);
+      } finally {
+        put.mockRestore();
+      }
+    }
+
+    const secondTarget = mode === "chain" ? "third" : "local";
+    const restored = await restore({ local: "second", second: secondTarget });
+    expect(restored.statusCode, restored.body).toBe(200);
+    expect(restored.json().restoredFileCount).toBe(3);
+    const login = await target.runtime.app.inject({
+      method: "POST", url: "/api/v1/auth/login", headers: { "x-assetnest-request": "1" },
+      payload: { accessCode: "test-access-code" }
+    });
+    expect(login.statusCode).toBe(200);
+    const headers = { cookie: extractCookie(login.headers["set-cookie"]) };
+    const storageByVersion = target.runtime.db.raw.prepare(`
+      SELECT f.storage_id FROM asset_versions v JOIN files f ON f.id = v.file_id WHERE v.id = ?
+    `);
+    for (const [asset, storageId] of [[localAsset, "second"], [secondAsset, secondTarget], [distinctAsset, secondTarget]] as const) {
+      expect(storageByVersion.get(asset.currentVersionId)).toEqual({ storage_id: storageId });
+      const content = await fetchContent(asset, headers);
+      expect(content.statusCode).toBe(200);
+      expect(sha256Hex(content.rawPayload)).toBe(asset.sha256);
+    }
+  });
+
+  it("rejects invalid and unavailable explicit mappings for metadata restores through both entry points", async () => {
+    const { runtime, authHeaders } = await bootApp({ extraLocalStorageIds: ["disabled"] });
+    const liveAsset = await uploadAsset(runtime, authHeaders, {
+      filename: "metadata.png", data: await makePng(10, 20, 30, 32, 32)
+    });
+    const backup = await runtime.app.inject({
+      method: "POST", url: "/api/v1/backups", headers: authHeaders, payload: { kind: "metadata" }
+    });
+    expect(backup.statusCode).toBe(202);
+    expect((await waitForJob(runtime, authHeaders, backup.json().job.id)).status).toBe("succeeded");
+    const backupId = backup.json().backup.id;
+    const download = await runtime.app.inject({
+      method: "GET", url: `/api/v1/backups/${backupId}/download`, headers: authHeaders
+    });
+    expect(download.statusCode).toBe(200);
+
+    for (const [mapping, message] of [
+      [{ local: "missing" }, "missing"],
+      [{ local: "disabled" }, "disabled"],
+      [{ "": "local" }, "ID 不能为空"],
+      [{ local: " " }, "ID 不能为空"],
+      [{ local: 1 }, "number"],
+      [[], "array"]
+    ] as const) {
+      const multipart = buildMultipartPayload([
+        { name: "file", filename: "metadata.zip", contentType: "application/zip", data: download.rawPayload },
+        { name: "targetStorageMapping", value: JSON.stringify(mapping) }
+      ]);
+      for (const response of await Promise.all([
+        runtime.app.inject({
+          method: "POST", url: "/api/v1/backups/restore", headers: authHeaders,
+          payload: { backupId, targetStorageMapping: mapping }
+        }),
+        runtime.app.inject({
+          method: "POST", url: "/api/v1/backups/restore",
+          headers: { ...authHeaders, "content-type": multipart.contentType }, payload: multipart.body
+        })
+      ])) {
+        expect(response.statusCode, response.body).toBe(400);
+        expect(response.json().error).toMatchObject({ code: "VALIDATION_ERROR", message: expect.stringContaining(message) });
+      }
+    }
+    expect(runtime.db.raw.prepare("SELECT id FROM backups WHERE id = ?").get(backupId)).toEqual({ id: backupId });
+    expect(runtime.db.raw.prepare("SELECT storage_id FROM files WHERE sha256 = ?").get(liveAsset.sha256))
+      .toEqual({ storage_id: "local" });
+    expect(runtime.db.raw.prepare("SELECT id FROM activity_events WHERE action = 'backup.restore'").get())
+      .toBeUndefined();
+  });
+
   it.each([
-    "search", "audit", "shared-entry", "aliased-entry"
+    "search", "audit", "shared-entry", "aliased-entry", "manifest-source", "manifest-key"
   ] as const)("keeps live data readable without writing restore objects on %s failure", async (failure) => {
     const source = await bootApp();
     const asset = await uploadAsset(source.runtime, source.authHeaders, {
@@ -1327,6 +1561,10 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       restoreObject.zipPath = zipPath;
       restoreObject.sha256 = manifest.database.sha256;
       restoreObject.sizeBytes = manifest.database.sizeBytes;
+    } else if (failure === "manifest-source") {
+      manifest.files[0].storageId = "other";
+    } else if (failure === "manifest-key") {
+      manifest.files[0].objectKey = "originals/wrong-key";
     }
     entries.set("manifest.json", Buffer.from(JSON.stringify(manifest)));
     const zip = failure === "audit"
@@ -1364,6 +1602,10 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       if (overlapsDb) {
         expect(restore.statusCode).toBe(400);
         expect(restore.json().error.message).toContain("与数据库暂存路径重合");
+        expect(put).not.toHaveBeenCalled();
+      } else if (failure === "manifest-source" || failure === "manifest-key") {
+        expect(restore.statusCode).toBe(400);
+        expect(restore.json().error.message).toContain("与数据库原始文件记录不一致");
         expect(put).not.toHaveBeenCalled();
       } else {
         expect(restore.statusCode).toBe(500);
@@ -1416,6 +1658,10 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
         VALUES ('legacy-admin', 'admin', 'Legacy admin', 'access_code_managed', 'admin', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
         INSERT INTO products (id, spu, name_zh, created_at, updated_at)
         VALUES ('legacy-product', 'LEGACY-SPU', 'legacysearchtoken', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+        INSERT INTO storage_providers (id, name, type, config_ref, created_at, updated_at)
+        VALUES ('legacy-storage', 'Legacy storage', 'local', 'storage.providers.legacy-storage', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+        INSERT INTO files (id, storage_id, object_key, sha256, size_bytes, mime_type, state, created_at, updated_at)
+        VALUES ('legacy-file', 'legacy-storage', 'originals/legacy', 'legacy-hash', 1, 'image/png', 'ready', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
       `);
     } finally {
       legacy.close();
@@ -1453,6 +1699,10 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     });
     const { db } = target.runtime;
     expect(getCurrentSchemaVersion(db)).toBe(currentVersion);
+    expect(db.raw.prepare("SELECT storage_id FROM files WHERE id = 'legacy-file'").get())
+      .toEqual({ storage_id: "legacy-storage" });
+    expect(db.raw.prepare("SELECT enabled, status FROM storage_providers WHERE id = 'legacy-storage'").get())
+      .toEqual({ enabled: 0, status: "missing_config" });
     expect(db.raw.prepare("SELECT purchase_price FROM products WHERE id = 'legacy-product'").get())
       .toEqual({ purchase_price: null });
     expect(db.raw.prepare("SELECT entity_id FROM search_fts WHERE search_fts MATCH 'legacysearchtoken'").all())

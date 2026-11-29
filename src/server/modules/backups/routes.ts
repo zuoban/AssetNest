@@ -18,9 +18,15 @@ const createBackupSchema = z.object({
   kind: z.enum(["metadata", "full"]).default("metadata")
 });
 
+const storageIdSchema = z.string().refine((id) => id.trim().length > 0, "存储空间 ID 不能为空");
+const targetStorageMappingSchema = z.record(
+  storageIdSchema.refine((id) => id !== "__proto__", "无效的来源存储空间 ID"),
+  storageIdSchema
+);
+
 const restoreByIdSchema = z.object({
   backupId: z.string().trim().min(1),
-  targetStorageMapping: z.record(z.string(), z.string()).optional()
+  targetStorageMapping: targetStorageMappingSchema.optional()
 });
 
 export function registerBackupRoutes(
@@ -67,7 +73,20 @@ export function registerBackupRoutes(
       try {
         const parts = request.parts();
         for await (const part of parts) {
-          if (part.type === "file") {
+          if (part.fieldname === "targetStorageMapping") {
+            if (part.type !== "field" || part.valueTruncated) {
+              throw new AppError(400, "VALIDATION_ERROR", "targetStorageMapping 必须是完整的 JSON 字段");
+            }
+            let parsed: unknown = part.value;
+            if (typeof part.value === "string" && part.mimetype !== "application/json") {
+              try {
+                parsed = JSON.parse(part.value);
+              } catch {
+                throw new AppError(400, "VALIDATION_ERROR", "targetStorageMapping JSON 格式无效");
+              }
+            }
+            targetStorageMapping = targetStorageMappingSchema.parse(parsed);
+          } else if (part.type === "file") {
             if (receivedFile) {
               part.file.resume();
               continue;
@@ -76,15 +95,6 @@ export function registerBackupRoutes(
             await pipeline(part.file, fs.createWriteStream(tempZipPath));
             if (part.file.truncated) {
               throw new AppError(413, "PAYLOAD_TOO_LARGE", "上传的备份文件超出最大限制");
-            }
-          } else if (part.fieldname === "targetStorageMapping" && typeof part.value === "string") {
-            try {
-              const parsed = JSON.parse(part.value) as unknown;
-              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                targetStorageMapping = parsed as Record<string, string>;
-              }
-            } catch {
-              throw new AppError(400, "VALIDATION_ERROR", "targetStorageMapping JSON 格式无效");
             }
           }
         }
