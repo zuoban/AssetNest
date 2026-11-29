@@ -2,8 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import sharp from "sharp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
 
@@ -155,6 +156,86 @@ afterEach(async () => {
 });
 
 describe("M3 API integration (Master Images, Versions, Multi-Store Listings, Asset Sets, Multilingual PDP)", () => {
+  it("preserves dictionary defaults on upsert and omitted fields on patch", async () => {
+    const { runtime, authHeaders } = await bootAuthedApp();
+    await runtime.worker.stop();
+    const url = "/api/v1/dictionaries";
+    const item = { category: "platform", code: "temu", label: "Temu" };
+    const upsert = async (payload: typeof item & { isActive?: boolean; position?: number }) => {
+      const res = await runtime.app.inject({ method: "POST", url, headers: authHeaders, payload });
+      expect(res.statusCode).toBe(201);
+      return res.json();
+    };
+    const list = async (activeOnly: boolean) => {
+      const res = await runtime.app.inject({
+        method: "GET",
+        url: `${url}?category=platform&activeOnly=${activeOnly}`,
+        headers: authHeaders
+      });
+      expect(res.statusCode).toBe(200);
+      return res.json().items;
+    };
+
+    const disabled = { ...item, isActive: false, position: 99 };
+    expect(await upsert(disabled)).toEqual(disabled);
+
+    const renamed = { ...item, label: "Temu Online" };
+    expect(await upsert(renamed)).toEqual({ ...disabled, label: renamed.label });
+
+    const newItem = { ...item, code: "amazon", label: "Amazon" };
+    const added = { ...newItem, isActive: true, position: 109 };
+    expect(await upsert(newItem)).toEqual(added);
+
+    const patched = { ...disabled, label: "Temu Marketplace", position: 98 };
+    const transaction = runtime.db.transaction.bind(runtime.db);
+    const transactionSpy = vi.spyOn(runtime.db, "transaction").mockImplementationOnce((fn) => {
+      // Commit a second connection's position change just before PATCH takes the write lock.
+      const otherDb = new DatabaseSync(runtime.db.path);
+      try {
+        otherDb.prepare("UPDATE dictionaries SET position = ? WHERE category = ? AND code = ?")
+          .run(patched.position, item.category, item.code);
+      } finally {
+        otherDb.close();
+      }
+      return transaction(fn);
+    });
+    const patchRes = await runtime.app.inject({
+      method: "PATCH",
+      url: `${url}/${item.category}/${item.code}`,
+      headers: authHeaders,
+      payload: { label: patched.label }
+    }).finally(() => {
+      const transactionCount = transactionSpy.mock.calls.length;
+      transactionSpy.mockRestore();
+      expect(transactionCount).toBe(1);
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json()).toEqual(patched);
+    expect((await list(false)).slice(-2)).toEqual([patched, added]);
+    const activeItems = await list(true);
+    expect(activeItems).toContainEqual(added);
+    expect(activeItems).not.toContainEqual(expect.objectContaining({ code: item.code }));
+
+    const enabled = { ...patched, isActive: true };
+    expect(await upsert({ ...item, label: patched.label, isActive: true })).toEqual(enabled);
+    expect((await list(true)).slice(-2)).toEqual([enabled, added]);
+
+    const auditRows = runtime.db.raw
+      .prepare(
+        `SELECT details_json FROM activity_events
+         WHERE action = 'dictionary.upsert' AND object_type = 'dictionary'
+           AND object_id IN ('platform:temu', 'platform:amazon')
+         ORDER BY rowid`
+      )
+      .all() as { details_json: string }[];
+    expect(auditRows.map((row) => JSON.parse(row.details_json))).toEqual([
+      { ...item, isActive: false },
+      { ...renamed, isActive: false },
+      { ...newItem, isActive: true },
+      { ...item, label: patched.label, isActive: true }
+    ]);
+  });
+
   it("AC-05: locks multi-angle master images to immutable versions, preserves history on new version upload, and enforces unlock reason", async () => {
     const { runtime, cookie, authHeaders } = await bootAuthedApp();
 

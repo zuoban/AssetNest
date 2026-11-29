@@ -76,10 +76,11 @@ export function upsertDictionaryItem(
     throw new AppError(400, "VALIDATION_ERROR", "字典编码与显示名称不能为空");
   }
 
-  db.transaction(() => {
+  return db.transaction(() => {
     const existing = db.raw
-      .prepare("SELECT position FROM dictionaries WHERE category = ? AND code = ?")
-      .get(input.category, code) as { position: number } | undefined;
+      .prepare("SELECT is_active, position FROM dictionaries WHERE category = ? AND code = ?")
+      .get(input.category, code) as Pick<DictionaryRow, "is_active" | "position"> | undefined;
+    const isActive = input.isActive ?? ((existing?.is_active ?? 1) === 1);
 
     let position = input.position;
     if (position === undefined) {
@@ -93,30 +94,28 @@ export function upsertDictionaryItem(
       }
     }
 
-    db.raw
+    const row = db.raw
       .prepare(
         `INSERT INTO dictionaries (category, code, label, is_active, position)
          VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(category, code) DO UPDATE SET
            label = excluded.label,
            is_active = excluded.is_active,
-           position = excluded.position`
+           position = excluded.position
+         RETURNING category, code, label, is_active, position`
       )
-      .run(input.category, code, label, input.isActive === false ? 0 : 1, position);
+      .get(input.category, code, label, isActive ? 1 : 0, position) as unknown as DictionaryRow;
+    const item = mapDictionaryRow(row);
 
     recordActivity(db, {
       actorUserId,
       action: "dictionary.upsert",
       objectType: "dictionary",
       objectId: `${input.category}:${code}`,
-      details: { category: input.category, code, label, isActive: input.isActive !== false }
+      details: { category: input.category, code, label, isActive: item.isActive }
     });
+    return item;
   });
-
-  const row = db.raw
-    .prepare("SELECT category, code, label, is_active, position FROM dictionaries WHERE category = ? AND code = ?")
-    .get(input.category, code) as unknown as DictionaryRow;
-  return mapDictionaryRow(row);
 }
 
 export function updateDictionaryItem(
@@ -126,21 +125,21 @@ export function updateDictionaryItem(
   code: string,
   input: { label?: string; isActive?: boolean; position?: number }
 ): DictionaryRecord {
-  const existing = db.raw
-    .prepare("SELECT category, code, label, is_active, position FROM dictionaries WHERE category = ? AND code = ?")
-    .get(category, code) as unknown as DictionaryRow | undefined;
-  if (!existing) {
-    throw new AppError(404, "NOT_FOUND", "字典项不存在");
-  }
+  return db.transaction(() => {
+    const existing = db.raw
+      .prepare("SELECT category, code, label, is_active, position FROM dictionaries WHERE category = ? AND code = ?")
+      .get(category, code) as unknown as DictionaryRow | undefined;
+    if (!existing) {
+      throw new AppError(404, "NOT_FOUND", "字典项不存在");
+    }
 
-  const nextLabel = input.label !== undefined ? input.label.trim() : existing.label;
-  if (!nextLabel) {
-    throw new AppError(400, "VALIDATION_ERROR", "字典显示名称不能为空");
-  }
-  const nextActive = input.isActive !== undefined ? (input.isActive ? 1 : 0) : existing.is_active;
-  const nextPosition = input.position !== undefined ? input.position : existing.position;
+    const nextLabel = input.label !== undefined ? input.label.trim() : existing.label;
+    if (!nextLabel) {
+      throw new AppError(400, "VALIDATION_ERROR", "字典显示名称不能为空");
+    }
+    const nextActive = input.isActive !== undefined ? (input.isActive ? 1 : 0) : existing.is_active;
+    const nextPosition = input.position !== undefined ? input.position : existing.position;
 
-  db.transaction(() => {
     db.raw
       .prepare(
         "UPDATE dictionaries SET label = ?, is_active = ?, position = ? WHERE category = ? AND code = ?"
@@ -153,13 +152,11 @@ export function updateDictionaryItem(
       objectId: `${category}:${code}`,
       details: { label: nextLabel, isActive: nextActive === 1, position: nextPosition }
     });
+    return mapDictionaryRow({
+      ...existing,
+      label: nextLabel,
+      is_active: nextActive,
+      position: nextPosition
+    });
   });
-
-  return {
-    category,
-    code,
-    label: nextLabel,
-    isActive: nextActive === 1,
-    position: nextPosition
-  };
 }
