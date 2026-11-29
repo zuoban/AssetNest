@@ -428,7 +428,7 @@ export function previewStorageMigration(
        FROM assets a
        JOIN asset_versions av ON av.asset_id = a.id
        WHERE av.file_id IN (${filePlaceholders})
-       ORDER BY a.created_at DESC
+       ORDER BY a.created_at DESC, a.id DESC
        LIMIT 100`
     )
     .all(...fileIds) as Array<{
@@ -453,7 +453,7 @@ export function previewStorageMigration(
        JOIN product_assets pa ON pa.product_id = p.id
        JOIN asset_versions av ON av.asset_id = pa.asset_id
        WHERE av.file_id IN (${filePlaceholders})
-       ORDER BY p.spu ASC
+       ORDER BY p.spu ASC, p.id ASC
        LIMIT 100`
     )
     .all(...fileIds) as Array<{

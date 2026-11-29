@@ -211,6 +211,7 @@ export function StoragePage() {
       return;
     }
     setPreviewing(true);
+    setPreview(null);
     setError(null);
     setNotice(null);
     try {
@@ -477,7 +478,7 @@ export function StoragePage() {
           </div>
         ) : (
           <>
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+            <fieldset disabled={previewing || startingMigration} className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-4">
               <div>
                 <label className="mb-1 block text-xs font-medium text-gray-700">来源存储</label>
                 <select
@@ -564,14 +565,20 @@ export function StoragePage() {
                   </button>
                 </div>
               )}
-            </div>
+            </fieldset>
 
             {scopeMode === "product" && (
               <div>
                 <button
                   type="button"
                   onClick={() => void handlePreviewMigration()}
-                  disabled={previewing || !sourceStorageId || !targetStorageId || !scopeProductId}
+                  disabled={
+                    previewing ||
+                    startingMigration ||
+                    !sourceStorageId ||
+                    !targetStorageId ||
+                    !scopeProductId
+                  }
                   className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
                 >
                   <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />
@@ -627,7 +634,11 @@ export function StoragePage() {
 
                 {preview.affectedProducts.length > 0 && (
                   <div>
-                    <div className="mb-1 font-medium text-gray-700">受影响商品：</div>
+                    <div className="mb-1 font-medium text-gray-700">
+                      {preview.affectedProductCount > preview.affectedProducts.length
+                        ? `受影响商品（共 ${preview.affectedProductCount} 个，仅展示按 SPU 排序前 ${preview.affectedProducts.length} 个）：`
+                        : `受影响商品（${preview.affectedProductCount} 个）：`}
+                    </div>
                     <div className="flex flex-wrap gap-1.5">
                       {preview.affectedProducts.map((p) => (
                         <span
@@ -642,6 +653,27 @@ export function StoragePage() {
                   </div>
                 )}
 
+                {preview.affectedAssets.length > 0 && (
+                  <details className="rounded-lg border border-gray-200 bg-white/80 px-3 py-2">
+                    <summary className="cursor-pointer font-medium text-gray-700">
+                      {preview.affectedAssetCount > preview.affectedAssets.length
+                        ? `受影响素材明细（共 ${preview.affectedAssetCount} 个，仅展示最近 ${preview.affectedAssets.length} 个）`
+                        : `受影响素材明细（共 ${preview.affectedAssetCount} 个）`}
+                    </summary>
+                    <div className="mt-2 flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+                      {preview.affectedAssets.map((a) => (
+                        <span
+                          key={a.id}
+                          className="rounded border border-gray-200 bg-white px-2 py-0.5 text-[11px] text-gray-700"
+                        >
+                          {a.name || a.originalFilename}
+                          {a.deletedAt ? "（回收站）" : ""}
+                        </span>
+                      ))}
+                    </div>
+                  </details>
+                )}
+
                 <div className="flex items-center justify-between pt-1">
                   <span className="text-gray-600">
                     {preview.fileCount === 0
@@ -651,7 +683,7 @@ export function StoragePage() {
                   <button
                     type="button"
                     onClick={() => void handleStartMigration()}
-                    disabled={startingMigration || preview.fileCount === 0}
+                    disabled={startingMigration || previewing || preview.fileCount === 0}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
                   >
                     <Play className="h-3.5 w-3.5" />
