@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   AlertCircle,
@@ -41,6 +41,9 @@ interface ListingReleasePanelProps {
   onFixAsset?: (target: AssetFixTarget) => void;
 }
 
+type ReleaseListState = { status: "loading" | "loaded" } | { status: "error"; message: string };
+const RELEASE_LIST_TIMEOUT_MS = 15_000;
+
 function getAssetFixTarget(issue: ValidationIssue): AssetFixTarget | null {
   const kind = issue.targetKind === "storage" ? issue.details?.assetGroup : issue.targetKind;
   if (kind !== "carousel" && kind !== "detail" && kind !== "sku" && kind !== "video") return null;
@@ -71,7 +74,11 @@ function FixAssetButton({ issue, onFixAsset }: { issue: ValidationIssue; onFixAs
   );
 }
 
-export function ListingReleasePanel({ listing, onFixAsset }: ListingReleasePanelProps) {
+export function ListingReleasePanel(props: ListingReleasePanelProps) {
+  return <ListingReleasePanelContent key={props.listing.id} {...props} />;
+}
+
+function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanelProps) {
   const navigate = useNavigate();
 
   const [templates, setTemplates] = useState<ExportTemplateRecord[]>([]);
@@ -80,20 +87,23 @@ export function ListingReleasePanel({ listing, onFixAsset }: ListingReleasePanel
   const [validating, setValidating] = useState(false);
 
   const [releases, setReleases] = useState<ReleaseSummary[]>([]);
+  const [releaseListState, setReleaseListState] = useState<ReleaseListState>({ status: "loading" });
   const [expandedReleaseId, setExpandedReleaseId] = useState<string | null>(null);
   const [releaseDetailsMap, setReleaseDetailsMap] = useState<Record<string, ReleaseDetail>>({});
 
   const [releaseNote, setReleaseNote] = useState("");
-  const [creatingMode, setCreatingMode] = useState<"formal" | "draft" | null>(null);
-  const [exportingReleaseId, setExportingReleaseId] = useState<string | null>(null);
+  const [creatingMode, setCreatingMode] = useState<"formal" | "draft" | "zip" | null>(null);
+  const [exportingReleaseIds, setExportingReleaseIds] = useState(() => new Set<string>());
   const [restoringReleaseId, setRestoringReleaseId] = useState<string | null>(null);
 
   const [error, setError] = useState<string | null>(null);
+  const [zipError, setZipError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const [validationReq] = useState(() => new LatestRequestController());
   const [releasesReq] = useState(() => new LatestRequestController());
   const [detailReq] = useState(() => new LatestRequestController());
+  const panelSignal = useRef<AbortSignal | null>(null);
 
   const runValidation = useCallback(
     async (templateId?: string, externalSignal?: AbortSignal) => {
@@ -123,17 +133,24 @@ export function ListingReleasePanel({ listing, onFixAsset }: ListingReleasePanel
   );
 
   const loadReleases = useCallback(
-    async (options?: { signal?: AbortSignal; silent?: boolean }) => {
-      const req = releasesReq.next(options?.signal);
+    async (externalSignal?: AbortSignal) => {
+      const req = releasesReq.next(externalSignal);
+      const timeout = AbortSignal.timeout(RELEASE_LIST_TIMEOUT_MS);
+      const signal = AbortSignal.any([req.signal, timeout]);
       try {
-        const res = await api.listListingReleases(listing.id, { signal: req.signal });
+        const res = await api.listListingReleases(listing.id, { signal });
+        signal.throwIfAborted();
         if (!releasesReq.isCurrent(req.id)) return;
         setReleases(res.items);
+        setReleaseListState({ status: "loaded" });
       } catch (err) {
-        if (!releasesReq.isCurrent(req.id) || isAbortError(err)) return;
-        if (!options?.silent) {
-          setError(err instanceof ApiClientError ? err.message : "加载历史 Release 失败");
-        }
+        if (!releasesReq.isCurrent(req.id)) return;
+        const message = timeout.aborted
+          ? "加载历史 Release 超时（15 秒），请重试。"
+          : err instanceof ApiClientError
+            ? `加载历史 Release 失败：${err.message}`
+            : "加载历史 Release 失败，请重试。";
+        setReleaseListState({ status: "error", message });
       } finally {
         releasesReq.finish(req.id);
       }
@@ -143,32 +160,34 @@ export function ListingReleasePanel({ listing, onFixAsset }: ListingReleasePanel
 
   useEffect(() => {
     const controller = new AbortController();
-    setExpandedReleaseId(null);
-    setReleaseDetailsMap({});
+    panelSignal.current = controller.signal;
+    void loadReleases(controller.signal);
+    return () => {
+      panelSignal.current = null;
+      controller.abort();
+      releasesReq.abort();
+      detailReq.abort();
+    };
+  }, [detailReq, loadReleases, releasesReq]);
+
+  useEffect(() => {
+    const controller = new AbortController();
     setValidation(null);
     setValidating(false);
 
     async function init() {
-      const relReq = releasesReq.next(controller.signal);
       let tplRes: { items: ExportTemplateRecord[] };
-      let relRes: { items: ReleaseSummary[] };
       try {
-        [tplRes, relRes] = await Promise.all([
-          api.listExportTemplates(undefined, { signal: controller.signal }),
-          api.listListingReleases(listing.id, { signal: relReq.signal })
-        ]);
+        tplRes = await api.listExportTemplates(undefined, { signal: controller.signal });
       } catch (err) {
         if (!controller.signal.aborted && !isAbortError(err)) {
           setError(err instanceof ApiClientError ? err.message : "加载发布模块失败");
         }
         return;
-      } finally {
-        releasesReq.finish(relReq.id);
       }
 
-      if (controller.signal.aborted || !releasesReq.isCurrent(relReq.id)) return;
+      if (controller.signal.aborted) return;
       setTemplates(tplRes.items);
-      setReleases(relRes.items);
       const preferred =
         tplRes.items.find(
           (t) => t.platform === listing.platform && t.market === listing.market && t.isDefault
@@ -188,10 +207,8 @@ export function ListingReleasePanel({ listing, onFixAsset }: ListingReleasePanel
     return () => {
       controller.abort();
       validationReq.abort();
-      releasesReq.abort();
-      detailReq.abort();
     };
-  }, [detailReq, listing.id, listing.market, listing.platform, releasesReq, runValidation, validationReq]);
+  }, [listing.market, listing.platform, runValidation, validationReq]);
 
   const hasRunningExport = releases.some(
     (rel) => rel.latestExport?.status === "queued" || rel.latestExport?.status === "running"
@@ -199,51 +216,95 @@ export function ListingReleasePanel({ listing, onFixAsset }: ListingReleasePanel
   useEffect(() => {
     if (!hasRunningExport) return;
     return startSafePolling(async (signal) => {
-      if (!releasesReq.isInFlight()) await loadReleases({ signal, silent: true });
+      if (!releasesReq.isInFlight()) await loadReleases(signal);
     }, 1500);
   }, [hasRunningExport, loadReleases, releasesReq]);
 
+  const handleEnqueueExport = async (
+    releaseId: string,
+    releaseCode: string,
+    creation?: { notice: string; signal: AbortSignal }
+  ) => {
+    const signal = creation?.signal ?? panelSignal.current;
+    if (!signal || (signal.aborted && !creation)) return;
+    if (!signal.aborted) {
+      setExportingReleaseIds((prev) => new Set(prev).add(releaseId));
+      setZipError(null);
+      if (!creation) setNotice(null);
+    }
+    try {
+      const { exportRecord, job } = await api.enqueueReleaseExport(releaseId);
+      if (signal.aborted) return;
+      releasesReq.abort();
+      setReleases((prev) => prev.map((rel) => {
+        if (rel.id !== releaseId) return rel;
+        const latest = rel.latestExport;
+        // Match the server's export ordering and keep any progress already observed for this job.
+        if (latest && (
+          latest.id === exportRecord.id ||
+          latest.createdAt > exportRecord.createdAt ||
+          (latest.createdAt === exportRecord.createdAt && latest.id > exportRecord.id)
+        )) return rel;
+        return { ...rel, latestExport: exportRecord };
+      }));
+      const receipt = creation
+        ? `${creation.notice}，已入队生成 ZIP`
+        : `已为 Release ${releaseCode} 入队生成 ZIP`;
+      setNotice(`${receipt}（任务 ${job.id.slice(0, 8)}）`);
+      void loadReleases(signal);
+    } catch (err) {
+      if (signal.aborted) return;
+      const reason = err instanceof ApiClientError ? `：${err.message}` : "";
+      setZipError(`Release ${releaseCode} 的 ZIP 入队失败${reason}。可在该记录中重试。`);
+    } finally {
+      if (!signal.aborted) {
+        setExportingReleaseIds((prev) => {
+          const next = new Set(prev);
+          next.delete(releaseId);
+          return next;
+        });
+      }
+    }
+  };
+
   const handleCreateRelease = async (isDraftPackage: boolean) => {
+    const signal = panelSignal.current;
+    if (!signal || signal.aborted) return;
     setCreatingMode(isDraftPackage ? "draft" : "formal");
     setError(null);
     setNotice(null);
+    let created: ReleaseDetail;
     try {
-      const created = await api.createRelease(listing.id, {
+      created = await api.createRelease(listing.id, {
         templateId: selectedTemplateId || undefined,
         isDraftPackage,
         note: releaseNote
       });
+    } catch (err) {
+      if (!signal.aborted) {
+        setError(err instanceof ApiClientError ? err.message : "创建 Release 失败");
+        setCreatingMode(null);
+      }
+      return;
+    }
+    const receipt = `已创建不可变${isDraftPackage ? "草稿导出包" : "正式 Release"} ${created.releaseCode}`;
+    if (!signal.aborted) {
+      releasesReq.abort();
+      setReleases((prev) => {
+        if (prev.some((rel) => rel.id === created.id)) return prev;
+        return [...prev, created].sort((a, b) => b.releaseNo - a.releaseNo);
+      });
       setReleaseNote("");
       setReleaseDetailsMap((prev) => ({ ...prev, [created.id]: created }));
       setExpandedReleaseId(created.id);
-      await loadReleases();
-      const exp = await api.enqueueReleaseExport(created.id);
-      setNotice(
-        `已创建不可变${isDraftPackage ? "草稿导出包" : "正式 Release"} ${created.releaseCode}，并入队生成 ZIP（任务 ${exp.job.id.slice(0, 8)}）`
-      );
-      await loadReleases();
-    } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "创建 Release 失败");
-    } finally {
-      setCreatingMode(null);
+      setCreatingMode("zip");
+      setNotice(receipt);
     }
-  };
-
-  const handleEnqueueExport = async (releaseId: string, releaseCode: string) => {
-    setExportingReleaseId(releaseId);
-    setError(null);
-    setNotice(null);
-    try {
-      const exp = await api.enqueueReleaseExport(releaseId);
-      setNotice(
-        `已从不可变历史快照 ${releaseCode} 入队重新生成流式 ZIP（任务 ${exp.job.id.slice(0, 8)}）`
-      );
-      await loadReleases();
-    } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "入队生成 ZIP 失败");
-    } finally {
-      setExportingReleaseId(null);
-    }
+    // Finishing the requested export does not depend on the panel staying open.
+    const enqueue = handleEnqueueExport(created.id, created.releaseCode, { notice: receipt, signal });
+    if (!signal.aborted) void loadReleases(signal);
+    await enqueue;
+    if (!signal.aborted) setCreatingMode(null);
   };
 
   const handleToggleDetails = async (releaseId: string) => {
@@ -267,25 +328,35 @@ export function ListingReleasePanel({ listing, onFixAsset }: ListingReleasePanel
   };
 
   const handleRestoreDraft = async (release: ReleaseSummary) => {
+    const signal = panelSignal.current;
+    if (!signal || signal.aborted) return;
     setRestoringReleaseId(release.id);
     setError(null);
     setNotice(null);
     try {
       const newListing = await api.restoreReleaseDraft(release.id);
-      navigate(`/listings/${newListing.id}`);
+      if (!signal.aborted) navigate(`/listings/${newListing.id}`);
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : "从历史 Release 恢复新草稿失败");
+      if (!signal.aborted) {
+        setError(err instanceof ApiClientError ? err.message : "从历史 Release 恢复新草稿失败");
+      }
     } finally {
-      setRestoringReleaseId(null);
+      if (!signal.aborted) setRestoringReleaseId(null);
     }
   };
 
   return (
     <div className="space-y-5">
       {error && (
-        <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
+        <div role="alert" className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
           <AlertCircle className="h-4 w-4 shrink-0" />
           <span>{error}</span>
+        </div>
+      )}
+      {zipError && (
+        <div role="alert" className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span>{zipError}</span>
         </div>
       )}
       {notice && (
@@ -460,7 +531,8 @@ export function ListingReleasePanel({ listing, onFixAsset }: ListingReleasePanel
         <div className="flex items-center justify-between">
           <div>
             <h3 className="text-sm font-semibold text-gray-900">
-              不可变历史 Release 列表（{releases.length}）
+              不可变历史 Release 列表
+              {(releaseListState.status === "loaded" || releases.length > 0) && `（${releases.length}）`}
             </h3>
             <p className="mt-0.5 text-xs text-gray-500">
               Release 一经创建永久不可修改；即使后续改动当前草稿，仍可随时重新流式导出内容一致的历史 ZIP，或恢复为新的独立草稿
@@ -472,20 +544,31 @@ export function ListingReleasePanel({ listing, onFixAsset }: ListingReleasePanel
             className="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs text-gray-600 hover:bg-gray-50"
           >
             <RefreshCw className="h-3 w-3" />
-            刷新
+            {releaseListState.status === "error" ? "重试" : "刷新"}
           </button>
         </div>
 
-        {releases.length === 0 ? (
+        {releaseListState.status === "error" && (
+          <div role="alert" className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{releaseListState.message}</span>
+          </div>
+        )}
+        {releaseListState.status === "loading" && (
+          <div role="status" className="text-xs text-gray-500">正在加载历史 Release…</div>
+        )}
+        {releaseListState.status === "loaded" && releases.length === 0 && (
           <div className="rounded-lg border border-dashed border-gray-200 px-4 py-8 text-center text-xs text-gray-500">
             暂无发布记录。请通过上方预检后创建首个正式 Release 或草稿导出包。
           </div>
-        ) : (
+        )}
+        {releases.length > 0 && (
           <div className="space-y-3">
             {releases.map((rel) => {
               const expanded = expandedReleaseId === rel.id;
               const detail = releaseDetailsMap[rel.id];
               const latestExp = rel.latestExport;
+              const exporting = exportingReleaseIds.has(rel.id);
 
               return (
                 <div
@@ -555,12 +638,12 @@ export function ListingReleasePanel({ listing, onFixAsset }: ListingReleasePanel
 
                       <button
                         type="button"
-                        disabled={exportingReleaseId === rel.id}
+                        disabled={exporting}
                         onClick={() => void handleEnqueueExport(rel.id, rel.releaseCode)}
                         className="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
                       >
                         <Archive className="h-3.5 w-3.5" />
-                        {latestExp ? "重新生成 ZIP" : "生成 ZIP"}
+                        {exporting ? "ZIP 入队中..." : latestExp ? "重新生成 ZIP" : "生成 ZIP"}
                       </button>
 
                       <button
