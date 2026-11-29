@@ -127,6 +127,41 @@ describe("M1 API integration (Products, SKUs, Assets, Deduplication, Search, Sec
     }
   });
 
+  it("breaks ties by product ID across pages ordered by update time", async () => {
+    const { runtime, cookie } = await bootAuthedApp();
+    const ids: string[] = [];
+    for (let index = 1; index <= 4; index++) {
+      const created = await runtime.app.inject({
+        method: "POST",
+        url: "/api/v1/products",
+        headers: { cookie, "x-assetnest-request": "1" },
+        payload: { spu: `SPU-PAGE-${index}`, nameZh: `分页商品 ${index}` }
+      });
+      expect(created.statusCode).toBe(201);
+      ids.push(created.json<{ id: string }>().id);
+    }
+
+    // Make row order run opposite to the ID tie-breaker and give the smallest ID a newer timestamp.
+    ids.sort();
+    const update = runtime.db.raw.prepare("UPDATE products SET rowid = ?, updated_at = ? WHERE id = ?");
+    ids.forEach((id, index) => {
+      update.run(100 + index, index === 0 ? "2026-01-02T00:00:00.000Z" : "2026-01-01T00:00:00.000Z", id);
+    });
+
+    for (const [index, expectedIds] of [[ids[0], ids[3], ids[2]], [ids[1]]].entries()) {
+      const page = index + 1;
+      const result = await runtime.app.inject({
+        method: "GET",
+        url: `/api/v1/products?page=${page}&pageSize=3`,
+        headers: { cookie }
+      });
+      expect(result.statusCode).toBe(200);
+      const body = result.json<{ items: Array<{ id: string }> }>();
+      expect(body).toMatchObject({ total: 4, page, pageSize: 3 });
+      expect(body.items.map(({ id }) => id)).toEqual(expectedIds);
+    }
+  });
+
   it("persists partial product costs and distinguishes zero, omitted and cleared values", async () => {
     const { runtime, config, cookie } = await bootAuthedApp();
     const headers = { cookie, "x-assetnest-request": "1" };

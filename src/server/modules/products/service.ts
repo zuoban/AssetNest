@@ -235,7 +235,7 @@ export function listProducts(
          (SELECT COUNT(*) FROM product_assets pa JOIN assets a ON a.id = pa.asset_id WHERE pa.product_id = p.id AND a.deleted_at IS NULL) AS asset_count
        FROM products p
        WHERE ${whereSql}
-       ORDER BY p.updated_at DESC
+       ORDER BY p.updated_at DESC, p.id DESC
        LIMIT ? OFFSET ?`
     )
     .all(...params, query.pageSize, offset) as unknown as ProductRow[];

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
@@ -17,6 +17,8 @@ import { ProductCostFields } from "../components/ProductCostFields";
 import { parseProductCostDraft, toProductCostDraft } from "../utils/productCosts";
 import { formatDateTime, PRODUCT_STATUS_META } from "../utils/format";
 
+const PRODUCT_PAGE_SIZE = 24;
+
 interface DraftSpecRow {
   specKey: string;
   specValue: string;
@@ -31,8 +33,25 @@ export function ProductsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [query, setQuery] = useState(searchParams.get("q") ?? "");
-  const [statusFilter, setStatusFilter] = useState<ProductStatus | "">("");
+  const urlQuery = searchParams.get("q") ?? "";
+  const createRequested = searchParams.get("action") === "new";
+  const createOnly = createRequested && !searchParams.has("q");
+  const [filters, setFilters] = useState({
+    urlQuery,
+    query: urlQuery,
+    statusFilter: "" as ProductStatus | "",
+    page: 1
+  });
+  // A create-only shortcut keeps the current list context.
+  if (!createOnly && filters.urlQuery !== urlQuery) {
+    setFilters({ ...filters, urlQuery, query: urlQuery, page: 1 });
+  }
+  const { query, statusFilter, page } = filters;
+  const canGoToPreviousPage = !loading && page > 1;
+  const canGoToNextPage = !loading && !error && page * PRODUCT_PAGE_SIZE < total;
+  const firstItem = (page - 1) * PRODUCT_PAGE_SIZE + 1;
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const refresh = () => setRefreshVersion((version) => version + 1);
   const [viewMode, setViewMode] = useState<"grid" | "table">("grid");
 
   const [modalOpen, setModalOpen] = useState(false);
@@ -51,31 +70,44 @@ export function ProductsPage() {
   const [costDraft, setCostDraft] = useState(() => toProductCostDraft());
   const [specs, setSpecs] = useState<DraftSpecRow[]>([{ specKey: "", specValue: "", unit: "" }]);
 
-  const loadProducts = useCallback(async () => {
+  useLayoutEffect(() => {
+    const { query, statusFilter, page } = filters;
+    const controller = new AbortController();
+    const { signal } = controller;
     setLoading(true);
     setError(null);
-    try {
-      const res = await api.listProducts({
-        q: query.trim() || undefined,
-        status: statusFilter || undefined,
-        page: 1,
-        pageSize: 100
-      });
-      setItems(res.items);
-      setTotal(res.total);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "加载商品列表失败");
-    } finally {
-      setLoading(false);
-    }
-  }, [query, statusFilter]);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void loadProducts();
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.listProducts(
+          {
+            q: query.trim() || undefined,
+            status: statusFilter || undefined,
+            page,
+            pageSize: PRODUCT_PAGE_SIZE
+          },
+          { signal }
+        );
+        if (signal.aborted) return;
+        const lastPage = Math.max(1, Math.ceil(res.total / PRODUCT_PAGE_SIZE));
+        if (page > lastPage) {
+          setFilters((current) => current === filters ? { ...current, page: lastPage } : current);
+          return;
+        }
+        setItems(res.items);
+        setTotal(res.total);
+      } catch (err) {
+        if (signal.aborted) return;
+        setError(err instanceof Error ? err.message : "加载商品列表失败");
+      }
+      setLoading(false);
     }, 150);
-    return () => window.clearTimeout(timer);
-  }, [loadProducts]);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [filters, refreshVersion]);
 
   const resetForm = useCallback(() => {
     setSpu("");
@@ -93,17 +125,14 @@ export function ProductsPage() {
   }, []);
 
   useEffect(() => {
-    if (searchParams.has("q")) {
-      setQuery(searchParams.get("q") ?? "");
-    }
-    if (searchParams.get("action") === "new") {
-      resetForm();
-      setModalOpen(true);
-      const nextParams = new URLSearchParams(searchParams);
-      nextParams.delete("action");
-      setSearchParams(nextParams, { replace: true });
-    }
-  }, [searchParams, setSearchParams, resetForm]);
+    if (!createRequested) return;
+    resetForm();
+    setModalOpen(true);
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete("action");
+    if (createOnly && filters.urlQuery) nextParams.set("q", filters.urlQuery);
+    setSearchParams(nextParams, { replace: true });
+  }, [createRequested, createOnly, filters.urlQuery, searchParams, setSearchParams, resetForm]);
 
   useEffect(() => {
     if (!modalOpen || creating) return;
@@ -169,14 +198,16 @@ export function ProductsPage() {
         <div>
           <h1 className="text-lg font-semibold text-gray-900">商品中心</h1>
           <p className="mt-0.5 text-xs text-gray-500">
-            管理商品主数据（SPU）、公共规格参数、SKU 变体与关联素材（共{" "}
-            <span className="font-mono-tabular font-medium text-gray-700">{total}</span> 款）
+            管理商品主数据（SPU）、公共规格参数、SKU 变体与关联素材
+            {!loading && !error && (
+              <>（共 <span className="font-mono-tabular font-medium text-gray-700">{total}</span> 款）</>
+            )}
           </p>
         </div>
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => void loadProducts()}
+            onClick={refresh}
             disabled={loading}
             className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
           >
@@ -203,7 +234,7 @@ export function ProductsPage() {
           <input
             type="text"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => setFilters({ ...filters, query: e.target.value, page: 1 })}
             placeholder="搜索 SPU、中英文商品名、分类、供应商..."
             className="w-full rounded-lg border border-gray-200 bg-gray-50 py-1.5 pr-3 pl-8 text-xs text-gray-900 placeholder:text-gray-400 focus:border-blue-500 focus:bg-white focus:outline-none"
           />
@@ -211,7 +242,7 @@ export function ProductsPage() {
 
         <select
           value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value as ProductStatus | "")}
+          onChange={(e) => setFilters({ ...filters, statusFilter: e.target.value as ProductStatus | "", page: 1 })}
           className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs text-gray-700 focus:border-blue-500 focus:outline-none"
         >
           <option value="">全部状态</option>
@@ -248,14 +279,19 @@ export function ProductsPage() {
         </div>
       </div>
 
-      {error && (
+      {error ? (
         <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
           <AlertCircle className="h-4 w-4 shrink-0" />
-          <span>{error}</span>
+          <span role="alert">{error}</span>
+          <button
+            type="button"
+            onClick={refresh}
+            className="ml-auto shrink-0 rounded-md border border-rose-200 px-2.5 py-1 font-medium hover:bg-rose-100"
+          >
+            重试
+          </button>
         </div>
-      )}
-
-      {loading && items.length === 0 ? (
+      ) : loading ? (
         <div className="rounded-xl border border-gray-200 bg-white py-16 text-center text-xs text-gray-400">
           正在加载商品数据...
         </div>
@@ -416,6 +452,36 @@ export function ProductsPage() {
           </table>
         </div>
       )}
+
+      <nav aria-label="商品分页" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs text-gray-600">
+        <span aria-live="polite">
+          {loading || error ? `第 ${page} 页` : items.length > 0
+            ? `第 ${firstItem}–${firstItem + items.length - 1} 款，共 ${total} 款`
+            : "共 0 款"}
+        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            aria-disabled={!canGoToPreviousPage}
+            onClick={() => {
+              if (canGoToPreviousPage) setFilters({ ...filters, page: page - 1 });
+            }}
+            className="rounded-md border border-gray-200 px-2.5 py-1 hover:bg-gray-50 aria-disabled:opacity-40"
+          >
+            上一页
+          </button>
+          <button
+            type="button"
+            aria-disabled={!canGoToNextPage}
+            onClick={() => {
+              if (canGoToNextPage) setFilters({ ...filters, page: page + 1 });
+            }}
+            className="rounded-md border border-gray-200 px-2.5 py-1 hover:bg-gray-50 aria-disabled:opacity-40"
+          >
+            下一页
+          </button>
+        </div>
+      </nav>
 
       {modalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
