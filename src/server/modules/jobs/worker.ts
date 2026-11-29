@@ -107,15 +107,27 @@ export class JobWorker {
       const rows = (
         includeUnexpired
           ? this.db.raw
-              .prepare("SELECT id, type, cancel_requested FROM jobs WHERE status = 'running'")
+              .prepare("SELECT id, type, cancel_requested, payload_json FROM jobs WHERE status = 'running'")
               .all()
           : this.db.raw
-              .prepare("SELECT id, type, cancel_requested FROM jobs WHERE status = 'running' AND lease_until <= ?")
+              .prepare("SELECT id, type, cancel_requested, payload_json FROM jobs WHERE status = 'running' AND lease_until <= ?")
               .all(now)
-      ) as Array<Pick<JobRow, "id" | "type" | "cancel_requested">>;
+      ) as Array<Pick<JobRow, "id" | "type" | "cancel_requested" | "payload_json">>;
 
       // A locally tracked job can still be running at startup or after a delayed heartbeat.
       const staleJobs = rows.filter(({ id }) => !this.activeJobs.has(id));
+      if (includeUnexpired) {
+        // Older workers could requeue these jobs without resetting their failed artifacts.
+        const legacyQueuedJobs = this.db.raw.prepare(
+          `SELECT id, type, payload_json FROM jobs
+           WHERE status = 'queued' AND type IN ('backup', 'export_zip')
+             AND progress_stage IN ('paused_for_shutdown', 'recovered_after_restart')`
+        ).all() as Array<Pick<JobRow, "id" | "type" | "payload_json">>;
+        for (const job of legacyQueuedJobs) {
+          requeueFailedJobArtifact(this.db, job, now);
+        }
+      }
+
       if (staleJobs.length === 0) {
         return 0;
       }
@@ -152,7 +164,10 @@ export class JobWorker {
             failUnfinishedJobArtifacts(this.db, job, now, JOB_CANCELLED_MESSAGE);
           }
         } else {
-          resetJob.run(now, now, job.id);
+          const { changes } = resetJob.run(now, now, job.id);
+          if (changes > 0) {
+            requeueFailedJobArtifact(this.db, job, now);
+          }
         }
       }
       return staleJobs.length;
@@ -525,6 +540,7 @@ export class JobWorker {
                  WHERE id = ?`
               )
               .run(now, now, job.id);
+            requeueFailedJobArtifact(this.db, job, now);
           }
         });
         return;

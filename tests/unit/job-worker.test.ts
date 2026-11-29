@@ -2,8 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { loadConfig } from "../../src/server/config/loader.js";
 import { openDatabase } from "../../src/server/db/database.js";
 import { runMigrations } from "../../src/server/db/migrator.js";
+import { executeBackupJob } from "../../src/server/modules/backups/service.js";
 import {
   acquireJobLock,
   cancelJob,
@@ -11,6 +13,7 @@ import {
   getJobById
 } from "../../src/server/modules/jobs/service.js";
 import { JobWorker } from "../../src/server/modules/jobs/worker.js";
+import { StorageRegistry } from "../../src/server/storage/registry.js";
 
 const tempDirs: string[] = [];
 
@@ -261,18 +264,35 @@ describe("Persistent JobWorker", () => {
     }
   });
 
-  it("rejects idle waits when stop begins and still drains the active handler", async () => {
+  it("rejects idle waits on stop and requeues failed history after draining the backup handler", async () => {
     const db = createTempDb();
-    vi.useFakeTimers();
+    const dir = tempDirs.at(-1)!;
+    const configPath = path.join(dir, "config.yaml");
+    fs.writeFileSync(configPath, "{}\n");
+    const config = loadConfig({ configPath, cwd: dir, env: { ASSETNEST_DATA_DIR: dir } });
+    const storageRegistry = new StorageRegistry(config);
+    const now = "2026-01-01T00:00:00.000Z";
+    vi.useFakeTimers({ now: new Date(now) });
     const worker = new JobWorker(db);
     const { promise: releaseJob, resolve: finishJob } = Promise.withResolvers<void>();
-    worker.registerHandler("search_reindex", async (_payload, ctx) => {
+    const history = db.raw.prepare("SELECT status, last_error FROM backups WHERE id = 'target'");
+    const failedHistory = vi.fn();
+    worker.registerHandler("backup", async (payload, ctx) => {
       await releaseJob;
-      ctx.throwIfCancelled();
+      try {
+        return await executeBackupJob(db, config, storageRegistry, "test", payload, ctx);
+      } catch (error) {
+        failedHistory(history.get());
+        throw error;
+      }
     });
 
     try {
-      const job = enqueueJob(db, { type: "search_reindex", payload: {} });
+      const job = enqueueJob(db, { type: "backup", payload: { backupId: "target" }, maxAttempts: 1 });
+      db.raw.prepare(
+        `INSERT INTO backups (id, kind, job_id, file_path, schema_version, created_at)
+         VALUES ('target', 'metadata', ?, 'target.zip', 1, ?)`
+      ).run(job.id, now);
       const rejected = vi.fn();
       const waiting = worker.waitForIdle().catch(rejected);
       await vi.advanceTimersByTimeAsync(0);
@@ -286,11 +306,22 @@ describe("Persistent JobWorker", () => {
 
       finishJob();
       await stopped;
+      expect(failedHistory).toHaveBeenCalledExactlyOnceWith({ status: "failed", last_error: "任务已被取消" });
       expect(getJobById(db, job.id)).toMatchObject({
         status: "queued",
-        progressStage: "paused_for_shutdown"
+        progressStage: "paused_for_shutdown",
+        attempts: 0
       });
+      expect(db.raw.prepare("SELECT run_after, lease_owner, lease_until FROM jobs WHERE id = ?").get(job.id))
+        .toEqual({ run_after: now, lease_owner: null, lease_until: null });
+      expect(history.get()).toEqual({ status: "creating", last_error: null });
       expect(vi.getTimerCount()).toBe(0);
+
+      worker.registerHandler("backup", async () => { throw new Error("恢复后提前失败"); });
+      worker.start();
+      await worker.waitForIdle();
+      expect(getJobById(db, job.id)).toMatchObject({ status: "failed", attempts: 1 });
+      expect(history.get()).toEqual({ status: "failed", last_error: "恢复后提前失败" });
     } finally {
       finishJob();
       await worker.stop();
@@ -554,6 +585,128 @@ describe("Persistent JobWorker", () => {
       db.close();
     }
   });
+
+  it.each(["start", "expired lease"])("requeues failed backup history during %s recovery", async (recovery) => {
+    const db = createTempDb();
+    const startedAt = "2026-01-01T00:00:00.000Z";
+    vi.useFakeTimers({ now: new Date(startedAt) });
+    const worker = new JobWorker(db);
+    worker.registerHandler("backup", async () => { throw new Error("恢复后提前失败"); });
+
+    try {
+      const job = enqueueJob(db, { type: "backup", payload: { backupId: "target" }, maxAttempts: 2 });
+      db.raw.prepare(
+        `INSERT INTO backups (id, kind, job_id, file_path, schema_version, status, last_error, created_at)
+         VALUES ('target', 'metadata', ?, 'target.zip', 1, 'failed', '进程中断前失败', ?),
+                ('other', 'metadata', ?, 'other.zip', 1, 'failed', '其他备份失败', ?)`
+      ).run(job.id, startedAt, job.id, startedAt);
+      const history = db.raw.prepare("SELECT status, last_error FROM backups WHERE id = ?");
+      const leaseUntil = "2026-01-01T00:00:01.000Z";
+      db.raw.prepare(
+        `UPDATE jobs SET status = 'running', attempts = 1, lease_owner = 'dead-worker', lease_until = ?
+         WHERE id = ?`
+      ).run(leaseUntil, job.id);
+      expect(worker.recoverStaleJobs(false)).toBe(0);
+      expect(history.get("target")).toEqual({ status: "failed", last_error: "进程中断前失败" });
+
+      if (recovery === "start") {
+        worker.start();
+      } else {
+        vi.setSystemTime(new Date(leaseUntil));
+        expect(worker.recoverStaleJobs(false)).toBe(1);
+      }
+      expect(getJobById(db, job.id)).toMatchObject({
+        status: "queued",
+        progressStage: "recovered_after_restart",
+        attempts: 1
+      });
+      expect(db.raw.prepare("SELECT run_after, lease_owner, lease_until FROM jobs WHERE id = ?").get(job.id))
+        .toEqual({ run_after: new Date().toISOString(), lease_owner: null, lease_until: null });
+      expect(history.get("target")).toEqual({ status: "creating", last_error: null });
+      expect(history.get("other")).toEqual({ status: "failed", last_error: "其他备份失败" });
+
+      await worker.waitForIdle();
+      expect(getJobById(db, job.id)).toMatchObject({ status: "failed", attempts: 2 });
+      expect(history.get("target")).toEqual({ status: "failed", last_error: "恢复后提前失败" });
+    } finally {
+      await worker.stop();
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
+  it.each(["paused_for_shutdown", "recovered_after_restart"])(
+    "repairs a legacy queued backup at %s only on startup",
+    async (stage) => {
+      const db = createTempDb();
+      const now = "2026-01-01T00:00:00.000Z";
+      vi.useFakeTimers({ now: new Date(now) });
+      const worker = new JobWorker(db);
+      const handler = vi.fn(async () => { throw new Error("恢复后提前失败"); });
+      worker.registerHandler("backup", handler);
+      const recover = vi.spyOn(worker, "recoverStaleJobs");
+
+      try {
+        const insertHistory = db.raw.prepare(
+          `INSERT INTO backups (id, kind, job_id, file_path, schema_version, status, last_error, created_at)
+           VALUES (?, 'metadata', ?, ?, 1, 'failed', '旧版失败原因', ?)`
+        );
+        const history = db.raw.prepare("SELECT status, last_error FROM backups WHERE id = ?");
+        const oldFailure = { status: "failed", last_error: "旧版失败原因" };
+        const job = enqueueJob(db, { type: "backup", payload: { backupId: "target" }, progressStage: stage, maxAttempts: 1 });
+        insertHistory.run("target", job.id, "target.zip", now);
+
+        const excluded = [
+          ["ordinary", "queued", "queued"],
+          ["backoff", "queued", "waiting_retry"],
+          ["terminal", "failed", stage]
+        ] as const;
+        for (const [id, status, progressStage] of excluded) {
+          const other = enqueueJob(db, {
+            type: "backup", payload: { backupId: id }, progressStage, runAfter: "2099-01-01T00:00:00.000Z"
+          });
+          db.raw.prepare("UPDATE jobs SET status = ? WHERE id = ?").run(status, other.id);
+          insertHistory.run(id, other.id, `${id}.zip`, now);
+        }
+
+        expect(worker.recoverStaleJobs(false)).toBe(0);
+        expect(history.get("target")).toEqual(oldFailure);
+
+        db.raw.exec(`
+          CREATE TEMP TRIGGER fail_legacy_backup_update AFTER UPDATE ON backups
+          WHEN OLD.id = 'target'
+          BEGIN
+            SELECT RAISE(FAIL, 'legacy backup update failed');
+          END;
+        `);
+        try {
+          expect(() => worker.start()).toThrow("legacy backup update failed");
+          expect(history.get("target")).toEqual(oldFailure);
+          expect(worker.isRunning()).toBe(false);
+        } finally {
+          db.raw.exec("DROP TRIGGER fail_legacy_backup_update");
+        }
+
+        worker.start();
+        expect(recover).toHaveBeenLastCalledWith(true);
+        expect(recover).toHaveLastReturnedWith(0);
+        expect(getJobById(db, job.id)).toEqual(job);
+        expect(history.get("target")).toEqual({ status: "creating", last_error: null });
+
+        await worker.waitForIdle();
+        expect(handler).toHaveBeenCalledTimes(1);
+        expect(getJobById(db, job.id)).toMatchObject({ status: "failed", attempts: 1 });
+        expect(history.get("target")).toEqual({ status: "failed", last_error: "恢复后提前失败" });
+        for (const [id] of excluded) {
+          expect(history.get(id)).toEqual(oldFailure);
+        }
+      } finally {
+        await worker.stop();
+        vi.useRealTimers();
+        db.close();
+      }
+    }
+  );
 
   it("requeues backup history during backoff and finalizes it when the retry fails early", async () => {
     const db = createTempDb();
