@@ -13,22 +13,57 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  publish:
+  source:
+    if: github.repository == 'zuoban/AssetNest'
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      revision: ${{ steps.source.outputs.revision }}
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
     steps:
       - name: Validate release tag
         run: '[[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]'
       - uses: actions/checkout@v4
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
-      - name: Read source revision
+          persist-credentials: false
+      - name: Resolve release commit
         id: source
-        run: echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        run: |
+          revision=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if ! pushed_revision=$(git rev-parse --verify "${GITHUB_SHA}^{commit}") || [[ "$revision" != "$pushed_revision" ]]; then
+              echo 'Release tag no longer points to the pushed commit' >&2
+              exit 1
+            fi
+          fi
+          {
+            echo "tag=$RELEASE_TAG"
+            echo "revision=$revision"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: source
+    uses: ./.github/workflows/verify.yml
+    with:
+      ref: ${{ needs.source.outputs.revision }}
+
+  publish:
+    needs: [source, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ needs.source.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.source.outputs.revision }}
+          persist-credentials: false
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -46,9 +81,9 @@ jobs:
             type=semver,pattern={{version}},value=${{ env.RELEASE_TAG }}
             type=raw,value=latest
           labels: |
-            org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
+            org.opencontainers.image.revision=${{ needs.source.outputs.revision }}
           annotations: |
-            org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
+            org.opencontainers.image.revision=${{ needs.source.outputs.revision }}
       - uses: docker/build-push-action@v6
         with:
           context: .
