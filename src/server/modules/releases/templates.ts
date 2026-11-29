@@ -54,14 +54,26 @@ const extListSchema = z
       .refine((ext) => /^[a-z0-9]+$/.test(ext), "文件扩展名仅允许字母与数字")
   )
   .min(1)
-  .max(30);
+  .max(30)
+  .transform((exts) => Array.from(new Set(exts)));
+
+function isValidPositiveAspectRatio(val: string): boolean {
+  const trimmed = val.trim();
+  if (!/^\d+(\.\d+)?:\d+(\.\d+)?$/.test(trimmed)) return false;
+  const [wStr, hStr] = trimmed.split(":");
+  const w = Number(wStr);
+  const h = Number(hStr);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return false;
+  const ratio = w / h;
+  return Number.isFinite(ratio) && ratio > 0;
+}
 
 const aspectRatioSchema = z
   .string()
   .trim()
   .refine(
-    (val) => val === "" || /^\d+(\.\d+)?:\d+(\.\d+)?$/.test(val),
-    "宽高比格式应为 W:H（如 1:1 或 9:16）或留空"
+    (val) => val === "" || isValidPositiveAspectRatio(val),
+    "宽高比格式应为正数 W:H（如 1:1 或 9:16）或留空"
   );
 
 export const exportTemplateRulesSchema = z.object({
@@ -112,7 +124,10 @@ export const exportTemplateRulesSchema = z.object({
   }),
   pdp: z.object({
     maxTitleCodePoints: z.number().int().min(1).max(2000),
-    requiredFields: z.array(pdpRequiredFieldEnum).max(10)
+    requiredFields: z
+      .array(pdpRequiredFieldEnum)
+      .max(10)
+      .transform((fields) => Array.from(new Set(fields)))
   }),
   naming: z.object({
     carouselPrefix: safePrefixSchema,
@@ -187,13 +202,27 @@ interface TemplateRow {
   updated_at: string;
 }
 
+function normalizeLegacyAspectRatio(rawRatio: unknown): string {
+  return typeof rawRatio === "string" && isValidPositiveAspectRatio(rawRatio)
+    ? rawRatio.trim()
+    : "";
+}
+
 function parseRules(raw: string): ExportTemplateRules {
   try {
     const parsed = JSON.parse(raw) as Partial<ExportTemplateRules>;
+    const mergedCarousel = { ...DEFAULT_TEMPLATE_RULES.carousel, ...(parsed.carousel ?? {}) };
+    const mergedDetail = { ...DEFAULT_TEMPLATE_RULES.detail, ...(parsed.detail ?? {}) };
     const merged: ExportTemplateRules = {
       folders: { ...DEFAULT_TEMPLATE_RULES.folders, ...(parsed.folders ?? {}) },
-      carousel: { ...DEFAULT_TEMPLATE_RULES.carousel, ...(parsed.carousel ?? {}) },
-      detail: { ...DEFAULT_TEMPLATE_RULES.detail, ...(parsed.detail ?? {}) },
+      carousel: {
+        ...mergedCarousel,
+        aspectRatio: normalizeLegacyAspectRatio(mergedCarousel.aspectRatio)
+      },
+      detail: {
+        ...mergedDetail,
+        aspectRatio: normalizeLegacyAspectRatio(mergedDetail.aspectRatio)
+      },
       sku: { ...DEFAULT_TEMPLATE_RULES.sku, ...(parsed.sku ?? {}) },
       video: { ...DEFAULT_TEMPLATE_RULES.video, ...(parsed.video ?? {}) },
       pdp: { ...DEFAULT_TEMPLATE_RULES.pdp, ...(parsed.pdp ?? {}) },
@@ -239,7 +268,7 @@ export function listExportTemplates(
       `SELECT id, name, platform, market, version, is_default, rules_json, created_at, updated_at
        FROM export_templates
        ${where}
-       ORDER BY platform ASC, market ASC, is_default DESC, updated_at DESC`
+       ORDER BY platform ASC, market ASC, is_default DESC, updated_at DESC, id DESC`
     )
     .all(...params) as unknown as TemplateRow[];
   return rows.map(mapTemplateRow);
@@ -274,7 +303,7 @@ export function resolveTemplateForListing(
       `SELECT id, name, platform, market, version, is_default, rules_json, created_at, updated_at
        FROM export_templates
        WHERE platform = ? AND market = ?
-       ORDER BY is_default DESC, updated_at DESC
+       ORDER BY is_default DESC, updated_at DESC, id DESC
        LIMIT 1`
     )
     .get(platform, market) as TemplateRow | undefined;
@@ -287,7 +316,7 @@ export function resolveTemplateForListing(
       `SELECT id, name, platform, market, version, is_default, rules_json, created_at, updated_at
        FROM export_templates
        WHERE platform = ?
-       ORDER BY is_default DESC, updated_at DESC
+       ORDER BY is_default DESC, updated_at DESC, id DESC
        LIMIT 1`
     )
     .get(platform) as TemplateRow | undefined;
@@ -299,7 +328,7 @@ export function resolveTemplateForListing(
     .prepare(
       `SELECT id, name, platform, market, version, is_default, rules_json, created_at, updated_at
        FROM export_templates
-       ORDER BY is_default DESC, created_at ASC
+       ORDER BY is_default DESC, created_at ASC, id ASC
        LIMIT 1`
     )
     .get() as TemplateRow | undefined;
@@ -323,6 +352,12 @@ export function createExportTemplate(
   actorUserId: string,
   input: CreateExportTemplateInput
 ): ExportTemplateRecord {
+  const name = input.name.trim();
+  const platform = input.platform.trim();
+  const market = input.market.trim();
+  if (!name || !platform || !market) {
+    throw new AppError(400, "VALIDATION_ERROR", "模板名称、平台与市场不能为空");
+  }
   const rules = exportTemplateRulesSchema.parse(input.rules);
   const id = `tpl_${crypto.randomUUID().slice(0, 12)}`;
   const now = new Date().toISOString();
@@ -332,9 +367,11 @@ export function createExportTemplate(
     if (isDefault) {
       db.raw
         .prepare(
-          "UPDATE export_templates SET is_default = 0, updated_at = ? WHERE platform = ? AND market = ?"
+          `UPDATE export_templates
+           SET is_default = 0, updated_at = ?
+           WHERE platform = ? AND market = ? AND is_default = 1`
         )
-        .run(now, input.platform, input.market);
+        .run(now, platform, market);
     }
     db.raw
       .prepare(
@@ -344,9 +381,9 @@ export function createExportTemplate(
       )
       .run(
         id,
-        input.name.trim(),
-        input.platform.trim(),
-        input.market.trim(),
+        name,
+        platform,
+        market,
         isDefault ? 1 : 0,
         JSON.stringify(rules),
         now,
@@ -358,7 +395,7 @@ export function createExportTemplate(
       action: "export_template.create",
       objectType: "export_template",
       objectId: id,
-      details: { name: input.name.trim(), platform: input.platform, market: input.market }
+      details: { name, platform, market }
     });
   });
 
@@ -383,6 +420,9 @@ export function updateExportTemplate(
   const nextName = input.name !== undefined ? input.name.trim() : existing.name;
   const nextPlatform = input.platform !== undefined ? input.platform.trim() : existing.platform;
   const nextMarket = input.market !== undefined ? input.market.trim() : existing.market;
+  if (!nextName || !nextPlatform || !nextMarket) {
+    throw new AppError(400, "VALIDATION_ERROR", "模板名称、平台与市场不能为空");
+  }
   const nextIsDefault = input.isDefault !== undefined ? input.isDefault : existing.isDefault;
   const nextRules = input.rules ? exportTemplateRulesSchema.parse(input.rules) : existing.rules;
   const nextVersion = existing.version + 1;
@@ -394,7 +434,7 @@ export function updateExportTemplate(
         .prepare(
           `UPDATE export_templates
            SET is_default = 0, updated_at = ?
-           WHERE platform = ? AND market = ? AND id != ?`
+           WHERE platform = ? AND market = ? AND id != ? AND is_default = 1`
         )
         .run(now, nextPlatform, nextMarket, id);
     }

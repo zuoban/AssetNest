@@ -26,7 +26,12 @@ export function upsertTemplateList(
 ): ExportTemplateRecord[] {
   const normalized = templates.map((item) => {
     if (item.id === saved.id) return saved;
-    if (saved.isDefault && item.platform === saved.platform && item.market === saved.market) {
+    if (
+      saved.isDefault &&
+      item.isDefault &&
+      item.platform === saved.platform &&
+      item.market === saved.market
+    ) {
       return { ...item, isDefault: false, updatedAt: saved.updatedAt };
     }
     return item;

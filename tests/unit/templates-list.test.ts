@@ -80,6 +80,14 @@ describe("upsertTemplateList", () => {
         updatedAt: "2026-11-29T01:00:00.000Z"
       }),
       makeTemplate({
+        id: "t-ph-nondef",
+        name: "Shopee PH Non-Default",
+        platform: "shopee",
+        market: "PH",
+        isDefault: false,
+        updatedAt: "2026-11-29T00:30:00.000Z"
+      }),
+      makeTemplate({
         id: "t-th-def",
         name: "Shopee TH Default",
         platform: "shopee",
@@ -113,6 +121,7 @@ describe("upsertTemplateList", () => {
       { id: "t-amz-us", isDefault: true, updatedAt: "2026-11-29T01:00:00.000Z" },
       { id: "t-ph-new", isDefault: true, updatedAt: "2026-11-29T02:00:00.000Z" },
       { id: "t-ph-old", isDefault: false, updatedAt: "2026-11-29T02:00:00.000Z" },
+      { id: "t-ph-nondef", isDefault: false, updatedAt: "2026-11-29T00:30:00.000Z" },
       { id: "t-th-def", isDefault: true, updatedAt: "2026-11-29T01:00:00.000Z" }
     ]);
   });
@@ -137,5 +146,10 @@ describe("upsertTemplateList", () => {
     expect(result).toHaveLength(2);
     expect(result[0]).toMatchObject({ id: "t-1", name: "New Name", version: 2 });
     expect(result[1]?.id).toBe("t-2");
+
+    // Equal timestamps break ties by id DESC
+    const tiedA = makeTemplate({ id: "t-a", name: "A", updatedAt: "2026-11-29T05:00:00.000Z" });
+    const tiedB = makeTemplate({ id: "t-b", name: "B", updatedAt: "2026-11-29T05:00:00.000Z" });
+    expect(upsertTemplateList([tiedA], tiedB).map((t) => t.id)).toEqual(["t-b", "t-a"]);
   });
 });
