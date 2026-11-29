@@ -2,12 +2,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import sharp from "sharp";
 import yauzl from "yauzl";
 import yazl from "yazl";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/server/config/loader.js";
+import { openDatabase } from "../../src/server/db/database.js";
+import { getCurrentSchemaVersion, getDefaultMigrationsDir, runMigrations } from "../../src/server/db/migrator.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
+import * as activity from "../../src/server/modules/system/activity.js";
 import {
   startTestS3Server,
   type TestS3Server
@@ -1111,6 +1115,15 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     expect(restoreBody.restoredFileCount).toBeGreaterThanOrEqual(2);
     expect(restoreBody.reindexed.products).toBeGreaterThanOrEqual(1);
     expect(restoreBody.reindexed.assets).toBeGreaterThanOrEqual(2);
+    const audit = instB.runtime.db.raw.prepare(
+      "SELECT actor_user_id, details_json FROM activity_events WHERE action = 'backup.restore' AND object_id = ?"
+    ).get(restoreBody.backupId);
+    expect(audit?.actor_user_id).toBe("system-admin");
+    expect(JSON.parse(String(audit?.details_json))).toMatchObject({
+      restoredFileCount: restoreBody.restoredFileCount,
+      reusedFileCount: restoreBody.reusedFileCount,
+      reindexed: restoreBody.reindexed
+    });
 
     // Re-login on Instance B (since restored DB has Instance A's user/session records)
     const loginB = await instB.runtime.app.inject({
@@ -1257,6 +1270,195 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     });
     expect(verifyProdB.statusCode).toBe(200);
     expect(verifyProdB.json().items.some((p: { spu: string }) => p.spu === "SPU-RESTORE-99")).toBe(true);
+  });
+
+  it.each([
+    "search", "audit", "shared-entry", "aliased-entry"
+  ] as const)("keeps live data readable without writing restore objects on %s failure", async (failure) => {
+    const source = await bootApp();
+    const asset = await uploadAsset(source.runtime, source.authHeaders, {
+      filename: "restore-source.png",
+      data: await makePng(20, 40, 60, 32, 32)
+    });
+    const backup = await source.runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/backups",
+      headers: source.authHeaders,
+      payload: { kind: "full" }
+    });
+    expect(backup.statusCode).toBe(202);
+    expect((await waitForJob(source.runtime, source.authHeaders, backup.json().job.id)).status)
+      .toBe("succeeded");
+    const download = await source.runtime.app.inject({
+      method: "GET",
+      url: `/api/v1/backups/${backup.json().backup.id}/download`,
+      headers: source.authHeaders
+    });
+    expect(download.statusCode).toBe(200);
+
+    const entries = await readZipEntries(download.rawPayload);
+    const manifest = JSON.parse(entries.get("manifest.json")!.toString("utf8"));
+    const dbBytes = entries.get(manifest.database.zipPath)!;
+    const target = await bootApp();
+    const overlapsDb = failure === "shared-entry" || failure === "aliased-entry";
+    if (failure === "search") {
+      const brokenPath = path.join(source.dir, "broken.sqlite");
+      fs.writeFileSync(brokenPath, dbBytes);
+      const broken = new DatabaseSync(brokenPath);
+      try {
+        broken.exec("DROP TABLE search_documents;");
+        expect(broken.prepare("PRAGMA integrity_check;").get()).toEqual({ integrity_check: "ok" });
+      } finally {
+        broken.close();
+      }
+      const brokenBytes = fs.readFileSync(brokenPath);
+      manifest.database.sha256 = sha256Hex(brokenBytes);
+      manifest.database.sizeBytes = brokenBytes.length;
+      entries.set(manifest.database.zipPath, brokenBytes);
+    } else if (overlapsDb) {
+      const restoreObject = manifest.files.find((file: { sha256: string }) => file.sha256 === asset.sha256);
+      let zipPath = manifest.database.zipPath;
+      if (failure === "aliased-entry") {
+        const caseInsensitive = fs.existsSync(path.join(target.dir, "CONFIG.YAML"));
+        zipPath = `./${caseInsensitive ? zipPath.toUpperCase() : zipPath}`;
+      }
+      entries.delete(restoreObject.zipPath);
+      entries.set(zipPath, dbBytes);
+      restoreObject.zipPath = zipPath;
+      restoreObject.sha256 = manifest.database.sha256;
+      restoreObject.sizeBytes = manifest.database.sizeBytes;
+    }
+    entries.set("manifest.json", Buffer.from(JSON.stringify(manifest)));
+    const zip = failure === "audit"
+      ? download.rawPayload
+      : await buildZipBuffer(Array.from(entries, ([name, data]) => ({ name, data })));
+    const marker = await target.runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/products",
+      headers: target.authHeaders,
+      payload: { spu: "RESTORE-TARGET-MARKER", nameZh: "目标库标记" }
+    });
+    expect(marker.statusCode).toBe(201);
+    const local = target.runtime.storageRegistry.require("local");
+    for (const file of manifest.files) {
+      expect(await local.exists(file.objectKey)).toBe(false);
+    }
+    expect(target.runtime.worker.isRunning()).toBe(true);
+
+    const multipart = buildMultipartPayload([
+      { name: "file", filename: "restore.zip", contentType: "application/zip", data: zip }
+    ]);
+    const put = vi.spyOn(local, "put");
+    const audit = failure === "audit"
+      ? vi.spyOn(activity, "recordActivity").mockImplementationOnce(() => {
+          throw new Error("Injected restore audit failure");
+        })
+      : undefined;
+    try {
+      const restore = await target.runtime.app.inject({
+        method: "POST",
+        url: "/api/v1/backups/restore",
+        headers: { ...target.authHeaders, "content-type": multipart.contentType },
+        payload: multipart.body
+      });
+      if (overlapsDb) {
+        expect(restore.statusCode).toBe(400);
+        expect(restore.json().error.message).toContain("与数据库暂存路径重合");
+        expect(put).not.toHaveBeenCalled();
+      } else {
+        expect(restore.statusCode).toBe(500);
+      }
+      if (audit) {
+        expect(audit).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+          action: "backup.restore",
+          details: expect.objectContaining({ restoredFileCount: manifest.files.length, reusedFileCount: 0 })
+        }));
+      }
+      const writtenKeys = put.mock.calls.map(([key]) => key);
+      for (const file of manifest.files) {
+        expect(writtenKeys).not.toContain(file.objectKey);
+        expect(await local.exists(file.objectKey)).toBe(false);
+      }
+    } finally {
+      audit?.mockRestore();
+      put.mockRestore();
+    }
+    expect(target.runtime.db.raw.prepare("SELECT spu FROM products WHERE id = ?").get(marker.json().id))
+      .toEqual({ spu: "RESTORE-TARGET-MARKER" });
+    const products = await target.runtime.app.inject({
+      method: "GET",
+      url: "/api/v1/products",
+      headers: target.authHeaders
+    });
+    expect(products.statusCode).toBe(200);
+    expect(products.json().items).toEqual([expect.objectContaining({ spu: "RESTORE-TARGET-MARKER" })]);
+    expect(target.runtime.worker.isRunning()).toBe(true);
+    expect(target.runtime.db.raw.prepare(
+      "SELECT id FROM activity_events WHERE action = 'backup.restore' AND object_id = ?"
+    ).get(manifest.backupId)).toBeUndefined();
+  });
+
+  it("restores and upgrades a legacy metadata backup even if cache cleanup fails", async () => {
+    const target = await bootApp();
+    const currentVersion = getCurrentSchemaVersion(target.runtime.db);
+    const migrationsDir = getDefaultMigrationsDir();
+    const legacyMigrationsDir = fs.mkdtempSync(path.join(target.dir, "legacy-migrations-"));
+    for (const name of fs.readdirSync(migrationsDir).filter((file) => /^000[1-7]_.*\.sql$/.test(file))) {
+      fs.copyFileSync(path.join(migrationsDir, name), path.join(legacyMigrationsDir, name));
+    }
+    const legacyPath = path.join(target.dir, "legacy.sqlite");
+    const legacy = openDatabase({ dbPath: legacyPath });
+    try {
+      runMigrations(legacy, legacyMigrationsDir);
+      expect(getCurrentSchemaVersion(legacy)).toBe(7);
+      legacy.raw.exec(`
+        INSERT INTO users (id, username, display_name, password_hash, role, created_at, updated_at)
+        VALUES ('legacy-admin', 'admin', 'Legacy admin', 'access_code_managed', 'admin', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+        INSERT INTO products (id, spu, name_zh, created_at, updated_at)
+        VALUES ('legacy-product', 'LEGACY-SPU', 'legacysearchtoken', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    const dbBytes = fs.readFileSync(legacyPath);
+    const zip = await buildZipBuffer([
+      { name: "assetnest.db", data: dbBytes },
+      { name: "manifest.json", data: Buffer.from(JSON.stringify({
+        formatVersion: 1,
+        backupId: "legacy-metadata",
+        kind: "metadata",
+        schemaVersion: 7,
+        createdAt: new Date().toISOString(),
+        database: { zipPath: "assetnest.db", sizeBytes: dbBytes.length, sha256: sha256Hex(dbBytes) },
+        fileCount: 0,
+        files: []
+      })) }
+    ]);
+    const multipart = buildMultipartPayload([
+      { name: "file", filename: "legacy.zip", contentType: "application/zip", data: zip }
+    ]);
+    fs.rmdirSync(target.config.cache.path);
+    fs.writeFileSync(target.config.cache.path, "force readdir to fail");
+    const restore = await target.runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/backups/restore",
+      headers: { ...target.authHeaders, "content-type": multipart.contentType },
+      payload: multipart.body
+    });
+    expect(restore.statusCode).toBe(200);
+    expect(restore.json()).toMatchObject({
+      kind: "metadata", schemaVersion: 7, restoredFileCount: 0, reusedFileCount: 0,
+      reindexed: { products: 1, assets: 0, listings: 0 }
+    });
+    const { db } = target.runtime;
+    expect(getCurrentSchemaVersion(db)).toBe(currentVersion);
+    expect(db.raw.prepare("SELECT purchase_price FROM products WHERE id = 'legacy-product'").get())
+      .toEqual({ purchase_price: null });
+    expect(db.raw.prepare("SELECT entity_id FROM search_fts WHERE search_fts MATCH 'legacysearchtoken'").all())
+      .toEqual([{ entity_id: "legacy-product" }]);
+    expect(db.raw.prepare("SELECT actor_user_id FROM activity_events WHERE action = 'backup.restore'").get())
+      .toEqual({ actor_user_id: null });
   });
 
   it("AC-13 & AC-14: enforces auth/CSRF on M4 routes, blocks/recovers cleanly when remote storage goes offline, rejects oversized uploads with 413, and regenerates thumbnails after cache clear", async () => {

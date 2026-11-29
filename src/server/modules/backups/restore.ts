@@ -7,7 +7,7 @@ import { pipeline } from "node:stream/promises";
 import yauzl from "yauzl";
 import type { BackupKind, RestoreBackupResult } from "../../../shared/types.js";
 import type { ResolvedAppConfig } from "../../config/schema.js";
-import type { AppDatabase } from "../../db/database.js";
+import { openDatabase, type AppDatabase } from "../../db/database.js";
 import { getDefaultMigrationsDir, runMigrations } from "../../db/migrator.js";
 import { AppError } from "../../http/errors.js";
 import type { StorageRegistry } from "../../storage/registry.js";
@@ -250,20 +250,24 @@ function validateManifestObject(raw: unknown): BackupManifest {
   return obj as BackupManifest;
 }
 
+function verifySqliteIntegrity(db: DatabaseSync): void {
+  const integrity = db.prepare("PRAGMA integrity_check;").get() as
+    | { integrity_check: string }
+    | undefined;
+  if (!integrity || integrity.integrity_check !== "ok") {
+    throw new AppError(
+      400,
+      "VALIDATION_ERROR",
+      `备份数据库 SQLite 完整性校验失败：${integrity?.integrity_check ?? "unknown"}`
+    );
+  }
+}
+
 function verifyStagedSqliteDatabase(stagedDbPath: string): void {
   let probe: DatabaseSync | null = null;
   try {
     probe = new DatabaseSync(stagedDbPath, { readOnly: true });
-    const integrity = probe.prepare("PRAGMA integrity_check;").get() as
-      | { integrity_check: string }
-      | undefined;
-    if (!integrity || integrity.integrity_check !== "ok") {
-      throw new AppError(
-        400,
-        "VALIDATION_ERROR",
-        `备份数据库 SQLite 完整性校验失败：${integrity?.integrity_check ?? "unknown"}`
-      );
-    }
+    verifySqliteIntegrity(probe);
 
     const requiredTables = [
       "schema_migrations",
@@ -386,6 +390,9 @@ export async function restoreFromBackupZip(
         "备份数据库 SHA-256 或字节大小校验失败，备份文件可能已损坏或被篡改，现网数据未受影响"
       );
     }
+    if (["-wal", "-shm", "-journal"].some((suffix) => fs.existsSync(`${stagedDbPath}${suffix}`))) {
+      throw new AppError(400, "VALIDATION_ERROR", "备份数据库必须是独立的 SQLite 文件，不能包含日志附属文件");
+    }
     verifyStagedSqliteDatabase(stagedDbPath);
 
     const verifiedFiles: Array<{
@@ -395,7 +402,7 @@ export async function restoreFromBackupZip(
     }> = [];
 
     if (manifest.kind === "full") {
-      const checkedTargets = new Set<string>();
+      const stagedDbStat = await fsp.stat(stagedDbPath, { bigint: true });
 
       for (const fileEntry of manifest.files) {
         const safeZipPath = assertSafeZipEntryPath(fileEntry.zipPath);
@@ -407,6 +414,15 @@ export async function restoreFromBackupZip(
           );
         }
         const stagedFilePath = path.resolve(stagingRoot, safeZipPath);
+        // Use the extracted file identity so aliases follow the staging filesystem's rules.
+        const stagedFileStat = await fsp.stat(stagedFilePath, { bigint: true });
+        if (stagedFileStat.dev === stagedDbStat.dev && stagedFileStat.ino === stagedDbStat.ino) {
+          throw new AppError(
+            400,
+            "VALIDATION_ERROR",
+            `备份文件条目 "${safeZipPath}" 与数据库暂存路径重合，已中止恢复`
+          );
+        }
         const fileHash = await hashFileSha256(stagedFilePath);
         if (fileHash.sizeBytes !== fileEntry.sizeBytes || fileHash.sha256 !== fileEntry.sha256) {
           throw new AppError(
@@ -416,8 +432,14 @@ export async function restoreFromBackupZip(
           );
         }
 
-        const targetStorageId =
-          targetStorageMapping?.[fileEntry.storageId] ?? fileEntry.storageId;
+        verifiedFiles.push({
+          entry: fileEntry,
+          stagedPath: stagedFilePath,
+          targetStorageId: targetStorageMapping?.[fileEntry.storageId] ?? fileEntry.storageId
+        });
+      }
+
+      for (const targetStorageId of new Set(verifiedFiles.map((item) => item.targetStorageId))) {
         const provider = storageRegistry.get(targetStorageId);
         if (!provider) {
           throw new AppError(
@@ -427,23 +449,14 @@ export async function restoreFromBackupZip(
           );
         }
 
-        if (!checkedTargets.has(targetStorageId)) {
-          const probe = await provider.testConnection();
-          if (!probe.ok) {
-            throw new AppError(
-              503,
-              "STORAGE_OFFLINE",
-              `恢复目标存储空间 "${targetStorageId}" 写入权限或连通性校验失败：${probe.message}`
-            );
-          }
-          checkedTargets.add(targetStorageId);
+        const probe = await provider.testConnection();
+        if (!probe.ok) {
+          throw new AppError(
+            503,
+            "STORAGE_OFFLINE",
+            `恢复目标存储空间 "${targetStorageId}" 写入权限或连通性校验失败：${probe.message}`
+          );
         }
-
-        verifiedFiles.push({
-          entry: fileEntry,
-          stagedPath: stagedFilePath,
-          targetStorageId
-        });
       }
     }
 
@@ -452,99 +465,110 @@ export async function restoreFromBackupZip(
     try {
       await worker.stop();
 
-      let restoredFileCount = 0;
-      let reusedFileCount = 0;
-
+      const filesToWrite: typeof verifiedFiles = [];
+      const scheduledWrites = new Map<string, BackupManifestFileEntry>();
       for (const item of verifiedFiles) {
-        const provider = storageRegistry.require(item.targetStorageId);
-        let shouldWrite = true;
-
-        if (await provider.exists(item.entry.objectKey)) {
-          try {
-            const existingStat = await provider.stat(item.entry.objectKey);
-            if (existingStat.size === item.entry.sizeBytes) {
-              const existingRead = await provider.get(item.entry.objectKey);
-              const existingHash = await hashReadableSha256(existingRead.stream);
-              if (
-                existingHash.sizeBytes === item.entry.sizeBytes &&
-                existingHash.sha256 === item.entry.sha256
-              ) {
-                shouldWrite = false;
-                reusedFileCount += 1;
+        const { entry, targetStorageId } = item;
+        const destination = JSON.stringify([targetStorageId, entry.objectKey]);
+        const scheduled = scheduledWrites.get(destination);
+        // A mapped destination can recur. Compare against the last write planned for it.
+        if (scheduled) {
+          if (scheduled.sizeBytes === entry.sizeBytes && scheduled.sha256 === entry.sha256) {
+            continue;
+          }
+        } else {
+          const provider = storageRegistry.require(targetStorageId);
+          if (await provider.exists(entry.objectKey)) {
+            try {
+              const existingStat = await provider.stat(entry.objectKey);
+              if (existingStat.size === entry.sizeBytes) {
+                const existingRead = await provider.get(entry.objectKey);
+                const existingHash = await hashReadableSha256(existingRead.stream);
+                if (existingHash.sizeBytes === entry.sizeBytes && existingHash.sha256 === entry.sha256) {
+                  continue;
+                }
               }
+            } catch {
+              // Rewrite an object when its existing contents could not be verified.
             }
-          } catch {
-            shouldWrite = true;
+          }
+        }
+        filesToWrite.push(item);
+        scheduledWrites.set(destination, entry);
+      }
+      const restoredFileCount = filesToWrite.length;
+      const reusedFileCount = verifiedFiles.length - restoredFileCount;
+      let reindexed: RestoreBackupResult["reindexed"];
+      const stagedDb = openDatabase({ dbPath: stagedDbPath, wal: false });
+      try {
+        // Disabling WAL in openDatabase only skips enabling it. Switch explicitly for a single-file copy.
+        const journal = stagedDb.raw.prepare("PRAGMA journal_mode = DELETE;").get();
+        if (journal?.journal_mode !== "delete") {
+          throw new Error("无法将暂存数据库切换到 DELETE 日志模式");
+        }
+
+        if (targetStorageMapping && Object.keys(targetStorageMapping).length > 0) {
+          stagedDb.raw.exec("PRAGMA foreign_keys = OFF;");
+          try {
+            stagedDb.transaction(() => {
+              for (const [oldId, newId] of Object.entries(targetStorageMapping)) {
+                if (oldId === newId) continue;
+                stagedDb.raw
+                  .prepare("UPDATE files SET storage_id = ? WHERE storage_id = ?")
+                  .run(newId, oldId);
+              }
+            });
+          } finally {
+            stagedDb.raw.exec("PRAGMA foreign_keys = ON;");
           }
         }
 
-        if (shouldWrite) {
-          await provider.put(item.entry.objectKey, fs.createReadStream(item.stagedPath), {
-            contentLength: item.entry.sizeBytes,
-            contentType: item.entry.mimeType,
-            sha256: item.entry.sha256
-          });
-          const afterStat = await provider.stat(item.entry.objectKey);
-          if (afterStat.size !== item.entry.sizeBytes) {
-            throw new AppError(
-              500,
-              "INTERNAL_ERROR",
-              `文件 "${item.entry.objectKey}" 写入目标存储 "${item.targetStorageId}" 后字节数核对失败`
-            );
+        runMigrations(stagedDb);
+        syncSystemBootstrapState(stagedDb, config);
+        reindexed = rebuildAllSearchDocuments(stagedDb);
+        verifySqliteIntegrity(stagedDb.raw);
+
+        const actorExists = stagedDb.raw
+          .prepare("SELECT id FROM users WHERE id = ?")
+          .get(actorUserId) as { id: string } | undefined;
+
+        recordActivity(stagedDb, {
+          actorUserId: actorExists ? actorUserId : null,
+          action: "backup.restore",
+          objectType: "backup",
+          objectId: manifest.backupId,
+          details: {
+            kind: manifest.kind,
+            schemaVersion: manifest.schemaVersion,
+            restoredFileCount,
+            reusedFileCount,
+            reindexed
           }
-          restoredFileCount += 1;
-        }
+        });
+      } finally {
+        stagedDb.close();
       }
 
-      if (targetStorageMapping && Object.keys(targetStorageMapping).length > 0) {
-        const stagedDb = new DatabaseSync(stagedDbPath);
-        try {
-          stagedDb.exec("PRAGMA foreign_keys = OFF;");
-          stagedDb.exec("BEGIN IMMEDIATE;");
-          for (const [oldId, newId] of Object.entries(targetStorageMapping)) {
-            if (oldId === newId) continue;
-            stagedDb
-              .prepare("UPDATE files SET storage_id = ? WHERE storage_id = ?")
-              .run(newId, oldId);
-          }
-          stagedDb.exec("COMMIT;");
-        } catch (err) {
-          try {
-            stagedDb.exec("ROLLBACK;");
-          } catch {
-            // ignore
-          }
-          throw err;
-        } finally {
-          stagedDb.close();
+      for (const { entry, stagedPath, targetStorageId } of filesToWrite) {
+        const provider = storageRegistry.require(targetStorageId);
+        await provider.put(entry.objectKey, fs.createReadStream(stagedPath), {
+          contentLength: entry.sizeBytes,
+          contentType: entry.mimeType,
+          sha256: entry.sha256
+        });
+        const afterStat = await provider.stat(entry.objectKey);
+        if (afterStat.size !== entry.sizeBytes) {
+          throw new AppError(
+            500,
+            "INTERNAL_ERROR",
+            `文件 "${entry.objectKey}" 写入目标存储 "${targetStorageId}" 后字节数核对失败`
+          );
         }
       }
 
       db.replaceFileAndReopen(stagedDbPath);
-
-      runMigrations(db);
-      syncSystemBootstrapState(db, config);
-
-      const reindexed = rebuildAllSearchDocuments(db);
-      await clearDirectoryContents(config.cache.path);
-
-      const actorExists = db.raw
-        .prepare("SELECT id FROM users WHERE id = ?")
-        .get(actorUserId) as { id: string } | undefined;
-
-      recordActivity(db, {
-        actorUserId: actorExists ? actorUserId : null,
-        action: "backup.restore",
-        objectType: "backup",
-        objectId: manifest.backupId,
-        details: {
-          kind: manifest.kind,
-          schemaVersion: manifest.schemaVersion,
-          restoredFileCount,
-          reusedFileCount,
-          reindexed
-        }
-      });
+      // Cache contents are disposable and cleanup is best effort after a successful swap.
+      await clearDirectoryContents(config.cache.path).catch(() => {});
 
       return {
         backupId: manifest.backupId,
@@ -556,10 +580,13 @@ export async function restoreFromBackupZip(
         restoredAt: new Date().toISOString()
       };
     } finally {
-      if (wasWorkerRunning) {
-        worker.start();
+      try {
+        if (wasWorkerRunning) {
+          worker.start();
+        }
+      } finally {
+        setMaintenanceMode(false);
       }
-      setMaintenanceMode(false);
     }
   } finally {
     await fsp.rm(stagingRoot, { recursive: true, force: true }).catch(() => {});
