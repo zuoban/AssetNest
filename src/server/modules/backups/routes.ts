@@ -14,6 +14,12 @@ import type { JobWorker } from "../jobs/worker.js";
 import { restoreFromBackupZip } from "./restore.js";
 import { createBackupJob, getBackupDownloadInfo, listBackups } from "./service.js";
 
+const positiveIntegerQuery = z.string().regex(/^\d+$/).transform(Number);
+const listBackupsSchema = z.object({
+  page: positiveIntegerQuery.pipe(z.number().int().min(1).max(Number.MAX_SAFE_INTEGER)).default("1"),
+  pageSize: positiveIntegerQuery.pipe(z.number().int().min(1).max(100)).default("100")
+});
+
 const createBackupSchema = z.object({
   kind: z.enum(["metadata", "full"]).default("metadata")
 });
@@ -39,8 +45,9 @@ export function registerBackupRoutes(
 ): void {
   const requireAuth = createRequireAuthHook(db, config);
 
-  app.get("/api/v1/backups", { preHandler: requireAuth }, async () => {
-    return { items: listBackups(db) };
+  app.get("/api/v1/backups", { preHandler: requireAuth }, async (request) => {
+    const { page, pageSize } = listBackupsSchema.parse(request.query);
+    return listBackups(db, page, pageSize);
   });
 
   app.post("/api/v1/backups", { preHandler: requireAuth }, async (request, reply) => {

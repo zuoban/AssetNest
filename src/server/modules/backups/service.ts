@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { PassThrough, Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import yazl from "yazl";
-import type { BackupKind, BackupRecord } from "../../../shared/types.js";
+import type { BackupKind, BackupRecord, PaginatedResponse } from "../../../shared/types.js";
 import type { ResolvedAppConfig } from "../../config/schema.js";
 import type { AppDatabase } from "../../db/database.js";
 import { getCurrentSchemaVersion } from "../../db/migrator.js";
@@ -122,18 +122,29 @@ async function hashFileSha256(
   return { sha256: hash.digest("hex"), sizeBytes };
 }
 
-export function listBackups(db: AppDatabase): BackupRecord[] {
+export function listBackups(
+  db: AppDatabase,
+  page: number,
+  pageSize: number
+): PaginatedResponse<BackupRecord> {
+  const { total } = db.raw
+    .prepare("SELECT COUNT(*) AS total FROM backups WHERE status != 'deleted'")
+    .get() as { total: number };
+  if (page > Math.ceil(total / pageSize)) {
+    return { items: [], total, page, pageSize };
+  }
+
   const rows = db.raw
     .prepare(
       `SELECT id, kind, job_id, file_path, size_bytes, sha256,
               schema_version, file_count, status, last_error, created_at
        FROM backups
        WHERE status != 'deleted'
-       ORDER BY created_at DESC
-       LIMIT 100`
+       ORDER BY created_at DESC, id DESC
+       LIMIT ? OFFSET ?`
     )
-    .all() as unknown as BackupRow[];
-  return rows.map(mapBackupRow);
+    .all(pageSize, (page - 1) * pageSize) as unknown as BackupRow[];
+  return { items: rows.map(mapBackupRow), total, page, pageSize };
 }
 
 export function getBackupDownloadInfo(

@@ -259,6 +259,56 @@ afterEach(async () => {
 });
 
 describe("M2 API integration (S3/WebDAV, Migration, Cleanup, Offline Degradation, GC, Backups)", () => {
+  it("paginates backup history with a stable order and keeps the legacy 100-item default", async () => {
+    const { runtime, cookie } = await bootThreeStorageApp({ startWorker: false });
+    const getBackups = (query = "") => runtime.app.inject({
+      method: "GET",
+      url: `/api/v1/backups${query}`,
+      headers: { cookie }
+    });
+
+    const empty = await getBackups();
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toEqual({ items: [], total: 0, page: 1, pageSize: 100 });
+
+    const insert = runtime.db.raw.prepare(`
+      INSERT INTO backups (id, kind, file_path, schema_version, status, created_at)
+      VALUES (?, 'metadata', 'fixture.zip', 1, ?, ?)
+    `);
+    const ids = Array.from({ length: 105 }, (_, i) => `backup-${String(i).padStart(3, "0")}`);
+    for (const id of ids) insert.run(id, "ready", "2025-01-01T00:00:00.000Z");
+    insert.run("newer-backup", "creating", "2025-01-02T00:00:00.000Z");
+    insert.run("deleted-backup", "deleted", "2025-01-03T00:00:00.000Z");
+    const orderedIds = ["newer-backup", ...ids.reverse()];
+
+    for (const [query, page, pageSize] of [
+      ["", 1, 100],
+      ["?page=2", 2, 100],
+      ["?pageSize=20", 1, 20],
+      ["?page=2&pageSize=20", 2, 20],
+      ["?page=6&pageSize=20", 6, 20],
+      ["?page=7&pageSize=20", 7, 20],
+      ["?page=9007199254740991&pageSize=100", Number.MAX_SAFE_INTEGER, 100]
+    ] as const) {
+      const response = await getBackups(query);
+      expect(response.statusCode, query).toBe(200);
+      const body = response.json();
+      expect(body).toMatchObject({ page, pageSize, total: orderedIds.length });
+      expect(body.items.map((item: { id: string }) => item.id)).toEqual(
+        orderedIds.slice((page - 1) * pageSize, page * pageSize)
+      );
+    }
+
+    for (const query of [
+      "?page=0", "?page=-1", "?page=1.5", "?page=abc", "?page=", "?page=1&page=2",
+      "?page=9007199254740992", "?pageSize=0", "?pageSize=101", "?pageSize=1e1"
+    ]) {
+      const response = await getBackups(query);
+      expect(response.statusCode, query).toBe(400);
+      expect(response.json().error.code).toBe("VALIDATION_ERROR");
+    }
+  });
+
   it("T1: probes all 3 providers with zero secret leaks, switches default storage, enforces delete guard, and differentiates Range capabilities", async () => {
     const { runtime, cookie, s3Server, davServer } = await bootThreeStorageApp();
     const headers = { cookie, "x-assetnest-request": "1" };

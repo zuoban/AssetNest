@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertCircle,
@@ -15,6 +15,7 @@ import type {
   AppSettings,
   BackupKind,
   BackupRecord,
+  PaginatedResponse,
   RestoreBackupResult
 } from "../../shared/types";
 import { api, ApiClientError, isAbortError } from "../api/client";
@@ -22,13 +23,24 @@ import { LatestRequestController, startSafePolling } from "../utils/asyncControl
 import { ConfirmDialog, type ConfirmDialogState } from "../components/ConfirmDialog";
 import { formatBytes, formatDateTime } from "../utils/format";
 
+const BACKUPS_PAGE_SIZE = 20;
+
 interface SettingsPageProps {
   onTimezoneChanged?: () => Promise<void>;
 }
 
 export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
   const [settings, setSettings] = useState<AppSettings | null>(null);
-  const [backups, setBackups] = useState<BackupRecord[]>([]);
+  const [backupPage, setBackupPage] = useState(1);
+  const [backupResult, setBackupResult] = useState<PaginatedResponse<BackupRecord> | null>(null);
+  const [backupsLoading, setBackupsLoading] = useState(true);
+  const [backupsError, setBackupsError] = useState<string | null>(null);
+  const [backupRefreshVersion, setBackupRefreshVersion] = useState(0);
+  const currentBackupResult = backupResult?.page === backupPage ? backupResult : null;
+  const backups = currentBackupResult?.items ?? [];
+  const backupLastPage = backupResult
+    ? Math.max(1, Math.ceil(backupResult.total / backupResult.pageSize))
+    : null;
   const [trashRetentionDays, setTrashRetentionDays] = useState(30);
   const [exportTtlHours, setExportTtlHours] = useState(72);
   const [appTimezone, setAppTimezone] = useState("Asia/Shanghai");
@@ -45,18 +57,13 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
   const [loadReq] = useState(() => new LatestRequestController());
   const [backupsReq] = useState(() => new LatestRequestController());
 
-  const load = useCallback(async () => {
+  const loadSettings = useCallback(async () => {
     const req = loadReq.next();
-    backupsReq.abort();
     setError(null);
     try {
-      const [res, backupsRes] = await Promise.all([
-        api.getSettings({ signal: req.signal }),
-        api.getBackups({ signal: req.signal })
-      ]);
+      const res = await api.getSettings({ signal: req.signal });
       if (!loadReq.isCurrent(req.id)) return;
       setSettings(res);
-      setBackups(backupsRes.items);
       setTrashRetentionDays(res.trashRetentionDays);
       setExportTtlHours(res.exportTtlHours);
       setAppTimezone(res.appTimezone);
@@ -66,33 +73,52 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
     } finally {
       loadReq.finish(req.id);
     }
-  }, [backupsReq, loadReq]);
+  }, [loadReq]);
 
   useEffect(() => {
-    void load();
-    return () => {
-      loadReq.abort();
-      backupsReq.abort();
-    };
-  }, [backupsReq, load, loadReq]);
+    void loadSettings();
+    return () => loadReq.abort();
+  }, [loadSettings, loadReq]);
+
+  const loadBackups = useCallback(async (pollSignal?: AbortSignal) => {
+    if (pollSignal && backupsReq.isInFlight()) return;
+    const req = backupsReq.next(pollSignal);
+    if (!pollSignal) {
+      setBackupsLoading(true);
+      setBackupsError(null);
+    }
+    try {
+      const res = await api.getBackups({
+        page: backupPage,
+        pageSize: BACKUPS_PAGE_SIZE,
+        signal: req.signal
+      });
+      if (!backupsReq.isCurrent(req.id)) return;
+      setBackupResult(res);
+      setBackupsError(null);
+      const lastPage = Math.max(1, Math.ceil(res.total / res.pageSize));
+      if (backupPage > lastPage) setBackupPage(lastPage);
+    } catch (err) {
+      if (!backupsReq.isCurrent(req.id) || isAbortError(err)) return;
+      setBackupsError(err instanceof ApiClientError ? err.message : "加载备份历史失败");
+    } finally {
+      backupsReq.finish(req.id);
+      if (backupsReq.isCurrent(req.id)) setBackupsLoading(false);
+    }
+  }, [backupPage, backupsReq]);
+
+  useLayoutEffect(() => {
+    void loadBackups();
+    return () => backupsReq.abort();
+  }, [backupRefreshVersion, backupsReq, loadBackups]);
 
   const hasCreatingBackup = backups.some((b) => b.status === "creating");
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!hasCreatingBackup) return;
-    return startSafePolling(async (signal) => {
-      if (loadReq.isInFlight()) return;
-      const req = backupsReq.next(signal);
-      try {
-        const r = await api.getBackups({ signal: req.signal });
-        if (!backupsReq.isCurrent(req.id)) return;
-        setBackups(r.items);
-      } catch (err) {
-        if (!backupsReq.isCurrent(req.id) || isAbortError(err)) return;
-      } finally {
-        backupsReq.finish(req.id);
-      }
-    }, 2000);
-  }, [backupsReq, hasCreatingBackup, loadReq]);
+    return startSafePolling(loadBackups, 2000);
+  }, [hasCreatingBackup, loadBackups]);
+
+  const refreshBackups = () => setBackupRefreshVersion((version) => version + 1);
 
   const handleCreateBackup = async (kind: BackupKind) => {
     setCreatingBackup(kind);
@@ -103,7 +129,8 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
       setSavedMsg(
         `已入队${kind === "full" ? "完整" : "元数据"}备份任务 ${res.job.id.slice(0, 8)}，生成完成后可直接下载 ZIP 备份包`
       );
-      await load();
+      setBackupPage((currentPage) => currentPage === backupPage ? 1 : currentPage);
+      refreshBackups();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "创建备份任务失败");
     } finally {
@@ -133,7 +160,8 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
           setSavedMsg(
             `备份恢复成功：已校验并切换数据库（Schema v${res.schemaVersion}），恢复 ${res.restoredFileCount} 个物理文件，重建 ${totalIndexed} 条 FTS 索引。`
           );
-          await load();
+          refreshBackups();
+          await loadSettings();
           if (onTimezoneChanged) {
             await onTimezoneChanged();
           }
@@ -172,7 +200,8 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
           setSavedMsg(
             `上传备份恢复成功：已切换数据库（Schema v${res.schemaVersion}），恢复 ${res.restoredFileCount} 个物理文件，重建 ${totalIndexed} 条 FTS 索引。`
           );
-          await load();
+          refreshBackups();
+          await loadSettings();
           if (onTimezoneChanged) {
             await onTimezoneChanged();
           }
@@ -374,8 +403,11 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
             </button>
             <button
               type="button"
-              onClick={() => void load()}
-              className="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs text-gray-600 hover:bg-gray-50"
+              onClick={refreshBackups}
+              disabled={backupsLoading}
+              aria-label="刷新备份历史"
+              title="刷新备份历史"
+              className="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs text-gray-600 hover:bg-gray-50 disabled:opacity-50"
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
@@ -399,11 +431,23 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
           </div>
         )}
 
-        {backups.length === 0 ? (
+        {backupsError && (
+          <div role="alert" className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{backupsError}</span>
+            <button type="button" onClick={refreshBackups} className="ml-auto shrink-0 font-medium underline">
+              重试
+            </button>
+          </div>
+        )}
+
+        {backupsLoading && <p role="status" className="text-xs text-gray-500">正在加载备份历史…</p>}
+        {currentBackupResult && backups.length === 0 && (
           <div className="rounded-lg border border-dashed border-gray-200 py-8 text-center text-xs text-gray-400">
             尚未创建任何一致性备份
           </div>
-        ) : (
+        )}
+        {backups.length > 0 && (
           <div className="overflow-x-auto rounded-lg border border-gray-200">
             <table className="w-full border-collapse text-left text-xs">
               <thead>
@@ -495,6 +539,31 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
             </table>
           </div>
         )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-500">
+          <span aria-live="polite">
+            第 {backupPage}{backupLastPage !== null && ` / ${backupLastPage}`} 页
+            {backupResult && ` · 共 ${backupResult.total} 条`}
+          </span>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={backupsLoading || backupPage <= 1}
+              onClick={() => setBackupPage(backupPage - 1)}
+              className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 hover:bg-gray-50 disabled:opacity-50"
+            >
+              上一页
+            </button>
+            <button
+              type="button"
+              disabled={backupsLoading || backupLastPage === null || backupPage >= backupLastPage}
+              onClick={() => setBackupPage(backupPage + 1)}
+              className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 hover:bg-gray-50 disabled:opacity-50"
+            >
+              下一页
+            </button>
+          </div>
+        </div>
       </section>
 
       <section className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-gray-200 bg-white p-5">

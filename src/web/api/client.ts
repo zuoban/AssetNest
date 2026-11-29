@@ -802,8 +802,14 @@ export const api = {
       body: JSON.stringify({})
     });
   },
-  getBackups(options?: ApiRequestOptions): Promise<{ items: BackupRecord[] }> {
-    return requestJson("/api/v1/backups", withSignal(options));
+  getBackups(
+    options: ApiRequestOptions & { page?: number; pageSize?: number } = {}
+  ): Promise<PaginatedResponse<BackupRecord>> {
+    const qs = new URLSearchParams();
+    if (options.page !== undefined) qs.set("page", String(options.page));
+    if (options.pageSize !== undefined) qs.set("pageSize", String(options.pageSize));
+    const query = qs.toString();
+    return requestJson(`/api/v1/backups${query ? `?${query}` : ""}`, withSignal(options));
   },
   createBackup(kind: BackupKind): Promise<{ backup: BackupRecord; job: JobRecord }> {
     return requestJson("/api/v1/backups", {
