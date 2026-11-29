@@ -30,6 +30,41 @@ afterEach(async () => {
 });
 
 describe("M0 API end-to-end foundation", () => {
+  it("orders jobs and activities with matching timestamps consistently across pages", async () => {
+    const dir = makeTempDir();
+    const config = loadConfig({ cwd: dir, env: { ASSETNEST_DATA_DIR: path.join(dir, "data") } });
+    const runtime = await createApp({ config, logger: false, startWorker: false });
+    runtimes.push(runtime);
+
+    const insertJob = runtime.db.raw.prepare(
+      `INSERT INTO jobs (id, type, status, payload_json, run_after, created_at, updated_at)
+       VALUES (?, 'gc', 'succeeded', '{}', ?, ?, ?)`
+    );
+    const insertActivity = runtime.db.raw.prepare(
+      `INSERT INTO activity_events (id, action, object_type, created_at)
+       VALUES (?, 'settings.update', 'settings', ?)`
+    );
+    const tiedTime = "2026-01-01T00:00:00.000Z";
+    for (const [id, createdAt] of [
+      ["c", tiedTime], ["a", tiedTime], ["d", tiedTime], ["b", tiedTime],
+      ["z", "2025-01-01T00:00:00.000Z"]
+    ]) {
+      insertJob.run(id, createdAt, createdAt, createdAt);
+      insertActivity.run(id, createdAt);
+    }
+
+    for (const resource of ["jobs", "activities"]) {
+      for (const [index, ids] of [["d", "c"], ["b", "a"], ["z"]].entries()) {
+        const page = index + 1;
+        const response = await runtime.app.inject({ url: `/api/v1/${resource}?page=${page}&pageSize=2` });
+        expect(response.statusCode).toBe(200);
+        const data = response.json();
+        expect(data).toMatchObject({ page, pageSize: 2, total: 5 });
+        expect(data.items.map((item: { id: string }) => item.id)).toEqual(ids);
+      }
+    }
+  });
+
   it("allows direct system access without login when ASSETNEST_ACCESS_CODE is not configured while keeping CSRF guard", async () => {
     const dir = makeTempDir();
     const config = loadConfig({

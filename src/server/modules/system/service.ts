@@ -260,7 +260,7 @@ export function listJobs(
               attempts, max_attempts, run_after, lease_owner, lease_until,
               cancel_requested, last_error, created_at, updated_at, started_at, finished_at
        FROM jobs
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT ? OFFSET ?`
     )
     .all(safeSize, offset) as unknown as JobRow[];
@@ -289,7 +289,7 @@ export function listActivities(
     .prepare(
       `SELECT id, actor_user_id, action, object_type, object_id, details_json, created_at
        FROM activity_events
-       ORDER BY created_at DESC
+       ORDER BY created_at DESC, id DESC
        LIMIT ? OFFSET ?`
     )
     .all(safeSize, offset) as Array<{
