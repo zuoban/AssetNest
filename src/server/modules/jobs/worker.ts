@@ -103,12 +103,12 @@ export class JobWorker {
       const rows = (
         includeUnexpired
           ? this.db.raw
-              .prepare("SELECT id FROM jobs WHERE status = 'running'")
+              .prepare("SELECT id, cancel_requested FROM jobs WHERE status = 'running'")
               .all()
           : this.db.raw
-              .prepare("SELECT id FROM jobs WHERE status = 'running' AND lease_until <= ?")
+              .prepare("SELECT id, cancel_requested FROM jobs WHERE status = 'running' AND lease_until <= ?")
               .all(now)
-      ) as Array<{ id: string }>;
+      ) as Array<Pick<JobRow, "id" | "cancel_requested">>;
 
       // A locally tracked job can still be running at startup or after a delayed heartbeat.
       const staleJobs = rows.filter(({ id }) => !this.activeJobs.has(id));
@@ -128,9 +128,25 @@ export class JobWorker {
          WHERE id = ? AND status = 'running'`
       );
 
+      const cancelJob = this.db.raw.prepare(
+        `UPDATE jobs
+         SET status = 'cancelled',
+             lease_owner = NULL,
+             lease_until = NULL,
+             progress_stage = 'cancelled',
+             last_error = ?,
+             finished_at = ?,
+             updated_at = ?
+         WHERE id = ? AND status = 'running'`
+      );
+
       for (const job of staleJobs) {
         delLock.run(job.id);
-        resetJob.run(now, now, job.id);
+        if (job.cancel_requested === 1) {
+          cancelJob.run(new JobCancelledError().message, now, now, job.id);
+        } else {
+          resetJob.run(now, now, job.id);
+        }
       }
       return staleJobs.length;
     });

@@ -175,6 +175,72 @@ describe("Persistent JobWorker", () => {
     }
   });
 
+  it.each(["start", "poll"])("finalizes an abandoned cancellation during %s recovery", async (recovery) => {
+    const db = createTempDb();
+    vi.useFakeTimers({ now: new Date("2026-01-01T00:00:00.000Z") });
+    const worker = new JobWorker(db, { pollIntervalMs: 1000 });
+    const tick = vi.spyOn(worker, "tick");
+    const recover = vi.spyOn(worker, "recoverStaleJobs");
+    const handler = vi.fn(async () => ({ completed: true }));
+    worker.registerHandler("search_reindex", handler);
+
+    try {
+      if (recovery === "poll") {
+        worker.start();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+
+      const job = enqueueJob(db, { type: "search_reindex", payload: {} });
+      const leaseUntil = new Date(Date.now() + 2000).toISOString();
+      db.raw.prepare(
+        `UPDATE jobs SET status = 'running', cancel_requested = 1, attempts = 1,
+                         progress_stage = 'cancelling', lease_owner = 'dead-worker', lease_until = ?,
+                         updated_at = '2025-12-31T23:59:59.000Z'
+         WHERE id = ?`
+      ).run(leaseUntil, job.id);
+      expect(acquireJobLock(db, "file:cancelled-job", job.id)).toBe(true);
+      const getLock = db.raw.prepare("SELECT job_id FROM job_locks WHERE job_id = ?");
+
+      if (recovery === "poll") {
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(getJobById(db, job.id)).toMatchObject({ status: "running", attempts: 1 });
+        expect(getLock.get(job.id)).toEqual({ job_id: job.id });
+      }
+      tick.mockClear();
+      recover.mockClear();
+
+      if (recovery === "start") {
+        worker.start();
+        expect(getJobById(db, job.id).status).toBe("cancelled");
+        await vi.advanceTimersByTimeAsync(0);
+      } else {
+        await vi.advanceTimersByTimeAsync(1000);
+      }
+
+      expect(recover).toHaveBeenCalledWith(recovery === "start");
+      expect(recover).toHaveReturnedWith(1);
+      await expect(tick.mock.results[0]?.value).resolves.toBe(0);
+      expect(handler).not.toHaveBeenCalled();
+      const now = new Date().toISOString();
+      expect(getJobById(db, job.id)).toMatchObject({
+        status: "cancelled",
+        progressStage: "cancelled",
+        cancelRequested: true,
+        attempts: 1,
+        lastError: "任务已被取消",
+        finishedAt: now,
+        updatedAt: now
+      });
+      expect(db.raw.prepare("SELECT lease_owner, lease_until FROM jobs WHERE id = ?").get(job.id))
+        .toEqual({ lease_owner: null, lease_until: null });
+      expect(getLock.get(job.id)).toBeUndefined();
+    } finally {
+      await worker.stop();
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
   it.each(["start", "expired lease"])("keeps an active job tracked during recovery on %s", async (recovery) => {
     const db = createTempDb();
     const worker = new JobWorker(db);
