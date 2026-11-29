@@ -5,6 +5,7 @@ import type {
   ExportTemplateRules,
   ListingDetail,
   ListingValidationResult,
+  PaginatedResponse,
   PdpContent,
   ReleaseAssetRecord,
   ReleaseDetail,
@@ -145,7 +146,6 @@ interface ExportRow {
   release_id: string;
   job_id: string | null;
   status: ExportRecord["status"];
-  file_path: string | null;
   file_name: string;
   size_bytes: number | null;
   expires_at: string | null;
@@ -173,32 +173,46 @@ export function mapExportRow(row: ExportRow): ExportRecord {
   };
 }
 
-function loadLatestExportForRelease(db: AppDatabase, releaseId: string): ExportRecord | null {
-  const row = db.raw
-    .prepare(
-      `SELECT id, release_id, job_id, status, file_path, file_name, size_bytes,
-              expires_at, last_error, created_at, updated_at
-       FROM exports
-       WHERE release_id = ?
-       ORDER BY created_at DESC
-       LIMIT 1`
-    )
-    .get(releaseId) as ExportRow | undefined;
-  return row ? mapExportRow(row) : null;
-}
-
-function loadExportsForRelease(db: AppDatabase, releaseId: string): ExportRecord[] {
+function loadExportsForRelease(
+  db: AppDatabase,
+  releaseId: string,
+  limit: number,
+  offset = 0
+): ExportRecord[] {
   const rows = db.raw
     .prepare(
-      `SELECT id, release_id, job_id, status, file_path, file_name, size_bytes,
+      `SELECT id, release_id, job_id, status, file_name, size_bytes,
               expires_at, last_error, created_at, updated_at
        FROM exports
        WHERE release_id = ?
-       ORDER BY created_at DESC
-       LIMIT 20`
+       ORDER BY created_at DESC, id DESC
+       LIMIT ? OFFSET ?`
     )
-    .all(releaseId) as unknown as ExportRow[];
+    .all(releaseId, limit, offset) as unknown as ExportRow[];
   return rows.map(mapExportRow);
+}
+
+export function listReleaseExports(
+  db: AppDatabase,
+  releaseId: string,
+  page: number,
+  pageSize: number
+): PaginatedResponse<ExportRecord> {
+  const row = db.raw
+    .prepare(
+      `SELECT (SELECT COUNT(*) FROM exports WHERE release_id = releases.id) AS total
+       FROM releases WHERE id = ?`
+    )
+    .get(releaseId) as { total: number } | undefined;
+  if (!row) {
+    throw new AppError(404, "NOT_FOUND", "指定的 Release 快照不存在");
+  }
+
+  const { total } = row;
+  const items = page <= Math.ceil(total / pageSize)
+    ? loadExportsForRelease(db, releaseId, pageSize, (page - 1) * pageSize)
+    : [];
+  return { items, total, page, pageSize };
 }
 
 function mapReleaseSummary(db: AppDatabase, row: ReleaseRow): ReleaseSummary {
@@ -225,7 +239,7 @@ function mapReleaseSummary(db: AppDatabase, row: ReleaseRow): ReleaseSummary {
     assetCount: Number(row.asset_count),
     blockerCount,
     warningCount,
-    latestExport: loadLatestExportForRelease(db, row.id),
+    latestExport: loadExportsForRelease(db, row.id, 1)[0] ?? null,
     createdAt: row.created_at
   };
 }
@@ -640,7 +654,7 @@ export function getReleaseDetail(db: AppDatabase, releaseId: string): ReleaseDet
     validationSummary: JSON.parse(row.validation_summary_json) as ListingValidationResult,
     snapshot: JSON.parse(row.immutable_snapshot_json) as Record<string, unknown>,
     assets,
-    exports: loadExportsForRelease(db, releaseId)
+    exports: loadExportsForRelease(db, releaseId, 20)
   };
 }
 

@@ -857,6 +857,79 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     }
   });
 
+  it("paginates authenticated ZIP export history within a Release in deterministic order", async () => {
+    const { runtime, authHeaders } = await bootApp({ startWorker: false });
+    async function create(url: string, payload: Record<string, unknown>): Promise<{ id: string }> {
+      const response = await runtime.app.inject({ method: "POST", url, headers: authHeaders, payload });
+      expect(response.statusCode).toBe(201);
+      return response.json();
+    }
+
+    const store = await create("/api/v1/stores", {
+      name: "ZIP History Store", platform: "amazon", market: "US", defaultLanguage: "en"
+    });
+    const product = await create("/api/v1/products", { spu: "ZIP-HISTORY", nameZh: "导出历史", status: "active" });
+    const listing = await create("/api/v1/listings", {
+      productId: product.id, storeId: store.id, displayName: "ZIP History", language: "en"
+    });
+    const releasePath = `/api/v1/listings/${listing.id}/releases`;
+    const release = await create(releasePath, { isDraftPackage: true });
+    const sibling = await create(releasePath, { isDraftPackage: true });
+    const empty = await create(releasePath, { isDraftPackage: true });
+
+    const insertExport = runtime.db.raw.prepare(
+      `INSERT INTO exports (id, release_id, status, file_name, expires_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    );
+    const older = "2020-01-01T00:00:00.000Z";
+    const newer = "2020-01-02T00:00:00.000Z";
+    const exportId = (index: number) => `export-${String(index).padStart(2, "0")}`;
+    for (let index = 0; index < 23; index += 1) {
+      const id = exportId(index);
+      const createdAt = index % 2 === 0 ? newer : older;
+      insertExport.run(id, release.id, index === 22 ? "failed" : "ready", `${id}.zip`,
+        index === 20 ? older : null, createdAt, createdAt);
+    }
+    insertExport.run("sibling-export", sibling.id, "ready", "sibling.zip", null, newer, newer);
+
+    const exportsPath = (id: string) => `/api/v1/releases/${id}/exports`;
+    const get = (url: string) => runtime.app.inject({ method: "GET", url, headers: authHeaders });
+    const url = exportsPath(release.id);
+    const first = await get(url);
+    const second = await get(`${url}?page=2&pageSize=20`);
+    expect(first.statusCode).toBe(200);
+    expect(second.statusCode).toBe(200);
+    expect(first.json()).toMatchObject({ total: 23, page: 1, pageSize: 20 });
+    expect(second.json()).toMatchObject({ total: 23, page: 2, pageSize: 20 });
+    const records = [...first.json().items, ...second.json().items];
+    expect(first.json().items).toHaveLength(20);
+    expect(second.json().items).toHaveLength(3);
+    expect(records.map(({ id }) => id)).toEqual(
+      [22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2, 0, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1].map(exportId)
+    );
+    expect(records.every(({ releaseId }) => releaseId === release.id)).toBe(true);
+    expect(records[0].status).toBe("failed");
+    expect(records[1].status).toBe("expired");
+
+    const detail = await get(`/api/v1/releases/${release.id}`);
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json().exports).toEqual(first.json().items);
+    expect(detail.json().latestExport).toEqual(records[0]);
+    expect((await get(exportsPath(sibling.id))).json()).toMatchObject({ total: 1, items: [{ id: "sibling-export" }] });
+    expect((await get(exportsPath(empty.id))).json()).toEqual({ total: 0, items: [], page: 1, pageSize: 20 });
+    expect((await get(`${url}?page=9007199254740991&pageSize=100`)).json()).toEqual({
+      total: 23, items: [], page: Number.MAX_SAFE_INTEGER, pageSize: 100
+    });
+    expect((await get(exportsPath(crypto.randomUUID()))).statusCode).toBe(404);
+    expect((await runtime.app.inject({ method: "GET", url })).statusCode).toBe(401);
+    for (const query of ["page=0", "page=-1", "page=1.5", "page=", "page=1&page=2", "page=9007199254740992",
+      "pageSize=0", "pageSize=101", "pageSize=all", "unknown=1"]) {
+      const response = await get(`${url}?${query}`);
+      expect(response.statusCode, query).toBe(400);
+      expect(response.json().error.code).toBe("VALIDATION_ERROR");
+    }
+  });
+
   it("AC-11: protects release-referenced trashed assets from GC while purging expired export ZIPs without harming immutable releases", async () => {
     const { runtime, authHeaders } = await bootApp();
 

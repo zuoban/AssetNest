@@ -1140,6 +1140,17 @@ export const api = {
   getReleaseDetail(releaseId: string, options?: ApiRequestOptions): Promise<ReleaseDetail> {
     return requestJson(`/api/v1/releases/${encodeURIComponent(releaseId)}`, withSignal(options));
   },
+  listReleaseExports(
+    releaseId: string,
+    page: number,
+    pageSize: number,
+    options?: ApiRequestOptions
+  ): Promise<PaginatedResponse<ExportRecord>> {
+    return requestJson(
+      `/api/v1/releases/${encodeURIComponent(releaseId)}/exports?page=${page}&pageSize=${pageSize}`,
+      withSignal(options)
+    );
+  },
   restoreReleaseDraft(
     releaseId: string,
     payload: { displayName?: string; storeId?: string } = {}

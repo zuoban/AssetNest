@@ -16,6 +16,7 @@ import {
   createRelease,
   getReleaseDetail,
   listListingReleases,
+  listReleaseExports,
   restoreReleaseToNewDraft
 } from "./service.js";
 import {
@@ -62,6 +63,15 @@ const restoreDraftSchema = z.object({
   displayName: z.string().trim().min(1).max(200).optional(),
   storeId: z.string().trim().min(1).optional()
 });
+
+const positiveIntegerQuery = z.string().regex(/^\d+$/).transform(Number).pipe(
+  z.number().int().positive().safe()
+);
+
+const listReleaseExportsSchema = z.object({
+  page: positiveIntegerQuery.default("1"),
+  pageSize: positiveIntegerQuery.pipe(z.number().max(100)).default("20")
+}).strict();
 
 const standardExportSchema = z.object({
   productId: z.string().trim().min(1).optional(),
@@ -144,6 +154,12 @@ export function registerReleaseRoutes(
   );
 
   // Release ZIP Exports
+  app.get("/api/v1/releases/:id/exports", { preHandler: requireAuth }, async (request) => {
+    const { id } = request.params as { id: string };
+    const { page, pageSize } = listReleaseExportsSchema.parse(request.query);
+    return listReleaseExports(db, id, page, pageSize);
+  });
+
   app.post(
     "/api/v1/releases/:id/exports",
     { preHandler: requireAuth },

@@ -28,6 +28,7 @@ import { api, ApiClientError, isAbortError } from "../api/client";
 import { LatestRequestController, startSafePolling } from "../utils/asyncControl";
 import { formatBytes, formatDateTime } from "../utils/format";
 import { formatValidationCode, VALIDATION_TARGET_LABELS } from "../utils/labels";
+import { ReleaseExportHistory } from "./ReleaseExportHistory";
 
 interface AssetFixTarget {
   kind: AssetSetKind;
@@ -198,28 +199,9 @@ export function ListingReleasePanel({ listing, onFixAsset }: ListingReleasePanel
   useEffect(() => {
     if (!hasRunningExport) return;
     return startSafePolling(async (signal) => {
-      const tasks: Array<Promise<void>> = [
-        releasesReq.isInFlight() ? Promise.resolve() : loadReleases({ signal, silent: true })
-      ];
-      if (expandedReleaseId && !detailReq.isInFlight()) {
-        const targetReleaseId = expandedReleaseId;
-        const req = detailReq.next(signal);
-        tasks.push(
-          api
-            .getReleaseDetail(targetReleaseId, { signal: req.signal })
-            .then((detail) => {
-              if (!detailReq.isCurrent(req.id)) return;
-              setReleaseDetailsMap((prev) => ({ ...prev, [targetReleaseId]: detail }));
-            })
-            .catch(() => {})
-            .finally(() => {
-              detailReq.finish(req.id);
-            })
-        );
-      }
-      await Promise.all(tasks);
+      if (!releasesReq.isInFlight()) await loadReleases({ signal, silent: true });
     }, 1500);
-  }, [detailReq, expandedReleaseId, hasRunningExport, loadReleases, releasesReq]);
+  }, [hasRunningExport, loadReleases, releasesReq]);
 
   const handleCreateRelease = async (isDraftPackage: boolean) => {
     setCreatingMode(isDraftPackage ? "draft" : "formal");
@@ -656,27 +638,7 @@ export function ListingReleasePanel({ listing, onFixAsset }: ListingReleasePanel
                             <div>
                               校验结果：{detail.blockerCount} 阻断 / {detail.warningCount} 提醒
                             </div>
-                            {detail.exports.length > 0 && (
-                              <div className="mt-2 border-t border-gray-100 pt-2">
-                                <div className="mb-1 font-sans font-medium text-gray-800">
-                                  最近 ZIP 生成记录：
-                                </div>
-                                {detail.exports.slice(0, 4).map((exp) => (
-                                  <div
-                                    key={exp.id}
-                                    className="flex items-center justify-between gap-2 py-0.5"
-                                  >
-                                    <span className="truncate">{exp.fileName}</span>
-                                    <span>
-                                      [{exp.status}]
-                                      {exp.expiresAt
-                                        ? ` 过期 ${formatDateTime(exp.expiresAt)}`
-                                        : ""}
-                                    </span>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
+                            <ReleaseExportHistory key={rel.id} releaseId={rel.id} latestExport={latestExp} />
                           </div>
                         </div>
                       </div>
