@@ -807,7 +807,7 @@ export function listAssets(
     .prepare(
       `SELECT a.id
        ${pageFrom}
-       ORDER BY ${orderSql}
+       ORDER BY ${orderSql}, a.id ASC
        LIMIT ? OFFSET ?`
     )
     .all(...params, query.pageSize, offset) as Array<{ id: string }>;

@@ -90,6 +90,43 @@ afterEach(async () => {
 });
 
 describe("M1 API integration (Products, SKUs, Assets, Deduplication, Search, Security, Trash)", () => {
+  it("breaks ties by asset ID across pages for every asset sort", async () => {
+    const { runtime, cookie } = await bootAuthedApp();
+    const png = await sharp({
+      create: { width: 2, height: 2, channels: 3, background: "white" }
+    }).png().toBuffer();
+    const upload = buildMultipartPayload(["Tie", "tie", "TIE"].map((name) => ({
+      name: "files", filename: `${name}.png`, contentType: "image/png", data: png
+    })));
+    const created = await runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/assets/upload",
+      headers: { cookie, "x-assetnest-request": "1", "content-type": upload.contentType },
+      payload: upload.body
+    });
+    expect(created.statusCode).toBe(201);
+    const ids = created.json<{ items: Array<{ id: string }> }>().items.map(({ id }) => id).sort();
+    expect(ids).toHaveLength(3);
+
+    // Also tie creation time and deliberately place rows in reverse ID order.
+    const update = runtime.db.raw.prepare("UPDATE assets SET created_at = ?, rowid = ? WHERE id = ?");
+    ids.forEach((id, index) => update.run("2026-01-01T00:00:00.000Z", 100 - index, id));
+
+    for (const sort of ["newest", "oldest", "name_asc", "size_desc"]) {
+      for (const [index, expectedIds] of [ids.slice(0, 2), ids.slice(2)].entries()) {
+        const result = await runtime.app.inject({
+          method: "GET",
+          url: `/api/v1/assets?sort=${sort}&pageSize=2&page=${index + 1}`,
+          headers: { cookie }
+        });
+        expect(result.statusCode).toBe(200);
+        const body = result.json<{ total: number; items: Array<{ id: string }> }>();
+        expect(body.total).toBe(ids.length);
+        expect(body.items.map(({ id }) => id), `${sort}, page ${index + 1}`).toEqual(expectedIds);
+      }
+    }
+  });
+
   it("persists partial product costs and distinguishes zero, omitted and cleared values", async () => {
     const { runtime, config, cookie } = await bootAuthedApp();
     const headers = { cookie, "x-assetnest-request": "1" };

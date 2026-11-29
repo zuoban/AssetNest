@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -69,6 +69,8 @@ import {
 
 type QuickView = "all" | "favorite" | "unfiled";
 
+const ASSET_PAGE_SIZE = 200;
+
 const ASSET_GROUP_LABELS: Record<AssetSetKind, string> = {
   carousel: "轮播图组",
   detail: "详情图组",
@@ -123,6 +125,7 @@ export function AssetsPage() {
   const [items, setItems] = useState<AssetListItem[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -131,7 +134,9 @@ export function AssetsPage() {
   const [activeAssetId, setActiveAssetId] = useState<string | null>(
     searchParams.get("assetId") || null
   );
-  const [activeAsset, setActiveAsset] = useState<AssetDetail | null>(null);
+  const activeAssetIdRef = useRef(activeAssetId);
+  const [assetDetail, setAssetDetail] = useState<AssetDetail | null>(null);
+  const activeAsset = assetDetail?.id === activeAssetId ? assetDetail : null;
   const [inspectorLoading, setInspectorLoading] = useState(false);
   const [thumbBustMap, setThumbBustMap] = useState<Record<string, number>>({});
 
@@ -244,74 +249,111 @@ export function AssetsPage() {
     };
   }, [loadTaxonomy, taxonomyReq]);
 
-  const loadAssets = useCallback(async () => {
+  const filters = useMemo(() => ({
+    q: query.trim() || undefined,
+    productId: productId || undefined,
+    storeId: storeId || undefined,
+    tagId: tagId || undefined,
+    folderId: folderId || undefined,
+    includeSubfolders: folderId ? includeSubfolders : undefined,
+    storageId: storageId || undefined,
+    type: assetType || undefined,
+    favorite: quickView === "favorite" ? true : undefined,
+    unfiled: quickView === "unfiled" ? true : undefined,
+    sort
+  }), [query, productId, storeId, tagId, folderId, includeSubfolders, storageId, assetType, quickView, sort]);
+
+  const [pagination, setPagination] = useState({ filters, page: 1 });
+  // Reset during render so a new filter set never requests the previous page.
+  const page = pagination.filters === filters ? pagination.page : 1;
+  if (pagination.filters !== filters) {
+    setPagination({ filters, page });
+  }
+  const totalPages = Math.max(1, Math.ceil(total / ASSET_PAGE_SIZE));
+  const canGoToPreviousPage = !loading && !listError && !batchBusy && page > 1;
+  const canGoToNextPage = !loading && !listError && !batchBusy && page < totalPages;
+
+  const requestAssetPage = useCallback(async () => {
     const req = assetsReq.next();
     setLoading(true);
-    setError(null);
+    setListError(null);
     try {
       const res = await api.listAssets(
-        {
-          q: query.trim() || undefined,
-          productId: productId || undefined,
-          storeId: storeId || undefined,
-          tagId: tagId || undefined,
-          folderId: folderId || undefined,
-          includeSubfolders: folderId ? includeSubfolders : undefined,
-          storageId: storageId || undefined,
-          type: assetType || undefined,
-          favorite: quickView === "favorite" ? true : undefined,
-          unfiled: quickView === "unfiled" ? true : undefined,
-          sort,
-          page: 1,
-          pageSize: 200
-        },
+        { ...filters, page, pageSize: ASSET_PAGE_SIZE },
         { signal: req.signal }
       );
       if (!assetsReq.isCurrent(req.id)) return;
+      const lastPage = Math.max(1, Math.ceil(res.total / ASSET_PAGE_SIZE));
+      if (page > lastPage) {
+        setPagination({ filters, page: lastPage });
+        return;
+      }
       setItems(res.items);
       setTotal(res.total);
       setSelectedIds((prev) => {
         const valid = new Set(res.items.map((item) => item.id));
-        const next = new Set<string>();
-        for (const id of prev) {
-          if (valid.has(id)) next.add(id);
-        }
-        return next;
+        return new Set([...prev].filter((id) => valid.has(id)));
       });
     } catch (err) {
       if (!assetsReq.isCurrent(req.id) || isAbortError(err)) return;
-      setError(err instanceof Error ? err.message : "加载素材列表失败");
+      setItems([]);
+      setTotal(0);
+      setSelectedIds(new Set());
+      setLightboxIndex(null);
+      setListError(err instanceof Error ? err.message : "加载素材列表失败");
     } finally {
       assetsReq.finish(req.id);
       if (assetsReq.isCurrent(req.id)) {
         setLoading(false);
       }
     }
-  }, [
-    assetsReq,
-    query,
-    productId,
-    storeId,
-    tagId,
-    folderId,
-    includeSubfolders,
-    storageId,
-    assetType,
-    quickView,
-    sort
-  ]);
+  }, [assetsReq, filters, page]);
 
-  useEffect(() => {
+  // Mutations can finish after navigation. Refresh the committed query and page.
+  const requestAssetPageRef = useRef<typeof requestAssetPage | null>(null);
+  const loadAssets = useCallback(async () => {
+    await requestAssetPageRef.current?.();
+  }, []);
+
+  useLayoutEffect(() => {
+    setItems([]);
+    setTotal(0);
+    setSelectedIds(new Set());
+    setLightboxIndex(null);
+    setListError(null);
+    setLoading(true);
+    if (scrollParentRef.current) scrollParentRef.current.scrollTop = 0;
+
     const timer = window.setTimeout(() => {
-      void loadAssets();
+      void requestAssetPage();
     }, 150);
+    requestAssetPageRef.current = () => {
+      window.clearTimeout(timer);
+      return requestAssetPage();
+    };
     return () => {
+      requestAssetPageRef.current = null;
       window.clearTimeout(timer);
       assetsReq.abort();
     };
-  }, [assetsReq, loadAssets]);
+  }, [assetsReq, requestAssetPage]);
 
-  const syncInspectorFields = (detail: AssetDetail) => {
+  const selectAsset = useCallback((id: string | null) => {
+    // Async completions must see the new selection before React commits it.
+    if (activeAssetIdRef.current === id) return;
+    activeAssetIdRef.current = id;
+    setActiveAssetId(id);
+  }, []);
+
+  const applyInspectorDetail = useCallback((detail: AssetDetail, requestId?: number) => {
+    if (activeAssetIdRef.current !== detail.id) return false;
+    if (requestId === undefined) {
+      activeAssetReq.abort();
+      setInspectorLoading(false);
+    } else if (!activeAssetReq.isCurrent(requestId)) {
+      return false;
+    }
+    setAssetDetail(detail);
     setEditName(detail.name);
     setEditPurpose(detail.purpose || "other");
     setEditFolderId(detail.folderId || "");
@@ -319,19 +361,19 @@ export function AssetsPage() {
     setEditNotes(detail.notes || "");
     setEditTagIds(detail.tags.map((t) => t.id));
     setEditProductIds(detail.products.map((p) => p.id));
-  };
+    return true;
+  }, [activeAssetReq]);
 
   const loadActiveAsset = useCallback(
     async (assetId: string) => {
+      if (activeAssetIdRef.current !== assetId) return;
       const req = activeAssetReq.next();
       setInspectorLoading(true);
       try {
         const detail = await api.getAsset(assetId, { signal: req.signal });
-        if (!activeAssetReq.isCurrent(req.id)) return;
-        setActiveAsset(detail);
-        syncInspectorFields(detail);
+        if (detail.id === assetId) applyInspectorDetail(detail, req.id);
       } catch (err) {
-        if (!activeAssetReq.isCurrent(req.id) || isAbortError(err)) return;
+        if (activeAssetIdRef.current !== assetId || !activeAssetReq.isCurrent(req.id) || isAbortError(err)) return;
         setError(err instanceof Error ? err.message : "加载素材详情失败");
       } finally {
         activeAssetReq.finish(req.id);
@@ -340,22 +382,20 @@ export function AssetsPage() {
         }
       }
     },
-    [activeAssetReq]
+    [activeAssetReq, applyInspectorDetail]
   );
 
-  useEffect(() => {
-    if (!activeAssetId) {
-      activeAssetReq.abort();
-      setInspectorLoading(false);
-      setActiveAsset(null);
-      return;
-    }
+  useLayoutEffect(() => {
+    activeAssetIdRef.current = activeAssetId;
+    setAssetDetail(null);
     setVersionFormOpen(false);
     setVersionChangeNote("");
     setVersionPromptText("");
     setVersionSetCurrent(true);
-    void loadActiveAsset(activeAssetId);
+    if (activeAssetId) void loadActiveAsset(activeAssetId);
+    else setInspectorLoading(false);
     return () => {
+      activeAssetIdRef.current = null;
       activeAssetReq.abort();
     };
   }, [activeAssetId, activeAssetReq, loadActiveAsset]);
@@ -364,13 +404,12 @@ export function AssetsPage() {
     if (!activeAssetId || lightboxIndex !== null || confirmDialog || uploadModalOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && window.innerWidth < 1280) {
-        setActiveAssetId(null);
-        setActiveAsset(null);
+        selectAsset(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeAssetId, lightboxIndex, confirmDialog, uploadModalOpen]);
+  }, [activeAssetId, lightboxIndex, confirmDialog, uploadModalOpen, selectAsset]);
 
   const hasActiveFilters = Boolean(
     quickView !== "all" ||
@@ -438,9 +477,9 @@ export function AssetsPage() {
     setTagId(urlTagId);
     setQuery(urlQ);
     if (urlAssetId) {
-      setActiveAssetId(urlAssetId);
+      selectAsset(urlAssetId);
     }
-  }, [searchParams, location.key, setSearchParams]);
+  }, [searchParams, location.key, setSearchParams, selectAsset]);
 
   const resetAllFilters = () => {
     setQuickView("all");
@@ -525,13 +564,8 @@ export function AssetsPage() {
 
   const handleToggleFavorite = async (item: AssetListItem) => {
     try {
-      const updated = await api.updateAsset(item.id, { isFavorite: !item.isFavorite });
-      setItems((prev) =>
-        prev.map((row) => (row.id === item.id ? { ...row, isFavorite: updated.isFavorite } : row))
-      );
-      if (activeAsset?.id === item.id) {
-        setActiveAsset(updated);
-      }
+      await api.updateAsset(item.id, { isFavorite: !item.isFavorite });
+      await loadAssets();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "更新收藏状态失败");
     }
@@ -549,6 +583,7 @@ export function AssetsPage() {
   ) => {
     setError(null);
     setNotice(null);
+    const previousAssetId = activeAssetIdRef.current;
     const res = await api.uploadAssets(files, options);
     setNotice(
       `成功上传 ${res.uploadedCount} 个素材${
@@ -557,7 +592,9 @@ export function AssetsPage() {
     );
     if (closeModal) setUploadModalOpen(false);
     await Promise.all([loadAssets(), loadTaxonomy()]);
-    if (res.items[0]) setActiveAssetId(res.items[0].id);
+    if (requestAssetPageRef.current && activeAssetIdRef.current === previousAssetId && res.items[0]) {
+      selectAsset(res.items[0].id);
+    }
   };
 
   const { draggingOver, dropProps: workspaceDropProps } = useFileDrop((files) => {
@@ -628,16 +665,19 @@ export function AssetsPage() {
           const deletedSet = getFolderSubtreeIdSet(folderTree.nodeMap, folder.id);
           deletedSet.add(folder.id);
           await api.deleteFolder(folder.id, { recursive: hasSubfolders });
-          if (folderId && deletedSet.has(folderId)) {
+          const changesFolder = folderId && deletedSet.has(folderId);
+          if (changesFolder) {
             setFolderId(folder.parentId && !deletedSet.has(folder.parentId) ? folder.parentId : "");
           }
           if (batchFolderId && deletedSet.has(batchFolderId)) setBatchFolderId("");
-          if (editFolderId && deletedSet.has(editFolderId)) setEditFolderId("");
+          if (activeAsset && activeAssetIdRef.current === activeAsset.id) {
+            setEditFolderId((id) => (deletedSet.has(id) ? "" : id));
+          }
           if (uploadTargetFolderId && deletedSet.has(uploadTargetFolderId)) {
             setUploadTargetFolderId("");
           }
           setConfirmDialog(null);
-          await Promise.all([loadTaxonomy(), loadAssets()]);
+          await Promise.all([loadTaxonomy(), changesFolder ? undefined : loadAssets()]);
         } catch (err) {
           setError(err instanceof ApiClientError ? err.message : "删除文件夹失败");
         } finally {
@@ -675,8 +715,7 @@ export function AssetsPage() {
         tagIds: editTagIds,
         productIds: editProductIds
       });
-      setActiveAsset(updated);
-      syncInspectorFields(updated);
+      applyInspectorDetail(updated);
       setNotice("素材元数据已保存");
       await Promise.all([loadAssets(), loadTaxonomy()]);
     } catch (err) {
@@ -713,11 +752,11 @@ export function AssetsPage() {
       promptText: versionPromptText.trim() || undefined,
       setAsCurrent: versionSetCurrent
     });
-    setActiveAsset(res.asset);
-    syncInspectorFields(res.asset);
-    setVersionChangeNote("");
-    setVersionPromptText("");
-    setVersionFormOpen(false);
+    if (applyInspectorDetail(res.asset)) {
+      setVersionChangeNote("");
+      setVersionPromptText("");
+      setVersionFormOpen(false);
+    }
     setNotice(
       `已追加新版本 V${res.version.versionNo}（旧版本完整保留${
         res.deduplicated ? "，复用已有底层文件" : ""
@@ -732,8 +771,7 @@ export function AssetsPage() {
     setError(null);
     try {
       const updated = await api.switchAssetCurrentVersion(activeAsset.id, versionId);
-      setActiveAsset(updated);
-      syncInspectorFields(updated);
+      applyInspectorDetail(updated);
       setNotice(`已将当前展示版本切换为 V${versionNo}`);
       await loadAssets();
     } catch (err) {
@@ -754,8 +792,7 @@ export function AssetsPage() {
         setError(null);
         try {
           await api.batchAssets({ assetIds: [asset.id], action: "soft_delete" });
-          setActiveAssetId(null);
-          setActiveAsset(null);
+          if (activeAssetIdRef.current === asset.id) selectAsset(null);
           setConfirmDialog(null);
           setNotice("素材已移入回收站");
           await Promise.all([loadAssets(), loadTaxonomy()]);
@@ -782,23 +819,26 @@ export function AssetsPage() {
   ) => {
     const assetIds = Array.from(selectedIds);
     if (assetIds.length === 0) return;
+    const requestPage = requestAssetPageRef.current;
     setBatchBusy(true);
     setError(null);
     setNotice(null);
     try {
       const res = await api.batchAssets({ assetIds, action, ...extra });
       setNotice(`批量操作已完成，影响 ${res.affectedCount} 个素材`);
+      const currentAssetId = activeAssetIdRef.current;
+      const affectsInspector = currentAssetId && assetIds.includes(currentAssetId);
       if (action === "soft_delete") {
-        setSelectedIds(new Set());
-        if (activeAssetId && selectedIds.has(activeAssetId)) {
-          setActiveAssetId(null);
-          setActiveAsset(null);
+        if (requestPage === requestAssetPageRef.current) {
+          setSelectedIds((ids) => new Set([...ids].filter((id) => !selectedIds.has(id))));
         }
+        if (affectsInspector) selectAsset(null);
       }
-      await Promise.all([loadAssets(), loadTaxonomy()]);
-      if (activeAssetId && action !== "soft_delete") {
-        await loadActiveAsset(activeAssetId);
-      }
+      await Promise.all([
+        loadAssets(),
+        loadTaxonomy(),
+        action !== "soft_delete" && affectsInspector ? loadActiveAsset(currentAssetId) : undefined
+      ]);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "批量操作失败");
     } finally {
@@ -821,6 +861,7 @@ export function AssetsPage() {
     const assetIds = Array.from(selectedIds);
     if (assetIds.length === 0) return;
     if (action === "soft_delete") {
+      const requestPage = requestAssetPageRef.current;
       setConfirmDialog({
         title: "批量移入回收站",
         description: `确定将已选中的 ${assetIds.length} 个素材移入回收站吗？移入后可在回收站恢复。`,
@@ -828,7 +869,9 @@ export function AssetsPage() {
         tone: "danger",
         onConfirm: async () => {
           setConfirmDialog(null);
-          await executeBatch(action, extra);
+          if (requestPage === requestAssetPageRef.current) {
+            await executeBatch(action, extra);
+          }
         }
       });
       return;
@@ -888,6 +931,7 @@ export function AssetsPage() {
           <button
             type="button"
             onClick={() => {
+              setError(null);
               void loadAssets();
               void loadTaxonomy();
             }}
@@ -900,7 +944,7 @@ export function AssetsPage() {
           <button
             type="button"
             onClick={() => void handleStandardOpenExport()}
-            disabled={exportingStandard || total === 0}
+            disabled={exportingStandard || loading || total === 0}
             className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
           >
             <Download className="h-3.5 w-3.5" />
@@ -1440,6 +1484,18 @@ export function AssetsPage() {
               <div className="flex h-full items-center justify-center text-xs text-gray-400">
                 正在加载素材库...
               </div>
+            ) : listError ? (
+              <div role="alert" className="flex h-full flex-col items-center justify-center gap-2 text-center text-xs text-rose-700">
+                <AlertCircle className="h-5 w-5" />
+                <p>{listError}</p>
+                <button
+                  type="button"
+                  onClick={() => void loadAssets()}
+                  className="rounded-md border border-gray-200 px-2.5 py-1 text-gray-700 hover:bg-gray-50"
+                >
+                  重试
+                </button>
+              </div>
             ) : items.length === 0 ? (
               <div className="flex h-full flex-col items-center justify-center rounded-xl border border-dashed border-gray-200 bg-gray-50/50 p-8 text-center">
                 <Upload className="h-9 w-9 text-gray-300" />
@@ -1476,7 +1532,7 @@ export function AssetsPage() {
                         className="pb-1.5"
                       >
                         <div
-                          onClick={() => setActiveAssetId(item.id)}
+                          onClick={() => selectAsset(item.id)}
                           onDoubleClick={() => setLightboxIndex(virtualRow.index)}
                           className={`flex h-full cursor-pointer items-center gap-3 rounded-lg border px-2.5 text-xs transition-colors ${
                             isActive
@@ -1576,7 +1632,7 @@ export function AssetsPage() {
                         return (
                           <div
                             key={item.id}
-                            onClick={() => setActiveAssetId(item.id)}
+                            onClick={() => selectAsset(item.id)}
                             onDoubleClick={() => setLightboxIndex(itemIndex)}
                             className={`group flex cursor-pointer flex-col overflow-hidden rounded-xl border bg-white transition-all ${
                               isActive
@@ -1675,6 +1731,36 @@ export function AssetsPage() {
               </div>
             )}
           </div>
+
+          <nav aria-label="素材分页" className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-gray-200 bg-white px-3 py-2 text-xs text-gray-600">
+            <span aria-live="polite">
+              {listError ? "加载失败" : loading && items.length === 0 ? `正在加载第 ${page} 页…` : items.length > 0
+                ? `第 ${(page - 1) * ASSET_PAGE_SIZE + 1}–${(page - 1) * ASSET_PAGE_SIZE + items.length} 条，共 ${total} 条`
+                : "共 0 条"}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                aria-disabled={!canGoToPreviousPage}
+                onClick={() => {
+                  if (canGoToPreviousPage) setPagination({ filters, page: page - 1 });
+                }}
+                className="rounded-md border border-gray-200 px-2.5 py-1 hover:bg-gray-50 aria-disabled:opacity-40"
+              >
+                上一页
+              </button>
+              <button
+                type="button"
+                aria-disabled={!canGoToNextPage}
+                onClick={() => {
+                  if (canGoToNextPage) setPagination({ filters, page: page + 1 });
+                }}
+                className="rounded-md border border-gray-200 px-2.5 py-1 hover:bg-gray-50 aria-disabled:opacity-40"
+              >
+                下一页
+              </button>
+            </div>
+          </nav>
         </div>
 
         {/* Right Inspector Panel (desktop docked + <xl slide-over drawer) */}
@@ -1701,10 +1787,7 @@ export function AssetsPage() {
                 <span className="font-semibold text-gray-900">素材详情</span>
                 <button
                   type="button"
-                  onClick={() => {
-                    setActiveAssetId(null);
-                    setActiveAsset(null);
-                  }}
+                  onClick={() => selectAsset(null)}
                   aria-label="关闭素材详情"
                   className="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600"
                 >
@@ -2129,10 +2212,7 @@ export function AssetsPage() {
         {activeAssetId && (
           <div
             className="fixed inset-0 z-30 bg-gray-900/35 backdrop-blur-[1px] xl:hidden"
-            onClick={() => {
-              setActiveAssetId(null);
-              setActiveAsset(null);
-            }}
+            onClick={() => selectAsset(null)}
           />
         )}
       </div>
