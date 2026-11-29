@@ -122,13 +122,46 @@ export function getJobById(db: AppDatabase, jobId: string): JobRecord {
   return mapJobRow(row);
 }
 
+function requeueFailedJobArtifact(
+  db: AppDatabase, job: Pick<JobRow, "id" | "type" | "payload_json">, now: string
+): void {
+  if (job.type !== "backup" && job.type !== "export_zip") return;
+
+  let payload: Record<string, unknown> | null;
+  try {
+    payload = JSON.parse(job.payload_json) as Record<string, unknown> | null;
+  } catch {
+    return;
+  }
+  const artifactId = job.type === "backup" ? payload?.backupId : payload?.exportId;
+  if (typeof artifactId !== "string" || artifactId.trim() === "") return;
+
+  if (job.type === "backup") {
+    db.raw
+      .prepare(
+        `UPDATE backups
+         SET status = 'creating', last_error = NULL
+         WHERE id = ? AND job_id = ? AND status = 'failed'`
+      )
+      .run(artifactId, job.id);
+  } else {
+    db.raw
+      .prepare(
+        `UPDATE exports
+         SET status = 'queued', last_error = NULL, updated_at = ?
+         WHERE id = ? AND job_id = ? AND status = 'failed'`
+      )
+      .run(now, artifactId, job.id);
+  }
+}
+
 export function retryJob(db: AppDatabase, actorUserId: string, jobId: string): JobRecord {
   const now = new Date().toISOString();
 
   db.transaction(() => {
     const existing = db.raw
-      .prepare("SELECT id, type, status FROM jobs WHERE id = ?")
-      .get(jobId) as { id: string; type: JobType; status: JobStatus } | undefined;
+      .prepare("SELECT id, type, status, payload_json FROM jobs WHERE id = ?")
+      .get(jobId) as Pick<JobRow, "id" | "type" | "status" | "payload_json"> | undefined;
 
     if (!existing) {
       throw new AppError(404, "NOT_FOUND", "指定的后台任务不存在");
@@ -158,6 +191,8 @@ export function retryJob(db: AppDatabase, actorUserId: string, jobId: string): J
          WHERE id = ?`
       )
       .run(now, now, jobId);
+
+    requeueFailedJobArtifact(db, existing, now);
 
     recordActivity(db, {
       actorUserId,

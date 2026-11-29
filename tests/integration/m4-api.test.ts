@@ -1162,9 +1162,40 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       expect(readReadyRow.get(readyId)).toEqual(readyRow);
       expect(history.items.find((item) => item.id === sibling.artifact.id)).toEqual(sibling.artifact);
       expect(await request<JobRecord>("GET", `/api/v1/jobs/${sibling.job.id}`, 200)).toEqual(sibling.job);
-      expect(await request<JobRecord>("POST", `${jobUrl}/retry`, 200)).toMatchObject({
-        id: target.job.id, status: "queued", cancelRequested: false, payload: target.job.payload
+      if (table === "exports") {
+        // Also exercise manual retry from a terminal failed job.
+        db.raw.prepare("UPDATE jobs SET status = 'failed', cancel_requested = 0, last_error = ? WHERE id = ?")
+          .run("导出失败", target.job.id);
+        db.raw.prepare("UPDATE exports SET last_error = ?, updated_at = ? WHERE id = ?")
+          .run("导出失败", "2020-01-01T00:00:00.000Z", target.artifact.id);
+      }
+      const jobBeforeRetry = await request<JobRecord>("GET", jobUrl, 200);
+      const historyBeforeRetry = await list();
+      db.raw.exec(`CREATE TEMP TRIGGER reject_job_retry BEFORE INSERT ON activity_events
+        WHEN NEW.action = 'job.retry'
+        BEGIN SELECT RAISE(ABORT, 'reject job retry'); END`);
+      try {
+        await request<unknown>("POST", `${jobUrl}/retry`, 500);
+      } finally {
+        db.raw.exec("DROP TRIGGER reject_job_retry");
+      }
+      expect(await request<JobRecord>("GET", jobUrl, 200)).toEqual(jobBeforeRetry);
+      expect(await list()).toEqual(historyBeforeRetry);
+
+      const retriedJob = await request<JobRecord>("POST", `${jobUrl}/retry`, 200);
+      expect(retriedJob).toMatchObject({
+        id: target.job.id, status: "queued", cancelRequested: false, lastError: null, payload: target.job.payload
       });
+      const retryHistory = await list();
+      expect(retryHistory.total).toBe(total);
+      expect(retryHistory.items.find((item) => item.id === target.artifact.id)).toMatchObject({
+        jobId: target.job.id, status: pending, lastError: null,
+        ...(table === "exports" ? { updatedAt: retriedJob.updatedAt } : {})
+      });
+      expect(retryHistory.items.filter((item) => item.id !== target.artifact.id)).toEqual(
+        history.items.filter((item) => item.id !== target.artifact.id)
+      );
+      expect(readReadyRow.get(readyId)).toEqual(readyRow);
       retried.push({ jobId: target.job.id, artifactId: target.artifact.id, total, list });
     }
 
