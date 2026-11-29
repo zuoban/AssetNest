@@ -63,6 +63,7 @@ import {
   isUsableSkuImage,
   mergeUploadBatch,
   reuseSkuImages,
+  selectReusableGroupItems,
   setItemInput,
   type SetItemInput
 } from "../components/listingWorkbenchAssetSets";
@@ -194,7 +195,7 @@ function SortableCarouselCard({
               <span>{item.isDuplicateVersion ? "同版本重复引用" : "同素材重复出现"}</span>
             </div>
           )}
-          {item.hasNewerVersion && (
+          {item.hasNewerVersion && !item.assetDeleted && (
             <button
               type="button"
               onClick={() => onUpgrade(item.id)}
@@ -296,7 +297,7 @@ function SortableLinearRow({ item, index, highlighted, previewSelected, onPrevie
 
       <div className="flex shrink-0 items-center gap-1.5">
         <button type="button" onClick={onReplace} className="rounded-md border border-blue-200 px-2 py-1 text-[11px] text-blue-700 hover:bg-blue-50">原位替换</button>
-        {item.hasNewerVersion && (
+        {item.hasNewerVersion && !item.assetDeleted && (
           <button
             type="button"
             onClick={() => onUpgrade(item.id)}
@@ -705,8 +706,9 @@ function ListingWorkbench({ id }: { id?: string }) {
   };
 
   const handleUpgradeSetItem = (kind: AssetSetKind, itemId: string) => {
-    const version = assetSets?.sets[kind].items.find((item) => item.id === itemId)?.latestVersionId;
-    if (!version) return;
+    const targetItem = assetSets?.sets[kind].items.find((item) => item.id === itemId);
+    if (!targetItem || targetItem.assetDeleted || !targetItem.hasNewerVersion || !targetItem.latestVersionId) return;
+    const version = targetItem.latestVersionId;
     void editSetItem(kind, itemId, (items, index) => items.map((item, i) => ({
       ...setItemInput(item), assetVersionId: i === index ? version : item.assetVersionId
     })), "已升级该条目的固定素材版本");
@@ -882,6 +884,15 @@ function ListingWorkbench({ id }: { id?: string }) {
     const source = pickerSiblingSets.sets[pickerKind].items;
     const current = assetSets.sets[pickerKind].items;
     if (!source.length || pickerReplaceItem || (pickerKind === "sku" && pickerSkuTargets.length > 0)) return;
+    const groupSelection = pickerKind === "sku" ? null : selectReusableGroupItems(source);
+    if (groupSelection && groupSelection.items.length === 0) {
+      setPickerError(`来源链接的${ASSET_GROUP_LABELS[pickerKind]}素材均已移入回收站，无法复用`);
+      return;
+    }
+    const skippedNote =
+      groupSelection && groupSelection.skippedDeletedCount > 0
+        ? `（已跳过 ${groupSelection.skippedDeletedCount} 项已移入回收站的素材）`
+        : "";
     const apply = (requireUnchanged: boolean) => finishPickerWrite(pickerKind, (latest) => {
       if (requireUnchanged && (latest.length !== current.length || latest.some((item, index) => item.id !== current[index]?.id))) {
         throw new Error("目标素材组在确认前已更新，请检查后重新确认");
@@ -895,14 +906,23 @@ function ListingWorkbench({ id }: { id?: string }) {
         }
         return reused;
       }
-      return source.map(setItemInput);
-    }, pickerKind === "sku" ? "已按商品 SKU 匹配复用图片" : "已按原顺序复用整组固定版本");
-    if (pickerKind === "sku" ? overwrite : current.length > 0) {
+      return groupSelection!.items;
+    }, pickerKind === "sku" ? "已按商品 SKU 匹配复用图片" : `已按原顺序复用 ${groupSelection!.items.length} 项固定版本${skippedNote}`);
+    if (pickerKind === "sku" ? overwrite : current.length > 0 || (groupSelection?.skippedDeletedCount ?? 0) > 0) {
       setConfirmDialog({
-        title: pickerKind === "sku" ? "覆盖匹配 SKU 的图片" : `替换当前${ASSET_GROUP_LABELS[pickerKind]}`,
-        description: pickerKind === "sku" ? "按商品 SKU 匹配。已有图片的匹配项将换为来源链接的固定版本，未匹配项保留。"
-          : `当前组的 ${current.length} 项引用将替换为来源链接的 ${source.length} 项，沿用来源顺序。`,
-        confirmLabel: "确认覆盖",
+        title:
+          pickerKind === "sku"
+            ? "覆盖匹配 SKU 的图片"
+            : current.length > 0
+              ? `替换当前${ASSET_GROUP_LABELS[pickerKind]}`
+              : `复用${ASSET_GROUP_LABELS[pickerKind]}可用素材`,
+        description:
+          pickerKind === "sku"
+            ? "按商品 SKU 匹配。已有图片的匹配项将换为来源链接的固定版本，未匹配项保留。"
+            : current.length > 0
+              ? `当前组的 ${current.length} 项引用将替换为来源链接的 ${groupSelection!.items.length} 项可用素材，沿用来源顺序${skippedNote}。`
+              : `来源链接包含 ${groupSelection!.skippedDeletedCount} 项已移入回收站的素材，本次将按原顺序复用其余 ${groupSelection!.items.length} 项可用素材。`,
+        confirmLabel: pickerKind === "sku" || current.length > 0 ? "确认覆盖" : "确认复用",
         tone: "warning",
         onConfirm: async () => {
           setConfirmBusy(true);
@@ -1626,7 +1646,7 @@ function ListingWorkbench({ id }: { id?: string }) {
                                       : "—"}{" "}
                                     · {formatBytes(boundItem.sizeBytes)}
                                   </div>
-                                  {boundItem.hasNewerVersion && (
+                                  {boundItem.hasNewerVersion && !boundItem.assetDeleted && (
                                     <button
                                       type="button"
                                       onClick={() => handleUpgradeSetItem("sku", boundItem.id)}

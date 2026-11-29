@@ -4,6 +4,7 @@ import {
   buildSiblingSwitcherItems,
   mergeUploadBatch,
   reuseSkuImages,
+  selectReusableGroupItems,
   setItemInput
 } from "../../src/web/components/listingWorkbenchAssetSets";
 
@@ -71,5 +72,25 @@ describe("buildSiblingSwitcherItems", () => {
   it("keeps existing order without duplicating when the active listing is already included", () => {
     const withCurrent = [topSiblings[0]!, current, topSiblings[1]!];
     expect(buildSiblingSwitcherItems(withCurrent, current)).toBe(withCurrent);
+  });
+});
+
+describe("selectReusableGroupItems", () => {
+  it("skips soft-deleted source items while preserving active item order and skipped count", () => {
+    const source = [
+      { ...image("v1"), assetDeleted: false } as AssetSetItemRecord,
+      { ...image("v2"), assetDeleted: true } as AssetSetItemRecord,
+      { ...image("v3"), assetDeleted: false } as AssetSetItemRecord
+    ];
+    expect(selectReusableGroupItems(source)).toEqual({
+      items: [image("v1"), image("v3")],
+      skippedDeletedCount: 1
+    });
+
+    const allDeleted = [{ ...image("v2"), assetDeleted: true } as AssetSetItemRecord];
+    expect(selectReusableGroupItems(allDeleted)).toEqual({
+      items: [],
+      skippedDeletedCount: 1
+    });
   });
 });

@@ -78,26 +78,11 @@ interface SetItemJoinedRow {
   created_at: string;
 }
 
-export function getListingAssetSets(
+function buildListingAssetSetsFromRows(
   db: AppDatabase,
-  listingId: string
+  listingId: string,
+  setRows: Array<{ id: string; kind: AssetSetKind; updated_at: string }>
 ): ListingAssetSetsResponse {
-  ensureActiveListing(db, listingId);
-
-  const now = new Date().toISOString();
-  let setRows = db.raw
-    .prepare("SELECT id, kind, updated_at FROM asset_sets WHERE listing_id = ?")
-    .all(listingId) as Array<{ id: string; kind: AssetSetKind; updated_at: string }>;
-
-  if (setRows.length < ASSET_SET_KINDS.length) {
-    db.transaction(() => {
-      ensureListingAssetSetsInTx(db, listingId, now);
-    });
-    setRows = db.raw
-      .prepare("SELECT id, kind, updated_at FROM asset_sets WHERE listing_id = ?")
-      .all(listingId) as Array<{ id: string; kind: AssetSetKind; updated_at: string }>;
-  }
-
   const itemRows = db.raw
     .prepare(
       `SELECT
@@ -105,7 +90,7 @@ export function getListingAssetSets(
          av.asset_id, a.name AS asset_name, a.asset_type, a.deleted_at AS asset_deleted_at,
          av.original_filename, av.version_no, a.current_version_id,
          (SELECT MAX(av2.version_no) FROM asset_versions av2 WHERE av2.asset_id = av.asset_id) AS latest_version_no,
-         (SELECT av3.id FROM asset_versions av3 WHERE av3.asset_id = av.asset_id ORDER BY av3.version_no DESC LIMIT 1) AS latest_version_id,
+         (SELECT av3.id FROM asset_versions av3 WHERE av3.asset_id = av.asset_id ORDER BY av3.version_no DESC, av3.id DESC LIMIT 1) AS latest_version_id,
          av.thumb_status,
          f.storage_id, sp.status AS storage_status, f.sha256, f.size_bytes,
          f.mime_type, f.ext, f.width, f.height, f.duration_ms,
@@ -143,13 +128,7 @@ export function getListingAssetSets(
     }
 
     const items: AssetSetItemRecord[] = rows.map((row) => {
-      const preferredLatestId =
-        row.latest_version_no > row.version_no
-          ? row.latest_version_id
-          : row.current_version_id ?? row.latest_version_id;
-      const hasNewerVersion =
-        row.latest_version_no > row.version_no ||
-        (Boolean(row.current_version_id) && row.current_version_id !== row.asset_version_id);
+      const hasNewerVersion = row.latest_version_no > row.version_no;
 
       return {
         id: row.id,
@@ -163,7 +142,7 @@ export function getListingAssetSets(
         assetDeleted: row.asset_deleted_at !== null,
         originalFilename: row.original_filename,
         versionNo: row.version_no,
-        latestVersionId: preferredLatestId,
+        latestVersionId: row.latest_version_id,
         latestVersionNo: row.latest_version_no,
         hasNewerVersion,
         thumbStatus: row.thumb_status,
@@ -197,6 +176,44 @@ export function getListingAssetSets(
   return { listingId, sets };
 }
 
+function buildListingAssetSetsInTx(
+  db: AppDatabase,
+  listingId: string,
+  now: string
+): ListingAssetSetsResponse {
+  let setRows = db.raw
+    .prepare("SELECT id, kind, updated_at FROM asset_sets WHERE listing_id = ?")
+    .all(listingId) as Array<{ id: string; kind: AssetSetKind; updated_at: string }>;
+
+  if (setRows.length < ASSET_SET_KINDS.length) {
+    ensureListingAssetSetsInTx(db, listingId, now);
+    setRows = db.raw
+      .prepare("SELECT id, kind, updated_at FROM asset_sets WHERE listing_id = ?")
+      .all(listingId) as Array<{ id: string; kind: AssetSetKind; updated_at: string }>;
+  }
+
+  return buildListingAssetSetsFromRows(db, listingId, setRows);
+}
+
+export function getListingAssetSets(
+  db: AppDatabase,
+  listingId: string
+): ListingAssetSetsResponse {
+  ensureActiveListing(db, listingId);
+  const setRows = db.raw
+    .prepare("SELECT id, kind, updated_at FROM asset_sets WHERE listing_id = ?")
+    .all(listingId) as Array<{ id: string; kind: AssetSetKind; updated_at: string }>;
+
+  if (setRows.length < ASSET_SET_KINDS.length) {
+    return db.transaction(() => {
+      ensureActiveListing(db, listingId);
+      return buildListingAssetSetsInTx(db, listingId, new Date().toISOString());
+    });
+  }
+
+  return buildListingAssetSetsFromRows(db, listingId, setRows);
+}
+
 export interface ReplaceAssetSetItemInput {
   assetVersionId: string;
   listingSkuId?: string | null;
@@ -210,19 +227,64 @@ export function replaceListingAssetSet(
   items: ReplaceAssetSetItemInput[],
   expectedItemIds?: string[]
 ): ListingAssetSetsResponse {
+  const normalizedItems = items.map((item) => {
+    const assetVersionId = item.assetVersionId.trim();
+    if (!assetVersionId) {
+      throw new AppError(400, "VALIDATION_ERROR", "素材版本 ID 不能为空");
+    }
+    const listingSkuId = kind === "sku" ? item.listingSkuId?.trim() || null : null;
+    return { assetVersionId, listingSkuId };
+  });
+
   const now = new Date().toISOString();
-  db.transaction(() => {
+  return db.transaction(() => {
     ensureActiveListing(db, listingId);
 
-    const uniqueVersionIds = Array.from(new Set(items.map((item) => item.assetVersionId)));
+    const setMap = ensureListingAssetSetsInTx(db, listingId, now);
+    const setId = setMap[kind];
+    const currentItems = db.raw
+      .prepare(
+        "SELECT id, asset_version_id, listing_sku_id FROM asset_set_items WHERE set_id = ? ORDER BY position ASC, created_at ASC, id ASC"
+      )
+      .all(setId) as Array<{
+      id: string;
+      asset_version_id: string;
+      listing_sku_id: string | null;
+    }>;
+
+    if (expectedItemIds !== undefined) {
+      if (
+        currentItems.length !== expectedItemIds.length ||
+        currentItems.some((item, index) => item.id !== expectedItemIds[index])
+      ) {
+        throw new AppError(409, "CONFLICT", "这个图组已在其他页面更新，请检查最新内容后重试");
+      }
+    }
+
+    const uniqueVersionIds = Array.from(new Set(normalizedItems.map((item) => item.assetVersionId)));
+    const foundMap = new Map<
+      string,
+      { id: string; asset_name: string; asset_deleted_at: string | null }
+    >();
     if (uniqueVersionIds.length > 0) {
       const placeholders = uniqueVersionIds.map(() => "?").join(", ");
       const found = db.raw
-        .prepare(`SELECT id FROM asset_versions WHERE id IN (${placeholders})`)
-        .all(...uniqueVersionIds) as Array<{ id: string }>;
-      const foundSet = new Set(found.map((row) => row.id));
+        .prepare(
+          `SELECT av.id, a.name AS asset_name, a.deleted_at AS asset_deleted_at
+           FROM asset_versions av
+           JOIN assets a ON a.id = av.asset_id
+           WHERE av.id IN (${placeholders})`
+        )
+        .all(...uniqueVersionIds) as Array<{
+        id: string;
+        asset_name: string;
+        asset_deleted_at: string | null;
+      }>;
+      for (const row of found) {
+        foundMap.set(row.id, row);
+      }
       for (const vid of uniqueVersionIds) {
-        if (!foundSet.has(vid)) {
+        if (!foundMap.has(vid)) {
           throw new AppError(404, "NOT_FOUND", `素材版本 "${vid}" 不存在`);
         }
       }
@@ -237,7 +299,7 @@ export function replaceListingAssetSet(
         ).map((row) => row.id)
       );
 
-      for (const item of items) {
+      for (const item of normalizedItems) {
         if (!item.listingSkuId) {
           throw new AppError(400, "VALIDATION_ERROR", "SKU 图集合中的每一项都必须绑定具体的 Listing SKU");
         }
@@ -247,17 +309,26 @@ export function replaceListingAssetSet(
       }
     }
 
-    const setMap = ensureListingAssetSetsInTx(db, listingId, now);
-    const setId = setMap[kind];
-    if (expectedItemIds) {
-      const current = db.raw
-        .prepare("SELECT id FROM asset_set_items WHERE set_id = ? ORDER BY position, created_at, id")
-        .all(setId) as Array<{ id: string }>;
-      if (
-        current.length !== expectedItemIds.length ||
-        current.some((item, index) => item.id !== expectedItemIds[index])
-      ) {
-        throw new AppError(409, "CONFLICT", "这个图组已在其他页面更新，请检查最新内容后重试");
+    if (normalizedItems.length > 0) {
+      const existingRefCounts = new Map<string, number>();
+      for (const row of currentItems) {
+        const key = `${row.asset_version_id}::${kind === "sku" ? row.listing_sku_id ?? "" : ""}`;
+        existingRefCounts.set(key, (existingRefCounts.get(key) ?? 0) + 1);
+      }
+      const nextRefCounts = new Map<string, number>();
+
+      for (const item of normalizedItems) {
+        const versionRow = foundMap.get(item.assetVersionId)!;
+        const key = `${item.assetVersionId}::${kind === "sku" ? item.listingSkuId ?? "" : ""}`;
+        const nextCount = (nextRefCounts.get(key) ?? 0) + 1;
+        nextRefCounts.set(key, nextCount);
+        if (versionRow.asset_deleted_at !== null && nextCount > (existingRefCounts.get(key) ?? 0)) {
+          throw new AppError(
+            400,
+            "VALIDATION_ERROR",
+            `素材「${versionRow.asset_name}」已移入回收站，无法新加入图组`
+          );
+        }
       }
     }
 
@@ -267,28 +338,30 @@ export function replaceListingAssetSet(
       `INSERT INTO asset_set_items (id, set_id, asset_version_id, listing_sku_id, position, created_at)
        VALUES (?, ?, ?, ?, ?, ?)`
     );
-    items.forEach((item, index) => {
+    normalizedItems.forEach((item, index) => {
       insertItem.run(
         crypto.randomUUID(),
         setId,
         item.assetVersionId,
-        kind === "sku" ? item.listingSkuId ?? null : null,
+        kind === "sku" ? item.listingSkuId : null,
         index,
         now
       );
     });
 
     db.raw.prepare("UPDATE asset_sets SET updated_at = ? WHERE id = ?").run(now, setId);
-    db.raw.prepare("UPDATE listings SET updated_at = ? WHERE id = ?").run(now, listingId);
+    db.raw
+      .prepare("UPDATE listings SET updated_at = ? WHERE id = ? AND deleted_at IS NULL")
+      .run(now, listingId);
 
     recordActivity(db, {
       actorUserId,
       action: "listing.asset_set.update",
       objectType: "asset_set",
       objectId: setId,
-      details: { listingId, kind, itemCount: items.length }
+      details: { listingId, kind, itemCount: normalizedItems.length }
     });
-  });
 
-  return getListingAssetSets(db, listingId);
+    return buildListingAssetSetsInTx(db, listingId, now);
+  });
 }

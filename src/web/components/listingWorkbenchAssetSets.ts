@@ -10,6 +10,17 @@ export function isUsableSkuImage(item: Pick<AssetSetItemRecord, "assetDeleted" |
   return !item.assetDeleted && item.assetType === "image";
 }
 
+export function selectReusableGroupItems(sourceItems: AssetSetItemRecord[]): {
+  items: SetItemInput[];
+  skippedDeletedCount: number;
+} {
+  const usable = sourceItems.filter((item) => !item.assetDeleted);
+  return {
+    items: usable.map(setItemInput),
+    skippedDeletedCount: sourceItems.length - usable.length
+  };
+}
+
 export function reuseSkuImages(
   sourceSkus: ListingSkuRecord[],
   sourceItems: AssetSetItemRecord[],
