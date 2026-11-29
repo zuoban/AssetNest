@@ -67,6 +67,7 @@ export class JobWorker {
   private readonly handlers = new Map<JobType, JobHandler>();
   private readonly activeJobs = new Map<string, Promise<void>>();
   private readonly abortControllers = new Map<string, AbortController>();
+  private readonly idleWaiters = new Set<(error?: Error) => void>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private started = false;
   private stopping = false;
@@ -86,6 +87,14 @@ export class JobWorker {
 
   public registerHandler(type: JobType, handler: JobHandler): void {
     this.handlers.set(type, handler);
+  }
+
+  private reportError(error: unknown, jobId?: string): void {
+    try {
+      this.onError?.(error, jobId);
+    } catch {
+      // Keep reporting failures from interrupting job bookkeeping.
+    }
   }
 
   public recoverStaleJobs(includeUnexpired = false): number {
@@ -161,6 +170,12 @@ export class JobWorker {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    if (this.idleWaiters.size > 0) {
+      const error = new Error("JobWorker 已停止或正在停止");
+      for (const notify of this.idleWaiters) {
+        notify(error);
+      }
+    }
     for (const controller of this.abortControllers.values()) {
       controller.abort();
     }
@@ -170,27 +185,69 @@ export class JobWorker {
   }
 
   public async waitForIdle(timeoutMs = 15_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      await this.tick();
-      if (this.activeJobs.size > 0) {
-        await Promise.allSettled(Array.from(this.activeJobs.values()));
-        continue;
-      }
-      const now = new Date().toISOString();
-      const pending = this.db.raw
-        .prepare(
-          `SELECT COUNT(*) AS count
-           FROM jobs
-           WHERE status = 'queued' AND run_after <= ?`
-        )
-        .get(now) as { count: number };
-      if (Number(pending.count) === 0) {
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 25));
+    if (this.stopping) {
+      throw new Error("JobWorker 已停止或正在停止");
     }
-    throw new Error(`JobWorker.waitForIdle 超时 (${timeoutMs}ms)`);
+
+    const deadline = performance.now() + timeoutMs;
+    const timeoutError = new Error(`JobWorker.waitForIdle 超时 (${timeoutMs}ms)`);
+    let interrupted: Error | undefined;
+    let resume: (() => void) | undefined;
+    const notify = (error?: Error) => {
+      interrupted ??= error;
+      resume?.();
+    };
+    const checkWaiting = () => {
+      if (interrupted) throw interrupted;
+      if (!(performance.now() < deadline)) throw timeoutError;
+    };
+
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const onDeadline = () => {
+      const remaining = deadline - performance.now();
+      if (remaining > 0) {
+        // Node clamps delays above its timer limit to 1ms.
+        timeout = setTimeout(onDeadline, Math.min(Math.ceil(remaining), 2_147_483_647));
+      } else {
+        notify(timeoutError);
+      }
+    };
+
+    this.idleWaiters.add(notify);
+    try {
+      if (Number.isFinite(deadline)) onDeadline();
+      while (true) {
+        checkWaiting();
+        await this.tick();
+        checkWaiting();
+
+        const hasActiveJobs = this.activeJobs.size > 0;
+        if (!hasActiveJobs) {
+          const pending = this.db.raw
+            .prepare(
+              `SELECT COUNT(*) AS count
+               FROM jobs
+               WHERE status = 'queued' AND run_after <= ?`
+            )
+            .get(new Date().toISOString()) as { count: number };
+          if (Number(pending.count) === 0) {
+            return;
+          }
+        }
+
+        let retry: ReturnType<typeof setTimeout> | undefined;
+        await new Promise<void>((resolve) => {
+          resume = resolve;
+          // Active jobs notify us on completion. Retry only if runnable work stayed queued.
+          if (!hasActiveJobs) retry = setTimeout(resolve, 25);
+        });
+        clearTimeout(retry);
+        resume = undefined;
+      }
+    } finally {
+      clearTimeout(timeout);
+      this.idleWaiters.delete(notify);
+    }
   }
 
   public async tick(): Promise<number> {
@@ -200,7 +257,7 @@ export class JobWorker {
     try {
       this.recoverStaleJobs(false);
     } catch (err) {
-      this.onError?.(err);
+      this.reportError(err);
       return 0;
     }
 
@@ -211,13 +268,20 @@ export class JobWorker {
         break;
       }
       claimedCount += 1;
-      const promise = this.executeJob(job).finally(() => {
-        this.activeJobs.delete(job.id);
-        this.abortControllers.delete(job.id);
-        if (!this.stopping) {
-          this.wake();
-        }
-      });
+      const promise = this.executeJob(job)
+        .catch((err) => this.reportError(err, job.id))
+        .finally(() => {
+          this.activeJobs.delete(job.id);
+          this.abortControllers.delete(job.id);
+          if (!this.stopping) {
+            this.wake();
+          }
+          if (this.activeJobs.size === 0) {
+            for (const notify of this.idleWaiters) {
+              notify();
+            }
+          }
+        });
       this.activeJobs.set(job.id, promise);
     }
     return claimedCount;
@@ -284,7 +348,7 @@ export class JobWorker {
         )
         .run(leaseUntil, now, jobId, this.workerId);
     } catch (err) {
-      this.onError?.(err, jobId);
+      this.reportError(err, jobId);
     }
   }
 
@@ -431,7 +495,7 @@ export class JobWorker {
         return;
       }
 
-      this.onError?.(err, job.id);
+      this.reportError(err, job.id);
       const canRetry = !(err instanceof NonRetryableJobError) && job.attempts < job.max_attempts;
 
       this.db.transaction(() => {

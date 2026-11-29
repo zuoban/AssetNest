@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openDatabase } from "../../src/server/db/database.js";
 import { runMigrations } from "../../src/server/db/migrator.js";
 import {
@@ -29,6 +29,152 @@ function createTempDb() {
 }
 
 describe("Persistent JobWorker", () => {
+  it("times out while a manually claimed handler is still running", async () => {
+    const db = createTempDb();
+    vi.useFakeTimers();
+    const worker = new JobWorker(db);
+    const { promise: releaseJob, resolve: finishJob } = Promise.withResolvers<void>();
+    const started = vi.fn<(signal: AbortSignal) => void>();
+    worker.registerHandler("search_reindex", async (_payload, ctx) => {
+      started(ctx.signal);
+      await releaseJob;
+      ctx.throwIfCancelled();
+      return { completed: true };
+    });
+
+    try {
+      const job = enqueueJob(db, { type: "search_reindex", payload: {} });
+      const rejected = vi.fn();
+      const waiting = worker.waitForIdle(100).catch(rejected);
+      expect(started).toHaveBeenCalledOnce();
+      const prepare = vi.spyOn(db.raw, "prepare");
+      vi.setSystemTime(Date.now() - 60_000);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(rejected).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rejected).toHaveBeenCalledExactlyOnceWith(
+        new Error("JobWorker.waitForIdle 超时 (100ms)")
+      );
+      await waiting;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(started.mock.calls[0][0].aborted).toBe(false);
+      expect(getJobById(db, job.id).status).toBe("running");
+
+      finishJob();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getJobById(db, job.id)).toMatchObject({
+        status: "succeeded",
+        result: { completed: true }
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      finishJob();
+      await worker.stop();
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
+  it("rejects idle waits when stop begins and still drains the active handler", async () => {
+    const db = createTempDb();
+    vi.useFakeTimers();
+    const worker = new JobWorker(db);
+    const { promise: releaseJob, resolve: finishJob } = Promise.withResolvers<void>();
+    worker.registerHandler("search_reindex", async (_payload, ctx) => {
+      await releaseJob;
+      ctx.throwIfCancelled();
+    });
+
+    try {
+      const job = enqueueJob(db, { type: "search_reindex", payload: {} });
+      const rejected = vi.fn();
+      const waiting = worker.waitForIdle().catch(rejected);
+      await vi.advanceTimersByTimeAsync(0);
+      const drained = vi.fn();
+      const stopped = worker.stop().then(drained);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rejected).toHaveBeenCalledExactlyOnceWith(new Error("JobWorker 已停止或正在停止"));
+      expect(drained).not.toHaveBeenCalled();
+      expect(getJobById(db, job.id).status).toBe("running");
+      await waiting;
+
+      finishJob();
+      await stopped;
+      expect(getJobById(db, job.id)).toMatchObject({
+        status: "queued",
+        progressStage: "paused_for_shutdown"
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      finishJob();
+      await worker.stop();
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
+  it("clears a pending idle retry before the database closes", async () => {
+    const db = createTempDb();
+    vi.useFakeTimers();
+    const worker = new JobWorker(db);
+    // A failed recovery leaves a runnable job queued and makes the idle wait retry.
+    vi.spyOn(worker, "recoverStaleJobs").mockImplementationOnce(() => {
+      throw new Error("Simulated recovery failure");
+    });
+
+    try {
+      enqueueJob(db, { type: "search_reindex", payload: {} });
+      const rejected = vi.fn();
+      const waiting = worker.waitForIdle().catch(rejected);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rejected).not.toHaveBeenCalled();
+
+      await worker.stop();
+      const prepare = vi.spyOn(db.raw, "prepare");
+      db.close();
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(rejected).toHaveBeenCalledExactlyOnceWith(new Error("JobWorker 已停止或正在停止"));
+      await waiting;
+      await expect(worker.waitForIdle()).rejects.toThrow("JobWorker 已停止或正在停止");
+      expect(prepare).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await worker.stop();
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
+  it("finishes job bookkeeping when the error reporter throws", async () => {
+    const db = createTempDb();
+    const jobError = new Error("Handler failure");
+    const onError = vi.fn(() => { throw new Error("Reporter failure"); });
+    const worker = new JobWorker(db, { onError });
+    const { promise: releaseJob, resolve: finishJob } = Promise.withResolvers<void>();
+    worker.registerHandler("search_reindex", async (_payload, ctx) => {
+      expect(ctx.acquireLock("file:failing-job")).toBe(true);
+      await releaseJob;
+      throw jobError;
+    });
+
+    try {
+      const job = enqueueJob(db, { type: "search_reindex", payload: {}, maxAttempts: 1 });
+      const waiting = worker.waitForIdle();
+      expect(getJobById(db, job.id).status).toBe("running");
+      finishJob();
+      await waiting;
+      expect(onError).toHaveBeenCalledExactlyOnceWith(jobError, job.id);
+      expect(getJobById(db, job.id)).toMatchObject({ status: "failed", lastError: jobError.message });
+      expect(db.raw.prepare("SELECT job_id FROM job_locks WHERE job_id = ?").get(job.id)).toBeUndefined();
+    } finally {
+      finishJob();
+      await worker.stop();
+      db.close();
+    }
+  });
+
   it.each(["start", "expired lease"])("keeps an active job tracked during recovery on %s", async (recovery) => {
     const db = createTempDb();
     const worker = new JobWorker(db);
