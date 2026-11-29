@@ -16,6 +16,16 @@ import { getCurrentSchemaVersion, getDefaultMigrationsDir, runMigrations } from 
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
 import type { ReleaseSnapshotData } from "../../src/server/modules/releases/service.js";
 import * as activity from "../../src/server/modules/system/activity.js";
+import type {
+  BackupRecord,
+  ExportRecord,
+  JobRecord,
+  ListingDetail,
+  PaginatedResponse,
+  ProductDetail,
+  ReleaseDetail,
+  StoreRecord
+} from "../../src/shared/types.js";
 import {
   startTestS3Server,
   type TestS3Server
@@ -1030,6 +1040,142 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       const response = await get(`${url}?${query}`);
       expect(response.statusCode, query).toBe(400);
       expect(response.json().error.code).toBe("VALIDATION_ERROR");
+    }
+  });
+
+  it("finalizes backup and ZIP export history when queued jobs are cancelled", async () => {
+    const { runtime, authHeaders } = await bootApp({ startWorker: false });
+    const { app, db, worker } = runtime;
+    // Enqueue calls wake() even when the worker has never been started.
+    await worker.stop();
+
+    async function request<T>(
+      method: "GET" | "POST", url: string, status: number, payload?: Record<string, unknown>
+    ): Promise<T> {
+      const response = await app.inject({ method, url, headers: authHeaders, payload });
+      expect(response.statusCode, `${method} ${url}`).toBe(status);
+      return response.json<T>();
+    }
+
+    const store = await request<StoreRecord>("POST", "/api/v1/stores", 201, {
+      name: "Cancel ZIP Store", platform: "amazon", market: "US", defaultLanguage: "en"
+    });
+    const product = await request<ProductDetail>("POST", "/api/v1/products", 201, {
+      spu: "CANCEL-ZIP", nameZh: "取消导出", status: "active"
+    });
+    const listing = await request<ListingDetail>("POST", "/api/v1/listings", 201, {
+      productId: product.id, storeId: store.id, displayName: "Cancel ZIP", language: "en"
+    });
+    const release = await request<ReleaseDetail>("POST", `/api/v1/listings/${listing.id}/releases`, 201, {
+      isDraftPackage: true
+    });
+    const backupsUrl = "/api/v1/backups";
+    const exportsUrl = `/api/v1/releases/${release.id}/exports`;
+    type HistoryPage = PaginatedResponse<BackupRecord> | PaginatedResponse<ExportRecord>;
+    const retried: Array<{ jobId: string; artifactId: string; total: number; list: () => Promise<HistoryPage> }> = [];
+
+    for (const { table, pending, create, list } of [
+      {
+        table: "backups",
+        pending: "creating",
+        create: async () => {
+          const { backup, job } = await request<{ backup: BackupRecord; job: JobRecord }>("POST", backupsUrl, 202);
+          return { artifact: backup, job };
+        },
+        list: () => request<PaginatedResponse<BackupRecord>>("GET", backupsUrl, 200)
+      },
+      {
+        table: "exports",
+        pending: "queued",
+        create: async () => {
+          const { exportRecord, job } = await request<{ exportRecord: ExportRecord; job: JobRecord }>(
+            "POST", exportsUrl, 202
+          );
+          return { artifact: exportRecord, job };
+        },
+        list: () => request<PaginatedResponse<ExportRecord>>("GET", exportsUrl, 200)
+      }
+    ]) {
+      const target = await create();
+      const sibling = await create();
+      const jobUrl = `/api/v1/jobs/${target.job.id}`;
+      const readyId = crypto.randomUUID();
+      const runningId = table === "exports" ? crypto.randomUUID() : null;
+      if (runningId) {
+        const insertExport = db.raw.prepare(
+          `INSERT INTO exports (id, release_id, job_id, status, file_path, file_name, size_bytes, created_at, updated_at)
+           SELECT ?, release_id, job_id, ?, ?, ?, ?, created_at, '2020-01-01T00:00:00.000Z'
+           FROM exports WHERE id = ?`
+        );
+        insertExport.run(readyId, "ready", `${readyId}.zip`, "ready-fixture.zip", 42, target.artifact.id);
+        insertExport.run(runningId, "running", `${runningId}.zip`, "running-fixture.zip", null, target.artifact.id);
+      } else {
+        db.raw.prepare(
+          `INSERT INTO backups (id, kind, job_id, file_path, size_bytes, schema_version, status, created_at)
+           SELECT ?, kind, job_id, ?, 42, schema_version, 'ready', created_at FROM backups WHERE id = ?`
+        ).run(readyId, `${readyId}.zip`, target.artifact.id);
+      }
+
+      const readReadyRow = db.raw.prepare(`SELECT * FROM ${table} WHERE id = ?`);
+      const readyRow = readReadyRow.get(readyId);
+      const before = await list();
+      const ready = before.items.find((item) => item.id === readyId);
+      expect(ready).toMatchObject({ jobId: target.job.id, status: "ready" });
+      expect(target.job.status).toBe("queued");
+      expect(target.artifact).toMatchObject({ status: pending, lastError: null });
+      if (runningId) {
+        expect(before.items.find((item) => item.id === runningId)).toMatchObject({
+          jobId: target.job.id, status: "running", lastError: null
+        });
+      }
+
+      db.raw.exec(`CREATE TEMP TRIGGER reject_job_cancel BEFORE INSERT ON activity_events
+        WHEN NEW.action = 'job.cancel'
+        BEGIN SELECT RAISE(ABORT, 'reject job cancel'); END`);
+      try {
+        await request<unknown>("POST", `${jobUrl}/cancel`, 500);
+      } finally {
+        db.raw.exec("DROP TRIGGER reject_job_cancel");
+      }
+      expect(await request<JobRecord>("GET", jobUrl, 200)).toEqual(target.job);
+      expect(await list()).toEqual(before);
+
+      const cancelled = await request<JobRecord>("POST", `${jobUrl}/cancel`, 200);
+      expect(cancelled).toMatchObject({
+        id: target.job.id, status: "cancelled", cancelRequested: true,
+        progressStage: "cancelled", finishedAt: expect.any(String)
+      });
+      const history = await list();
+      const total = runningId ? 4 : 3;
+      const failed = { jobId: target.job.id, status: "failed", lastError: "任务已被取消" };
+      expect(history.total).toBe(total);
+      expect(history.items.find((item) => item.id === target.artifact.id)).toMatchObject({
+        ...failed,
+        ...(table === "exports" ? { updatedAt: cancelled.finishedAt } : {})
+      });
+      if (runningId) {
+        expect(history.items.find((item) => item.id === runningId)).toMatchObject({
+          ...failed, updatedAt: cancelled.finishedAt
+        });
+      }
+      expect(history.items.find((item) => item.id === readyId)).toEqual(ready);
+      expect(readReadyRow.get(readyId)).toEqual(readyRow);
+      expect(history.items.find((item) => item.id === sibling.artifact.id)).toEqual(sibling.artifact);
+      expect(await request<JobRecord>("GET", `/api/v1/jobs/${sibling.job.id}`, 200)).toEqual(sibling.job);
+      expect(await request<JobRecord>("POST", `${jobUrl}/retry`, 200)).toMatchObject({
+        id: target.job.id, status: "queued", cancelRequested: false, payload: target.job.payload
+      });
+      retried.push({ jobId: target.job.id, artifactId: target.artifact.id, total, list });
+    }
+
+    worker.start();
+    for (const { jobId, artifactId, total, list } of retried) {
+      expect((await waitForJob(runtime, authHeaders, jobId)).status).toBe("succeeded");
+      const history = await list();
+      expect(history.total).toBe(total);
+      expect(history.items.find((item) => item.id === artifactId)).toMatchObject({
+        jobId, status: "ready", lastError: null
+      });
     }
   });
 
