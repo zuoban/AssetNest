@@ -4,8 +4,21 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
+import { AppError } from "../../src/server/http/errors.js";
+import { createStore, listStores, updateStore } from "../../src/server/modules/listings/stores.js";
 import type { UpdateProductInput } from "../../src/server/modules/products/service.js";
 import { rebuildAllSearchDocuments, type SearchEntityType } from "../../src/server/modules/search/service.js";
+import {
+  createFolder,
+  createTag,
+  deleteFolder,
+  deleteTag,
+  listFolders,
+  listTags,
+  updateFolder,
+  updateTag
+} from "../../src/server/modules/taxonomy/service.js";
+import { restoreFromTrash } from "../../src/server/modules/trash/service.js";
 import type { ProductDetail } from "../../src/shared/types.js";
 
 const tempDirs: string[] = [];
@@ -465,5 +478,276 @@ describe("Listing search index synchronization & app lifecycle", () => {
 
     await expect(runtime.close()).rejects.toThrow("simulated http close failure");
     expect(events).toEqual(["app.close", "worker.stop", "db.close"]);
+  });
+
+  it("skips FTS rebuilds for non-indexed store, folder, and tag updates and rejects blank trimmed inputs", async () => {
+    const { runtime } = await bootApp();
+    const actor = runtime.db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
+    const csrfHeaders = { "x-assetnest-request": "1" };
+
+    // Create product, store, active listing, folders, tags, and an asset linked to folder + tag
+    const productRes = await runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/products",
+      headers: csrfHeaders,
+      payload: { spu: "SPU-SELECTIVE-SYNC", nameZh: "选择性同步商品" }
+    });
+    expect(productRes.statusCode).toBe(201);
+    const productId = productRes.json<{ id: string }>().id;
+
+    const store = createStore(runtime.db, actor.id, {
+      name: "InitialShop",
+      platform: "shopee",
+      market: "PH",
+      defaultLanguage: "en"
+    });
+
+    const listingRes = await runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/listings",
+      headers: csrfHeaders,
+      payload: { productId, storeId: store.id, displayName: "Selective Listing", language: "en" }
+    });
+    expect(listingRes.statusCode).toBe(201);
+    const listingId = listingRes.json<{ id: string }>().id;
+
+    const parentFolderA = createFolder(runtime.db, actor.id, { name: "ParentFolderA" });
+    const parentFolderB = createFolder(runtime.db, actor.id, { name: "ParentFolderB" });
+    const childFolder = createFolder(runtime.db, actor.id, {
+      name: "ChildFolderOld",
+      parentId: parentFolderA.id,
+      position: 10
+    });
+    const grandchildFolder = createFolder(runtime.db, actor.id, {
+      name: "GrandchildFolder",
+      parentId: childFolder.id,
+      position: 10
+    });
+
+    const parentTag = createTag(runtime.db, actor.id, { dimension: "scene", name: "ParentSceneTag" });
+    const childTag = createTag(runtime.db, actor.id, { dimension: "scene", name: "ChildSceneOld" });
+
+    const uploadAssetTo = async (filename: string, bodyText: string, folderId: string, tagIds: string[]) => {
+      const boundary = "----AssetNestSelectiveBoundary";
+      const uploadBody = Buffer.concat([
+        Buffer.from(
+          `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="folderId"\r\n\r\n${folderId}\r\n` +
+            `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="tagIds"\r\n\r\n${JSON.stringify(tagIds)}\r\n` +
+            `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="file"; filename="${filename}"\r\n` +
+            `Content-Type: text/plain\r\n\r\n${bodyText}\r\n` +
+            `--${boundary}--\r\n`
+        )
+      ]);
+      const uploadRes = await runtime.app.inject({
+        method: "POST",
+        url: "/api/v1/assets/upload",
+        headers: {
+          ...csrfHeaders,
+          "content-type": `multipart/form-data; boundary=${boundary}`
+        },
+        payload: uploadBody
+      });
+      expect(uploadRes.statusCode).toBe(201);
+      return uploadRes.json<{ items: Array<{ id: string }> }>().items[0]!.id;
+    };
+
+    const assetId = await uploadAssetTo("sync-check.txt", "hello selective sync", grandchildFolder.id, [
+      childTag.id
+    ]);
+    const trashedAssetId = await uploadAssetTo("trashed-sync.txt", "trashed asset text", grandchildFolder.id, [
+      childTag.id
+    ]);
+    const trashRes = await runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/assets/batch",
+      headers: csrfHeaders,
+      payload: { assetIds: [trashedAssetId], action: "soft_delete" }
+    });
+    expect(trashRes.statusCode).toBe(200);
+
+    const marker = "2000-01-01T00:00:00.000Z";
+    const markAllDocs = () =>
+      runtime.db.raw.prepare("UPDATE search_documents SET updated_at = ?").run(marker);
+    const getRebuiltTypes = () =>
+      (
+        runtime.db.raw
+          .prepare("SELECT entity_type FROM search_documents WHERE updated_at != ? ORDER BY entity_type")
+          .all(marker) as Array<{ entity_type: string }>
+      ).map((row) => row.entity_type);
+    const expectTrashedAssetAbsentFromSearch = () => {
+      expect(
+        runtime.db.raw
+          .prepare("SELECT 1 FROM search_documents WHERE entity_type = 'asset' AND entity_id = ?")
+          .get(trashedAssetId)
+      ).toBeUndefined();
+      expect(
+        runtime.db.raw
+          .prepare("SELECT 1 FROM search_fts WHERE entity_type = 'asset' AND entity_id = ?")
+          .get(trashedAssetId)
+      ).toBeUndefined();
+    };
+
+    // 1. Store non-indexed fields -> no FTS write; name, platform, market each rebuild listing independently
+    markAllDocs();
+    updateStore(runtime.db, actor.id, store.id, {
+      name: " InitialShop ",
+      status: "archived",
+      notes: "archived note",
+      defaultLanguage: "th"
+    });
+    expect(getRebuiltTypes()).toEqual([]);
+
+    markAllDocs();
+    updateStore(runtime.db, actor.id, store.id, { name: "RenamedShop" });
+    expect(getRebuiltTypes()).toEqual(["listing"]);
+
+    markAllDocs();
+    updateStore(runtime.db, actor.id, store.id, { platform: "lazada" });
+    expect(getRebuiltTypes()).toEqual(["listing"]);
+
+    markAllDocs();
+    updateStore(runtime.db, actor.id, store.id, { market: "SG" });
+    expect(getRebuiltTypes()).toEqual(["listing"]);
+
+    for (const q of ["RenamedShop", "lazada", "SG"]) {
+      const res = await runtime.app.inject({ method: "GET", url: `/api/v1/listings?q=${q}` });
+      expect(res.json<{ items: Array<{ id: string }> }>().items.map((i) => i.id)).toEqual([
+        listingId
+      ]);
+    }
+
+    // 2. Folder position-only reorder -> no FTS write; ancestor rename/reparent propagates to descendant asset
+    markAllDocs();
+    updateFolder(runtime.db, actor.id, childFolder.id, { position: 99 });
+    expect(getRebuiltTypes()).toEqual([]);
+
+    markAllDocs();
+    updateFolder(runtime.db, actor.id, childFolder.id, { name: "ChildFolderNew" });
+    expect(getRebuiltTypes()).toEqual(["asset"]);
+
+    markAllDocs();
+    updateFolder(runtime.db, actor.id, childFolder.id, { parentId: parentFolderB.id });
+    expect(getRebuiltTypes()).toEqual(["asset"]);
+    const folderAssetSearch = await runtime.app.inject({
+      method: "GET",
+      url: "/api/v1/assets?q=ParentFolderB"
+    });
+    expect(folderAssetSearch.json<{ items: Array<{ id: string }> }>().items.map((i) => i.id)).toEqual([
+      assetId
+    ]);
+    expectTrashedAssetAbsentFromSearch();
+
+    // 3. Tag parentId-only update -> no FTS write; rename rebuilds active asset only
+    markAllDocs();
+    updateTag(runtime.db, actor.id, childTag.id, { parentId: parentTag.id });
+    expect(getRebuiltTypes()).toEqual([]);
+
+    markAllDocs();
+    updateTag(runtime.db, actor.id, childTag.id, { name: "ChildSceneNew" });
+    expect(getRebuiltTypes()).toEqual(["asset"]);
+    const tagAssetSearch = await runtime.app.inject({
+      method: "GET",
+      url: "/api/v1/assets?q=ChildSceneNew"
+    });
+    expect(tagAssetSearch.json<{ items: Array<{ id: string }> }>().items.map((i) => i.id)).toEqual([
+      assetId
+    ]);
+    expectTrashedAssetAbsentFromSearch();
+
+    // Delete tag & recursive delete folder -> updates active asset FTS, leaves trashed asset absent at each step, and restore reindexes cleanly
+    deleteTag(runtime.db, actor.id, childTag.id);
+    expectTrashedAssetAbsentFromSearch();
+    deleteFolder(runtime.db, actor.id, childFolder.id, { recursive: true });
+    expectTrashedAssetAbsentFromSearch();
+    const afterDeleteTagSearch = await runtime.app.inject({
+      method: "GET",
+      url: "/api/v1/assets?q=ChildSceneNew"
+    });
+    expect(afterDeleteTagSearch.json<{ items: Array<{ id: string }> }>().items).toEqual([]);
+
+    expect(
+      restoreFromTrash(runtime.db, actor.id, { type: "asset", ids: [trashedAssetId] }).restoredCount
+    ).toBe(1);
+    const restoredSearch = await runtime.app.inject({
+      method: "GET",
+      url: "/api/v1/assets?q=trashed-sync"
+    });
+    expect(restoredSearch.json<{ items: Array<{ id: string }> }>().items.map((i) => i.id)).toEqual([
+      trashedAssetId
+    ]);
+    const restoredStaleTagSearch = await runtime.app.inject({
+      method: "GET",
+      url: "/api/v1/assets?q=ChildSceneNew"
+    });
+    expect(restoredStaleTagSearch.json<{ items: Array<{ id: string }> }>().items).toEqual([]);
+
+    // 4. Blank trimmed inputs rejected with 400 VALIDATION_ERROR, while partial updates on legacy blank rows still succeed
+    for (const badCall of [
+      () => createFolder(runtime.db, actor.id, { name: "   " }),
+      () => updateFolder(runtime.db, actor.id, parentFolderA.id, { name: "   " }),
+      () => createTag(runtime.db, actor.id, { dimension: "scene", name: "   " }),
+      () => updateTag(runtime.db, actor.id, parentTag.id, { name: "   " }),
+      () =>
+        createStore(runtime.db, actor.id, {
+          name: "   ",
+          platform: "shopee",
+          market: "PH",
+          defaultLanguage: "en"
+        }),
+      () => updateStore(runtime.db, actor.id, store.id, { market: "   " })
+    ]) {
+      try {
+        badCall();
+        expect.unreachable("expected blank trimmed input to throw");
+      } catch (err) {
+        expect(err).toBeInstanceOf(AppError);
+        expect(err).toMatchObject({ statusCode: 400, code: "VALIDATION_ERROR" });
+      }
+    }
+
+    const now = "2026-11-29T10:00:00.000Z";
+    runtime.db.raw
+      .prepare("INSERT INTO folders (id, parent_id, name, position, created_at, updated_at) VALUES ('fld_legacy', NULL, '', 1, ?, ?)")
+      .run(now, now);
+    expect(updateFolder(runtime.db, actor.id, "fld_legacy", { position: 2 }).position).toBe(2);
+
+    runtime.db.raw
+      .prepare("INSERT INTO tags (id, dimension, parent_id, name, is_system, created_at, updated_at) VALUES ('tag_legacy', 'scene', NULL, '', 0, ?, ?)")
+      .run(now, now);
+    expect(updateTag(runtime.db, actor.id, "tag_legacy", { parentId: parentTag.id }).parentId).toBe(
+      parentTag.id
+    );
+
+    runtime.db.raw
+      .prepare("INSERT INTO stores (id, name, platform, market, default_language, status, notes, created_at, updated_at) VALUES ('st_legacy', '', 'shopee', 'PH', 'en', 'active', '', ?, ?)")
+      .run(now, now);
+    expect(updateStore(runtime.db, actor.id, "st_legacy", { notes: "kept" }).notes).toBe("kept");
+
+    // 5. Deterministic id ASC tie-breakers for folders, tags, and stores
+    runtime.db.raw
+      .prepare("INSERT INTO folders (id, parent_id, name, position, created_at, updated_at) VALUES ('fld_tie_z', ?, 'TieName', 5, ?, ?)")
+      .run(parentFolderA.id, now, now);
+    runtime.db.raw
+      .prepare("INSERT INTO folders (id, parent_id, name, position, created_at, updated_at) VALUES ('fld_tie_a', ?, 'TieName', 5, ?, ?)")
+      .run(parentFolderB.id, now, now);
+    expect(
+      listFolders(runtime.db)
+        .filter((f) => f.name === "TieName")
+        .map((f) => f.id)
+    ).toEqual(["fld_tie_a", "fld_tie_z"]);
+
+    runtime.db.raw
+      .prepare("INSERT INTO stores (id, name, platform, market, default_language, status, notes, created_at, updated_at) VALUES ('st_tie_z', 'TieStore', 'amazon', 'US', 'en', 'active', '', ?, ?)")
+      .run(now, now);
+    runtime.db.raw
+      .prepare("INSERT INTO stores (id, name, platform, market, default_language, status, notes, created_at, updated_at) VALUES ('st_tie_a', 'tiestore', 'amazon', 'US', 'en', 'active', '', ?, ?)")
+      .run(now, now);
+    expect(
+      listStores(runtime.db, { platform: "amazon", market: "US" }).map((s) => s.id)
+    ).toEqual(["st_tie_a", "st_tie_z"]);
+    expect(listTags(runtime.db, "scene").some((t) => t.id === parentTag.id)).toBe(true);
   });
 });

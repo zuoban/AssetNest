@@ -71,7 +71,7 @@ export function listStores(db: AppDatabase, query: StoreListQuery = {}): StoreRe
          (SELECT COUNT(*) FROM listings l WHERE l.store_id = s.id AND l.deleted_at IS NULL) AS listing_count
        FROM stores s
        WHERE ${clauses.join(" AND ")}
-       ORDER BY (s.status = 'archived') ASC, s.platform ASC, s.market ASC, s.name COLLATE NOCASE ASC`
+       ORDER BY (s.status = 'archived') ASC, s.platform ASC, s.market ASC, s.name COLLATE NOCASE ASC, s.id ASC`
     )
     .all(...params) as unknown as StoreRow[];
 
@@ -115,6 +115,9 @@ export function createStore(
   const platform = input.platform.trim();
   const market = input.market.trim();
   const defaultLanguage = input.defaultLanguage.trim();
+  if (!name || !platform || !market || !defaultLanguage) {
+    throw new AppError(400, "VALIDATION_ERROR", "店铺名称、平台、市场与默认语言不能为空");
+  }
 
   db.transaction(() => {
     db.raw
@@ -172,6 +175,14 @@ export function updateStore(
     const nextMarket = input.market !== undefined ? input.market.trim() : existing.market;
     const nextLang =
       input.defaultLanguage !== undefined ? input.defaultLanguage.trim() : existing.defaultLanguage;
+    if (
+      (input.name !== undefined && !nextName) ||
+      (input.platform !== undefined && !nextPlatform) ||
+      (input.market !== undefined && !nextMarket) ||
+      (input.defaultLanguage !== undefined && !nextLang)
+    ) {
+      throw new AppError(400, "VALIDATION_ERROR", "店铺名称、平台、市场与默认语言不能为空");
+    }
     const nextStatus = input.status ?? existing.status;
     const nextNotes = input.notes !== undefined ? input.notes.trim() : existing.notes;
 
@@ -184,7 +195,13 @@ export function updateStore(
       )
       .run(nextName, nextPlatform, nextMarket, nextLang, nextStatus, nextNotes, now, storeId);
 
-    rebuildStoreLinkedListingSearchDocuments(db, storeId);
+    const searchFieldsChanged =
+      nextName !== existing.name ||
+      nextPlatform !== existing.platform ||
+      nextMarket !== existing.market;
+    if (searchFieldsChanged) {
+      rebuildStoreLinkedListingSearchDocuments(db, storeId);
+    }
     recordActivity(db, {
       actorUserId,
       action: "store.update",

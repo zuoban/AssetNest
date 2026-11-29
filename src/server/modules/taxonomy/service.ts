@@ -50,7 +50,7 @@ export function listFolders(db: AppDatabase): FolderRecord[] {
       `SELECT f.id, f.parent_id, f.name, f.position, f.created_at, f.updated_at,
               (SELECT COUNT(*) FROM assets a WHERE a.folder_id = f.id AND a.deleted_at IS NULL) AS asset_count
        FROM folders f
-       ORDER BY f.position ASC, f.name ASC`
+       ORDER BY f.position ASC, f.name ASC, f.id ASC`
     )
     .all() as unknown as FolderRow[];
 
@@ -70,6 +70,10 @@ export function createFolder(
   actorUserId: string,
   input: { name: string; parentId?: string | null; position?: number }
 ): FolderRecord {
+  const name = input.name.trim();
+  if (!name) {
+    throw new AppError(400, "VALIDATION_ERROR", "目录名称不能为空");
+  }
   const parentId = input.parentId ?? null;
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
@@ -88,19 +92,19 @@ export function createFolder(
           `INSERT INTO folders (id, parent_id, name, position, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?)`
         )
-        .run(id, parentId, input.name.trim(), input.position ?? 0, now, now);
+        .run(id, parentId, name, input.position ?? 0, now, now);
 
       recordActivity(db, {
         actorUserId,
         action: "folder.create",
         objectType: "folder",
         objectId: id,
-        details: { name: input.name.trim(), parentId }
+        details: { name, parentId }
       });
     });
   } catch (err) {
     if (isUniqueError(err)) {
-      throw new AppError(409, "CONFLICT", `同级目录 "${input.name.trim()}" 已存在`);
+      throw new AppError(409, "CONFLICT", `同级目录 "${name}" 已存在`);
     }
     throw err;
   }
@@ -108,7 +112,7 @@ export function createFolder(
   return {
     id,
     parentId,
-    name: input.name.trim(),
+    name,
     position: input.position ?? 0,
     assetCount: 0,
     createdAt: now,
@@ -162,6 +166,11 @@ export function updateFolder(
         }
       }
 
+      const nextName = input.name !== undefined ? input.name.trim() : existing.name;
+      if (input.name !== undefined && !nextName) {
+        throw new AppError(400, "VALIDATION_ERROR", "目录名称不能为空");
+      }
+
       db.raw
         .prepare(
           `UPDATE folders
@@ -169,24 +178,27 @@ export function updateFolder(
            WHERE id = ?`
         )
         .run(
-          input.name !== undefined ? input.name.trim() : existing.name,
+          nextName,
           nextParentId,
           input.position !== undefined ? input.position : existing.position,
           now,
           folderId
         );
 
-      const subtreeIds = getFolderSubtreeIds(db, folderId);
-      const linkedAssets =
-        subtreeIds.length > 0
-          ? (db.raw
-              .prepare(
-                `SELECT id FROM assets WHERE folder_id IN (${subtreeIds.map(() => "?").join(", ")}) AND deleted_at IS NULL`
-              )
-              .all(...subtreeIds) as Array<{ id: string }>)
-          : [];
-      for (const item of linkedAssets) {
-        rebuildAssetSearchDocument(db, item.id);
+      const searchPathChanged = nextName !== existing.name || nextParentId !== existing.parent_id;
+      if (searchPathChanged) {
+        const subtreeIds = getFolderSubtreeIds(db, folderId);
+        const linkedAssets =
+          subtreeIds.length > 0
+            ? (db.raw
+                .prepare(
+                  `SELECT id FROM assets WHERE folder_id IN (${subtreeIds.map(() => "?").join(", ")}) AND deleted_at IS NULL`
+                )
+                .all(...subtreeIds) as Array<{ id: string }>)
+            : [];
+        for (const item of linkedAssets) {
+          rebuildAssetSearchDocument(db, item.id);
+        }
       }
 
       recordActivity(db, {
@@ -194,7 +206,7 @@ export function updateFolder(
         action: "folder.update",
         objectType: "folder",
         objectId: folderId,
-        details: { name: input.name?.trim(), parentId: nextParentId }
+        details: { name: input.name !== undefined ? nextName : undefined, parentId: nextParentId }
       });
     });
   } catch (err) {
@@ -241,7 +253,9 @@ export function deleteFolder(
     const affectedAssets =
       ids.length > 0
         ? (db.raw
-            .prepare(`SELECT id FROM assets WHERE folder_id IN (${ids.map(() => "?").join(", ")})`)
+            .prepare(
+              `SELECT id FROM assets WHERE folder_id IN (${ids.map(() => "?").join(", ")}) AND deleted_at IS NULL`
+            )
             .all(...ids) as Array<{ id: string }>)
         : [];
     const deleteStmt = db.raw.prepare("DELETE FROM folders WHERE id = ?");
@@ -280,7 +294,7 @@ export function listTags(db: AppDatabase, dimension?: TagDimension): TagRecord[]
                WHERE at.tag_id = t.id AND a.deleted_at IS NULL) AS asset_count
        FROM tags t
        ${whereSql}
-       ORDER BY t.dimension ASC, t.is_system DESC, t.name ASC`
+       ORDER BY t.dimension ASC, t.is_system DESC, t.name ASC, t.id ASC`
     )
     .all(...params) as unknown as TagRow[];
 
@@ -301,6 +315,10 @@ export function createTag(
   actorUserId: string,
   input: { dimension: TagDimension; name: string; parentId?: string | null }
 ): TagRecord {
+  const name = input.name.trim();
+  if (!name) {
+    throw new AppError(400, "VALIDATION_ERROR", "标签名称不能为空");
+  }
   const parentId = input.parentId ?? null;
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
@@ -324,19 +342,19 @@ export function createTag(
           `INSERT INTO tags (id, dimension, parent_id, name, is_system, created_at, updated_at)
            VALUES (?, ?, ?, ?, 0, ?, ?)`
         )
-        .run(id, input.dimension, parentId, input.name.trim(), now, now);
+        .run(id, input.dimension, parentId, name, now, now);
 
       recordActivity(db, {
         actorUserId,
         action: "tag.create",
         objectType: "tag",
         objectId: id,
-        details: { dimension: input.dimension, name: input.name.trim(), parentId }
+        details: { dimension: input.dimension, name, parentId }
       });
     });
   } catch (err) {
     if (isUniqueError(err)) {
-      throw new AppError(409, "CONFLICT", `标签 "${input.name.trim()}" 在当前维度下已存在`);
+      throw new AppError(409, "CONFLICT", `标签 "${name}" 在当前维度下已存在`);
     }
     throw err;
   }
@@ -345,7 +363,7 @@ export function createTag(
     id,
     dimension: input.dimension,
     parentId,
-    name: input.name.trim(),
+    name,
     isSystem: false,
     assetCount: 0,
     createdAt: now,
@@ -402,20 +420,27 @@ export function updateTag(
         }
       }
 
+      const nextName = input.name !== undefined ? input.name.trim() : existing.name;
+      if (input.name !== undefined && !nextName) {
+        throw new AppError(400, "VALIDATION_ERROR", "标签名称不能为空");
+      }
+
       db.raw
         .prepare("UPDATE tags SET name = ?, parent_id = ?, updated_at = ? WHERE id = ?")
-        .run(
-          input.name !== undefined ? input.name.trim() : existing.name,
-          nextParentId,
-          now,
-          tagId
-        );
+        .run(nextName, nextParentId, now, tagId);
 
-      const linkedAssets = db.raw
-        .prepare("SELECT asset_id FROM asset_tags WHERE tag_id = ?")
-        .all(tagId) as Array<{ asset_id: string }>;
-      for (const item of linkedAssets) {
-        rebuildAssetSearchDocument(db, item.asset_id);
+      if (nextName !== existing.name) {
+        const linkedAssets = db.raw
+          .prepare(
+            `SELECT at.asset_id
+             FROM asset_tags at
+             JOIN assets a ON a.id = at.asset_id
+             WHERE at.tag_id = ? AND a.deleted_at IS NULL`
+          )
+          .all(tagId) as Array<{ asset_id: string }>;
+        for (const item of linkedAssets) {
+          rebuildAssetSearchDocument(db, item.asset_id);
+        }
       }
 
       recordActivity(db, {
@@ -423,7 +448,7 @@ export function updateTag(
         action: "tag.update",
         objectType: "tag",
         objectId: tagId,
-        details: { name: input.name?.trim(), parentId: nextParentId }
+        details: { name: input.name !== undefined ? nextName : undefined, parentId: nextParentId }
       });
     });
   } catch (err) {
@@ -461,7 +486,12 @@ export function deleteTag(
     }
 
     const linkedAssets = db.raw
-      .prepare("SELECT asset_id FROM asset_tags WHERE tag_id = ?")
+      .prepare(
+        `SELECT at.asset_id
+         FROM asset_tags at
+         JOIN assets a ON a.id = at.asset_id
+         WHERE at.tag_id = ? AND a.deleted_at IS NULL`
+      )
       .all(tagId) as Array<{ asset_id: string }>;
     db.raw.prepare("DELETE FROM tags WHERE id = ?").run(tagId);
     for (const item of linkedAssets) {
