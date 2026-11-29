@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertCircle,
@@ -20,9 +20,16 @@ import type {
   StorageCleanupQueueResponse,
   StorageProviderSummary
 } from "../../shared/types";
-import { api, ApiClientError } from "../api/client";
+import { api, ApiClientError, isAbortError } from "../api/client";
 import { StorageStatusBadge } from "../components/StatusBadge";
+import { LatestRequestController } from "../utils/asyncControl";
 import { formatBytes, formatDateTime } from "../utils/format";
+import {
+  mergeSelectedProduct,
+  PRODUCT_PAGE_SIZE,
+  productOptionLabel,
+  useProductSearch
+} from "../utils/productSearch";
 
 const CLEANUP_STATUS_META: Record<
   StorageCleanupItem["status"],
@@ -49,6 +56,34 @@ const CLEANUP_STATUS_META: Record<
 const CLEANUP_PAGE_SIZE = 50;
 type CleanupQuery = { status?: StorageCleanupItem["status"]; page: number };
 
+/** Reconciles migration source/target storage selections across initial load and refreshes. */
+export function reconcileStorageSelection(params: {
+  providers: Array<Pick<StorageProviderSummary, "id" | "enabled">>;
+  currentSourceId: string;
+  currentTargetId: string;
+  defaultsInitialized: boolean;
+}): { sourceStorageId: string; targetStorageId: string } {
+  const { providers, currentSourceId, currentTargetId, defaultsInitialized } = params;
+  const sourceExists = Boolean(currentSourceId && providers.some((p) => p.id === currentSourceId));
+  const preservedTargetId =
+    currentTargetId &&
+    (!sourceExists || currentTargetId !== currentSourceId) &&
+    providers.some((p) => p.enabled && p.id === currentTargetId)
+      ? currentTargetId
+      : "";
+  const sourceStorageId = sourceExists
+    ? currentSourceId
+    : providers.find((p) => p.id !== preservedTargetId)?.id || providers[0]?.id || "";
+  if (preservedTargetId && preservedTargetId !== sourceStorageId) {
+    return { sourceStorageId, targetStorageId: preservedTargetId };
+  }
+  if (defaultsInitialized) {
+    return { sourceStorageId, targetStorageId: "" };
+  }
+  const fallback = providers.find((p) => p.enabled && p.id !== sourceStorageId);
+  return { sourceStorageId, targetStorageId: fallback?.id || "" };
+}
+
 export function StoragePage() {
   const [providers, setProviders] = useState<StorageProviderSummary[]>([]);
   const [products, setProducts] = useState<ProductSummary[]>([]);
@@ -62,11 +97,25 @@ export function StoragePage() {
 
   const [sourceStorageId, setSourceStorageId] = useState<string>("");
   const [targetStorageId, setTargetStorageId] = useState<string>("");
+  const sourceStorageIdRef = useRef(sourceStorageId);
+  sourceStorageIdRef.current = sourceStorageId;
+  const targetStorageIdRef = useRef(targetStorageId);
+  targetStorageIdRef.current = targetStorageId;
+  const storageDefaultsInitializedRef = useRef(false);
+  const [loadRequest] = useState(() => new LatestRequestController());
   const [scopeMode, setScopeMode] = useState<"all" | "product">("all");
-  const [scopeProductId, setScopeProductId] = useState<string>("");
+  const [selectedScopeProduct, setSelectedScopeProduct] = useState<ProductSummary | null>(null);
   const [preview, setPreview] = useState<MigrationPreviewResponse | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [startingMigration, setStartingMigration] = useState(false);
+
+  const scopeProductSearch = useProductSearch(scopeMode === "product");
+  const activeSelectedScopeProduct = selectedScopeProduct
+    ? products.find((product) => product.id === selectedScopeProduct.id) ?? selectedScopeProduct
+    : null;
+  const scopeProductId = activeSelectedScopeProduct?.id ?? "";
+  const scopeProductCandidates = scopeProductSearch.isSearching ? scopeProductSearch.matches : products;
+  const scopeProductOptions = mergeSelectedProduct(scopeProductCandidates, activeSelectedScopeProduct);
 
   const [cleanupQuery, setCleanupQuery] = useState<CleanupQuery>({ page: 1 });
   const [cleanupResult, setCleanupResult] = useState<(
@@ -77,31 +126,42 @@ export function StoragePage() {
   const [runningCleanup, setRunningCleanup] = useState(false);
 
   const load = useCallback(async () => {
+    const req = loadRequest.next();
     setLoading(true);
     setError(null);
     try {
       const [provRes, prodRes] = await Promise.all([
-        api.getStorageProviders(),
-        api.listProducts({ page: 1, pageSize: 100 })
+        api.getStorageProviders({ signal: req.signal }),
+        api.listProducts({ page: 1, pageSize: PRODUCT_PAGE_SIZE }, { signal: req.signal })
       ]);
+      if (!loadRequest.isCurrent(req.id)) return;
       setProviders(provRes.items);
       setProducts(prodRes.items);
-      setSourceStorageId((prev) => prev || provRes.items[0]?.id || "");
-      setTargetStorageId((prev) => {
-        if (prev) return prev;
-        const second = provRes.items.find((p) => p.enabled && p.id !== provRes.items[0]?.id);
-        return second?.id || "";
-      });
+      const { sourceStorageId: nextSourceId, targetStorageId: nextTargetId } =
+        reconcileStorageSelection({
+          providers: provRes.items,
+          currentSourceId: sourceStorageIdRef.current,
+          currentTargetId: targetStorageIdRef.current,
+          defaultsInitialized: storageDefaultsInitializedRef.current
+        });
+      storageDefaultsInitializedRef.current = true;
+      setSourceStorageId(nextSourceId);
+      setTargetStorageId(nextTargetId);
     } catch (err) {
+      if (!loadRequest.isCurrent(req.id) || isAbortError(err)) return;
       setError(err instanceof ApiClientError ? err.message : "加载存储列表失败");
     } finally {
-      setLoading(false);
+      loadRequest.finish(req.id);
+      if (loadRequest.isCurrent(req.id)) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [loadRequest]);
 
   useEffect(() => {
     void load();
-  }, [load]);
+    return () => loadRequest.abort();
+  }, [load, loadRequest]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -210,6 +270,10 @@ export function StoragePage() {
       setError("请选择来源存储与目标存储");
       return;
     }
+    if (scopeMode === "product" && !scopeProductId) {
+      setError("请选择目标商品");
+      return;
+    }
     setPreviewing(true);
     setPreview(null);
     setError(null);
@@ -220,7 +284,7 @@ export function StoragePage() {
         targetStorageId,
         scope:
           scopeMode === "product"
-            ? { mode: "product", productId: scopeProductId || undefined }
+            ? { mode: "product", productId: scopeProductId }
             : { mode: "all" }
       });
       setPreview(res);
@@ -234,6 +298,10 @@ export function StoragePage() {
 
   const handleStartMigration = async () => {
     if (!sourceStorageId || !targetStorageId) return;
+    if (scopeMode === "product" && !scopeProductId) {
+      setError("请选择目标商品");
+      return;
+    }
     setStartingMigration(true);
     setError(null);
     setNotice(null);
@@ -243,7 +311,7 @@ export function StoragePage() {
         targetStorageId,
         scope:
           scopeMode === "product"
-            ? { mode: "product", productId: scopeProductId || undefined }
+            ? { mode: "product", productId: scopeProductId }
             : { mode: "all" }
       });
       setNotice(
@@ -478,114 +546,177 @@ export function StoragePage() {
           </div>
         ) : (
           <>
-            <fieldset disabled={previewing || startingMigration} className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-4">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-gray-700">来源存储</label>
-                <select
-                  value={sourceStorageId}
-                  onChange={(e) => {
-                    setSourceStorageId(e.target.value);
-                    setPreview(null);
-                  }}
-                  className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs text-gray-900 focus:border-blue-500 focus:outline-none"
-                >
-                  {providers.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.id}) · {p.fileCount} 个文件
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-gray-700">目标存储</label>
-                <select
-                  value={targetStorageId}
-                  onChange={(e) => {
-                    setTargetStorageId(e.target.value);
-                    setPreview(null);
-                  }}
-                  className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs text-gray-900 focus:border-blue-500 focus:outline-none"
-                >
-                  <option value="">请选择目标存储</option>
-                  {enabledProviders
-                    .filter((p) => p.id !== sourceStorageId)
-                    .map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} ({p.id})
-                      </option>
-                    ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-gray-700">迁移范围</label>
-                <select
-                  value={scopeMode}
-                  onChange={(e) => {
-                    setScopeMode(e.target.value as "all" | "product");
-                    setPreview(null);
-                  }}
-                  className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs text-gray-900 focus:border-blue-500 focus:outline-none"
-                >
-                  <option value="all">来源存储全部文件</option>
-                  <option value="product">按指定商品筛选</option>
-                </select>
-              </div>
-
-              {scopeMode === "product" ? (
+            <fieldset disabled={previewing || startingMigration} className="space-y-3">
+              <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-4">
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-gray-700">目标商品</label>
+                  <label className="mb-1 block text-xs font-medium text-gray-700">来源存储</label>
                   <select
-                    value={scopeProductId}
+                    value={sourceStorageId}
                     onChange={(e) => {
-                      setScopeProductId(e.target.value);
+                      const nextSourceId = e.target.value;
+                      setSourceStorageId(nextSourceId);
+                      if (targetStorageId === nextSourceId) {
+                        setTargetStorageId("");
+                      }
                       setPreview(null);
                     }}
                     className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs text-gray-900 focus:border-blue-500 focus:outline-none"
                   >
-                    <option value="">请选择商品</option>
-                    {products.map((prod) => (
-                      <option key={prod.id} value={prod.id}>
-                        {prod.spu} · {prod.nameZh}
+                    {providers.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.id}) · {p.fileCount} 个文件
                       </option>
                     ))}
                   </select>
                 </div>
-              ) : (
-                <div className="flex items-end">
-                  <button
-                    type="button"
-                    onClick={() => void handlePreviewMigration()}
-                    disabled={previewing || !sourceStorageId || !targetStorageId}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
+
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-gray-700">目标存储</label>
+                  <select
+                    value={targetStorageId}
+                    onChange={(e) => {
+                      setTargetStorageId(e.target.value);
+                      setPreview(null);
+                    }}
+                    className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs text-gray-900 focus:border-blue-500 focus:outline-none"
                   >
-                    <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />
-                    <span>{previewing ? "正在评估影响..." : "Dry-run 预览影响"}</span>
-                  </button>
+                    <option value="">请选择目标存储</option>
+                    {enabledProviders
+                      .filter((p) => p.id !== sourceStorageId)
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({p.id})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-gray-700">迁移范围</label>
+                  <select
+                    value={scopeMode}
+                    onChange={(e) => {
+                      const nextMode = e.target.value as "all" | "product";
+                      setScopeMode(nextMode);
+                      if (nextMode !== "product") {
+                        scopeProductSearch.reset();
+                      }
+                      setPreview(null);
+                    }}
+                    className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs text-gray-900 focus:border-blue-500 focus:outline-none"
+                  >
+                    <option value="all">来源存储全部文件</option>
+                    <option value="product">按指定商品筛选</option>
+                  </select>
+                </div>
+
+                {scopeMode === "product" ? (
+                  <div>
+                    <label
+                      htmlFor="storage-migration-product-search"
+                      className="mb-1 block text-xs font-medium text-gray-700"
+                    >
+                      搜索商品
+                    </label>
+                    <input
+                      id="storage-migration-product-search"
+                      type="search"
+                      maxLength={200}
+                      value={scopeProductSearch.query}
+                      onChange={(e) => scopeProductSearch.changeQuery(e.target.value)}
+                      placeholder="输入 SPU 或商品名称"
+                      className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs text-gray-900 focus:border-blue-500 focus:outline-none"
+                    />
+                  </div>
+                ) : (
+                  <div className="flex items-end">
+                    <button
+                      type="button"
+                      onClick={() => void handlePreviewMigration()}
+                      disabled={previewing || !sourceStorageId || !targetStorageId}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
+                    >
+                      <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />
+                      <span>{previewing ? "正在评估影响..." : "Dry-run 预览影响"}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {scopeMode === "product" && (
+                <div className="space-y-2">
+                  <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-4">
+                    <div className="md:col-span-3">
+                      <label
+                        htmlFor="storage-migration-product"
+                        className="mb-1 block text-xs font-medium text-gray-700"
+                      >
+                        目标商品
+                      </label>
+                      <select
+                        id="storage-migration-product"
+                        value={scopeProductId}
+                        onChange={(e) => {
+                          const chosen =
+                            scopeProductOptions.find((prod) => prod.id === e.target.value) ?? null;
+                          setSelectedScopeProduct(chosen);
+                          setPreview(null);
+                        }}
+                        className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs text-gray-900 focus:border-blue-500 focus:outline-none"
+                      >
+                        <option value="">请选择商品</option>
+                        {scopeProductOptions.map((prod) => (
+                          <option key={prod.id} value={prod.id}>
+                            {productOptionLabel(prod)}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex items-end">
+                      <button
+                        type="button"
+                        onClick={() => void handlePreviewMigration()}
+                        disabled={
+                          previewing ||
+                          startingMigration ||
+                          !sourceStorageId ||
+                          !targetStorageId ||
+                          !scopeProductId
+                        }
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
+                      >
+                        <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />
+                        <span>{previewing ? "正在评估影响..." : "Dry-run 预览影响"}</span>
+                      </button>
+                    </div>
+                  </div>
+                  {scopeProductSearch.isSearching && scopeProductSearch.status === "loading" && (
+                    <p role="status" className="text-xs text-gray-600">
+                      正在搜索商品…
+                    </p>
+                  )}
+                  {scopeProductSearch.isSearching && scopeProductSearch.status === "error" && (
+                    <div className="flex items-center gap-2 text-xs text-rose-700">
+                      <span role="alert">商品搜索失败。</span>
+                      <button
+                        type="button"
+                        className="font-medium underline"
+                        onClick={scopeProductSearch.retry}
+                      >
+                        重试搜索
+                      </button>
+                    </div>
+                  )}
+                  {scopeProductSearch.isSearching &&
+                    scopeProductSearch.status === "success" &&
+                    scopeProductSearch.matches.length === 0 && (
+                      <p role="status" className="text-xs text-gray-600">
+                        没有匹配的商品
+                      </p>
+                    )}
                 </div>
               )}
             </fieldset>
-
-            {scopeMode === "product" && (
-              <div>
-                <button
-                  type="button"
-                  onClick={() => void handlePreviewMigration()}
-                  disabled={
-                    previewing ||
-                    startingMigration ||
-                    !sourceStorageId ||
-                    !targetStorageId ||
-                    !scopeProductId
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50"
-                >
-                  <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />
-                  <span>{previewing ? "正在评估影响..." : "Dry-run 预览影响"}</span>
-                </button>
-              </div>
-            )}
 
             {preview && (
               <div className="space-y-3 rounded-xl border border-blue-200 bg-blue-50/40 p-4 text-xs">

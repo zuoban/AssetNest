@@ -22,69 +22,12 @@ import { api } from "../api/client";
 import { ConfirmDialog, type ConfirmDialogState } from "../components/ConfirmDialog";
 import { LatestRequestController } from "../utils/asyncControl";
 import { formatDateTime, LISTING_STATUS_META } from "../utils/format";
-
-const PRODUCT_PAGE_SIZE = 100;
-const PRODUCT_SEARCH_DEBOUNCE_MS = 300;
-const EMPTY_PRODUCTS: ProductSummary[] = [];
-
-type ProductSearchResult = { status: "loading" | "error" } | { status: "success"; items: ProductSummary[] };
-
-function productOptionLabel(product: ProductSummary) {
-  return `${product.spu} · ${product.nameZh}`;
-}
-
-function useProductSearch(enabled: boolean) {
-  const [query, setQuery] = useState("");
-  const [result, setResult] = useState<ProductSearchResult>({ status: "loading" });
-  const [attempt, setAttempt] = useState(0);
-  const [request] = useState(() => new LatestRequestController());
-  const searchQuery = query.trim();
-
-  const changeQuery = (value: string) => {
-    setQuery(value);
-    if (value.trim() === searchQuery) return;
-    request.abort();
-    setResult({ status: "loading" });
-  };
-
-  const reset = useCallback(() => {
-    request.abort();
-    setQuery("");
-    setResult({ status: "loading" });
-  }, [request]);
-
-  const retry = () => {
-    setResult({ status: "loading" });
-    setAttempt((previous) => previous + 1);
-  };
-
-  useEffect(() => {
-    if (!enabled || !searchQuery) return;
-    const { id, signal } = request.next();
-    const timer = window.setTimeout(() => {
-      if (!request.isCurrent(id)) return;
-      void api.listProducts({ q: searchQuery, page: 1, pageSize: PRODUCT_PAGE_SIZE }, { signal }).then(({ items }) => {
-        if (request.isCurrent(id)) setResult({ status: "success", items });
-      }).catch(() => {
-        if (request.isCurrent(id)) setResult({ status: "error" });
-      }).finally(() => request.finish(id));
-    }, PRODUCT_SEARCH_DEBOUNCE_MS);
-    return () => {
-      window.clearTimeout(timer);
-      request.abort();
-    };
-  }, [attempt, enabled, request, searchQuery]);
-
-  return {
-    query,
-    changeQuery,
-    reset,
-    retry,
-    isSearching: Boolean(searchQuery),
-    status: result.status,
-    matches: result.status === "success" ? result.items : EMPTY_PRODUCTS
-  };
-}
+import {
+  mergeSelectedProduct,
+  PRODUCT_PAGE_SIZE,
+  productOptionLabel,
+  useProductSearch
+} from "../utils/productSearch";
 
 function parseListingStatusParam(raw: string | null): "" | ListingStatus {
   if (raw === "draft" || raw === "ready" || raw === "published" || raw === "archived") {
@@ -408,9 +351,7 @@ export function ListingsPage() {
   }, [closeCreateModal, createOpen, creating, dupTarget, duplicating]);
 
   const createProductCandidates = createProductSearch.isSearching ? createProductSearch.matches : products;
-  const createProductOptions = newProduct && !createProductCandidates.some((product) => product.id === newProduct.id)
-    ? [newProduct, ...createProductCandidates]
-    : createProductCandidates;
+  const createProductOptions = mergeSelectedProduct(createProductCandidates, newProduct);
   const newProductId = newProduct?.id ?? "";
 
   const handleCreateProductChange = (productId: string) => {
