@@ -776,11 +776,14 @@ export const api = {
     });
   },
   getStorageCleanupQueue(
-    status?: StorageCleanupItem["status"],
+    query: { status?: StorageCleanupItem["status"]; page?: number; pageSize?: number } = {},
     options?: ApiRequestOptions
   ): Promise<StorageCleanupQueueResponse> {
-    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
-    return requestJson(`/api/v1/storage/cleanup-queue${qs}`, withSignal(options));
+    const qs = new URLSearchParams();
+    if (query.status) qs.set("status", query.status);
+    if (query.page !== undefined) qs.set("page", String(query.page));
+    if (query.pageSize !== undefined) qs.set("pageSize", String(query.pageSize));
+    return requestJson(`/api/v1/storage/cleanup-queue${qs.size ? `?${qs}` : ""}`, withSignal(options));
   },
   confirmStorageCleanup(payload: {
     ids?: string[];

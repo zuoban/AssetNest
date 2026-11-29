@@ -46,9 +46,11 @@ const CLEANUP_STATUS_META: Record<
   }
 };
 
+const CLEANUP_PAGE_SIZE = 50;
+type CleanupQuery = { status?: StorageCleanupItem["status"]; page: number };
+
 export function StoragePage() {
   const [providers, setProviders] = useState<StorageProviderSummary[]>([]);
-  const [cleanupQueue, setCleanupQueue] = useState<StorageCleanupQueueResponse | null>(null);
   const [products, setProducts] = useState<ProductSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -66,7 +68,10 @@ export function StoragePage() {
   const [previewing, setPreviewing] = useState(false);
   const [startingMigration, setStartingMigration] = useState(false);
 
-  const [cleanupFilter, setCleanupFilter] = useState<string>("");
+  const [cleanupQuery, setCleanupQuery] = useState<CleanupQuery>({ page: 1 });
+  const [cleanupResult, setCleanupResult] = useState<(
+    { query: CleanupQuery } & ({ data: StorageCleanupQueueResponse } | { error: string })
+  ) | null>(null);
   const [selectedCleanupIds, setSelectedCleanupIds] = useState<Set<string>>(new Set());
   const [cleanupConfirmedCheck, setCleanupConfirmedCheck] = useState(false);
   const [runningCleanup, setRunningCleanup] = useState(false);
@@ -75,17 +80,12 @@ export function StoragePage() {
     setLoading(true);
     setError(null);
     try {
-      const [provRes, cleanupRes, prodRes] = await Promise.all([
+      const [provRes, prodRes] = await Promise.all([
         api.getStorageProviders(),
-        api.getStorageCleanupQueue(
-          (cleanupFilter || undefined) as StorageCleanupItem["status"] | undefined
-        ),
         api.listProducts({ page: 1, pageSize: 100 })
       ]);
       setProviders(provRes.items);
-      setCleanupQueue(cleanupRes);
       setProducts(prodRes.items);
-      setSelectedCleanupIds(new Set());
       setSourceStorageId((prev) => prev || provRes.items[0]?.id || "");
       setTargetStorageId((prev) => {
         if (prev) return prev;
@@ -97,11 +97,58 @@ export function StoragePage() {
     } finally {
       setLoading(false);
     }
-  }, [cleanupFilter]);
+  }, []);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const loadCleanup = async () => {
+      try {
+        const data = await api.getStorageCleanupQueue(
+          { ...cleanupQuery, pageSize: CLEANUP_PAGE_SIZE },
+          { signal: controller.signal }
+        );
+        if (controller.signal.aborted) return;
+        const lastPage = Math.max(1, Math.ceil(data.total / data.pageSize));
+        if (cleanupQuery.page > lastPage) {
+          setCleanupQuery((current) =>
+            current === cleanupQuery ? { ...current, page: lastPage } : current
+          );
+        } else {
+          setCleanupResult({ query: cleanupQuery, data });
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setCleanupResult({
+          query: cleanupQuery,
+          error: err instanceof ApiClientError ? err.message : "加载清理队列失败"
+        });
+      }
+    };
+    void loadCleanup();
+    return () => controller.abort();
+  }, [cleanupQuery]);
+
+  const changeCleanupQuery = (update: Partial<CleanupQuery> = {}) => {
+    setSelectedCleanupIds(new Set());
+    setCleanupConfirmedCheck(false);
+    setCleanupQuery((current) => ({ ...current, ...update }));
+  };
+
+  const refreshAll = () => {
+    changeCleanupQuery();
+    return load();
+  };
+
+  const activeCleanupResult = cleanupResult?.query === cleanupQuery ? cleanupResult : null;
+  const cleanupQueue = activeCleanupResult && "data" in activeCleanupResult ? activeCleanupResult.data : null;
+  const cleanupError = activeCleanupResult && "error" in activeCleanupResult ? activeCleanupResult.error : null;
+  const cleanupLastPage = cleanupQueue ? Math.max(1, Math.ceil(cleanupQueue.total / cleanupQueue.pageSize)) : null;
+  const cleanupItems = cleanupQueue?.items ?? [];
+  const cleanupSummary = cleanupQueue?.summary;
 
   const handleTest = async (providerId: string) => {
     setTestingId(providerId);
@@ -202,7 +249,7 @@ export function StoragePage() {
         `已创建跨存储迁移任务 ${res.job.id.slice(0, 8)}（共 ${res.preview.fileCount} 个物理文件）。来源对象在迁移完成后将保留在清理队列中等待二次确认。`
       );
       setPreview(null);
-      await load();
+      await refreshAll();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "启动迁移任务失败");
     } finally {
@@ -211,22 +258,30 @@ export function StoragePage() {
   };
 
   const handleConfirmCleanup = async (allAwaiting: boolean) => {
-    if (!cleanupConfirmedCheck) {
-      setError("请先勾选确认框，明确知晓将物理删除旧存储上的来源对象");
-      return;
-    }
+    if (runningCleanup || !cleanupQueue || !cleanupConfirmedCheck) return;
+    const ids = cleanupItems
+      .filter((item) => selectedCleanupIds.has(item.id) &&
+        (item.status === "awaiting_confirmation" || item.status === "failed"))
+      .map((item) => item.id);
+    if (!allAwaiting && ids.length === 0) return;
+
     setRunningCleanup(true);
     setError(null);
     setNotice(null);
     try {
       const res = await api.confirmStorageCleanup(
-        allAwaiting ? { allAwaiting: true } : { ids: Array.from(selectedCleanupIds) }
+        allAwaiting ? { allAwaiting: true } : { ids }
       );
       setNotice(
         `已入队来源对象清理任务 ${res.job.id.slice(0, 8)}（共 ${res.queuedCount} 项），可在任务中心查看进度。`
       );
+      setSelectedCleanupIds(new Set());
       setCleanupConfirmedCheck(false);
-      await load();
+      setCleanupQuery((current) =>
+        current.page === cleanupQuery.page && current.status === cleanupQuery.status
+          ? { ...current }
+          : current
+      );
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "提交清理任务失败");
     } finally {
@@ -238,8 +293,6 @@ export function StoragePage() {
     (p) => p.status === "missing_config" || p.status === "offline"
   );
   const enabledProviders = providers.filter((p) => p.enabled);
-  const cleanupItems = cleanupQueue?.items ?? [];
-  const cleanupSummary = cleanupQueue?.summary;
 
   return (
     <div className="space-y-6">
@@ -252,8 +305,8 @@ export function StoragePage() {
         </div>
         <button
           type="button"
-          onClick={() => void load()}
-          disabled={loading}
+          onClick={() => void refreshAll()}
+          disabled={loading || runningCleanup}
           className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -621,8 +674,13 @@ export function StoragePage() {
           </div>
           <div className="flex items-center gap-2">
             <select
-              value={cleanupFilter}
-              onChange={(e) => setCleanupFilter(e.target.value)}
+              aria-label="清理队列状态"
+              value={cleanupQuery.status ?? ""}
+              onChange={(e) => changeCleanupQuery({
+                status: (e.target.value || undefined) as CleanupQuery["status"],
+                page: 1
+              })}
+              disabled={runningCleanup}
               className="rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-xs text-gray-700"
             >
               <option value="">全部状态</option>
@@ -675,11 +733,12 @@ export function StoragePage() {
               <input
                 type="checkbox"
                 checked={cleanupConfirmedCheck}
+                disabled={runningCleanup}
                 onChange={(e) => setCleanupConfirmedCheck(e.target.checked)}
                 className="rounded border-amber-400 text-blue-600 focus:ring-blue-500"
               />
               <span>
-                我已确认目标存储文件访问正常，允许物理删除所选来源对象（删除前仍会自动执行零引用保护校验）
+                我已确认目标存储文件访问正常，允许按所点击按钮的范围物理删除来源对象（删除前仍会执行零引用保护校验）。全局清理涵盖所有页的待确认与失败项，忽略当前筛选。
               </span>
             </label>
             <div className="flex items-center gap-2">
@@ -690,7 +749,7 @@ export function StoragePage() {
                   onClick={() => void handleConfirmCleanup(false)}
                   className="rounded-md bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-40"
                 >
-                  清理选中项（{selectedCleanupIds.size}）
+                  清理本页选中项（{selectedCleanupIds.size}）
                 </button>
               )}
               <button
@@ -699,14 +758,28 @@ export function StoragePage() {
                 onClick={() => void handleConfirmCleanup(true)}
                 className="rounded-md border border-rose-300 bg-white px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-40"
               >
-                确认清理全部待处理项
+                清理全局待确认与失败项
               </button>
             </div>
           </div>
         )}
 
-        {cleanupItems.length === 0 ? (
-          <div className="py-8 text-center text-xs text-gray-400">当前没有清理队列记录</div>
+        {cleanupError !== null ? (
+          <div className="flex items-center gap-2 text-xs text-rose-700">
+            <span role="alert">{cleanupError}</span>
+            <button
+              type="button"
+              onClick={() => changeCleanupQuery()}
+              disabled={runningCleanup}
+              className="rounded-md border border-rose-200 px-2.5 py-1 hover:bg-rose-50 disabled:opacity-50"
+            >
+              重试加载队列
+            </button>
+          </div>
+        ) : !cleanupQueue ? (
+          <div role="status" className="py-8 text-center text-xs text-gray-500">正在加载清理队列…</div>
+        ) : cleanupItems.length === 0 ? (
+          <div className="py-8 text-center text-xs text-gray-400">当前筛选下没有清理队列记录</div>
         ) : (
           <div className="overflow-x-auto rounded-lg border border-gray-200">
             <table className="w-full border-collapse text-left text-xs">
@@ -731,7 +804,9 @@ export function StoragePage() {
                         {selectable && (
                           <input
                             type="checkbox"
+                            aria-label={`选择 ${item.storageId} / ${item.objectKey}`}
                             checked={selectedCleanupIds.has(item.id)}
+                            disabled={runningCleanup}
                             onChange={(e) => {
                               setSelectedCleanupIds((prev) => {
                                 const next = new Set(prev);
@@ -780,6 +855,29 @@ export function StoragePage() {
             </table>
           </div>
         )}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-600">
+          <span aria-live="polite">
+            第 {cleanupQuery.page} 页{cleanupQueue && ` / 共 ${cleanupLastPage} 页 · ${cleanupQueue.total} 条`}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={runningCleanup || cleanupQuery.page <= 1}
+              onClick={() => changeCleanupQuery({ page: cleanupQuery.page - 1 })}
+              className="rounded-md border border-gray-200 px-2.5 py-1 hover:bg-gray-50 disabled:opacity-50"
+            >
+              上一页
+            </button>
+            <button
+              type="button"
+              disabled={runningCleanup || cleanupLastPage === null || cleanupQuery.page >= cleanupLastPage}
+              onClick={() => changeCleanupQuery({ page: cleanupQuery.page + 1 })}
+              className="rounded-md border border-gray-200 px-2.5 py-1 hover:bg-gray-50 disabled:opacity-50"
+            >
+              下一页
+            </button>
+          </div>
+        </div>
       </section>
     </div>
   );

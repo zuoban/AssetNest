@@ -34,8 +34,13 @@ const migrationRequestSchema = z.object({
   scope: migrationScopeSchema
 });
 
+const positiveIntegerQuery = z.string().regex(/^\d+$/).transform(Number).pipe(
+  z.number().int().positive().safe()
+);
 const cleanupQuerySchema = z.object({
-  status: z.enum(["awaiting_confirmation", "queued", "deleted", "failed"]).optional()
+  status: z.enum(["awaiting_confirmation", "queued", "deleted", "failed"]).optional(),
+  page: positiveIntegerQuery.default("1"),
+  pageSize: positiveIntegerQuery.pipe(z.number().max(200)).default("200")
 });
 
 const cleanupConfirmSchema = z.object({
@@ -86,7 +91,7 @@ export function registerStorageOpsRoutes(
 
   app.get("/api/v1/storage/cleanup-queue", { preHandler: requireAuth }, async (request) => {
     const query = cleanupQuerySchema.parse(request.query);
-    return listCleanupQueue(db, query.status);
+    return listCleanupQueue(db, query);
   });
 
   app.post("/api/v1/storage/cleanup-queue/confirm", { preHandler: requireAuth }, async (request, reply) => {

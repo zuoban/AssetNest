@@ -455,6 +455,9 @@ export interface StorageCleanupItem {
 
 export interface StorageCleanupQueueResponse {
   items: StorageCleanupItem[];
+  total: number;
+  page: number;
+  pageSize: number;
   summary: {
     awaitingCount: number;
     queuedCount: number;

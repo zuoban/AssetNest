@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import sharp from "sharp";
 import yauzl from "yauzl";
 import { afterEach, describe, expect, it } from "vitest";
+import type { StorageCleanupQueueResponse } from "../../src/shared/types.js";
 import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
 import {
@@ -307,6 +308,76 @@ describe("M2 API integration (S3/WebDAV, Migration, Cleanup, Offline Degradation
       expect(response.statusCode, query).toBe(400);
       expect(response.json().error.code).toBe("VALIDATION_ERROR");
     }
+  });
+
+  it("paginates cleanup history without narrowing global totals or confirmations", async () => {
+    const { runtime, cookie } = await bootThreeStorageApp({ startWorker: false });
+    await runtime.worker.stop();
+    const url = "/api/v1/storage/cleanup-queue";
+    const readQueue = async (query = "") => {
+      const response = await runtime.app.inject({ url: `${url}${query}`, headers: { cookie } });
+      expect(response.statusCode).toBe(200);
+      return response.json<StorageCleanupQueueResponse>();
+    };
+    const confirm = (payload: { ids?: string[]; allAwaiting?: boolean }) => runtime.app.inject({
+      method: "POST", url: `${url}/confirm`, headers: { cookie, "x-assetnest-request": "1" }, payload
+    });
+    const id = (index: number) => `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
+    const createdAt = "2025-01-01T00:00:00.000Z";
+    const newer = "2025-01-02T00:00:00.000Z";
+    const insert = runtime.db.raw.prepare(
+      `INSERT INTO storage_cleanup_queue (
+         id, storage_id, object_key, sha256, size_bytes, reason, status, created_at, updated_at
+       ) VALUES (?, 'local', ?, ?, 2, 'migration_source', ?, ?, ?)`
+    );
+    const addRow = (index: number, status: string, date = createdAt) =>
+      insert.run(id(index), `fixture/${index}`, "a".repeat(64), status, date, date);
+    for (let index = 0; index < 205; index++) {
+      addRow(index, "awaiting_confirmation", index === 0 ? newer : createdAt);
+    }
+    addRow(205, "failed");
+    addRow(206, "queued");
+    addRow(207, "deleted");
+
+    const legacy = await readQueue();
+    expect(legacy).toMatchObject({
+      total: 208, page: 1, pageSize: 200,
+      summary: { awaitingCount: 205, failedCount: 1, queuedCount: 1, deletedCount: 1, reclaimableBytes: 414 }
+    });
+    const orderedIds = [id(0), ...Array.from({ length: 207 }, (_, index) => id(207 - index))];
+    expect(legacy.items.map((item) => item.id)).toEqual(orderedIds.slice(0, 200));
+    const older = await readQueue("?page=2");
+    expect(older.items.map((item) => item.id)).toEqual(orderedIds.slice(200));
+    expect(older).toMatchObject({ total: 208, page: 2, pageSize: 200 });
+
+    const legacyFiltered = await readQueue("?status=awaiting_confirmation");
+    expect(legacyFiltered.items).toHaveLength(200);
+    expect(legacyFiltered).toMatchObject({ total: 205, page: 1, pageSize: 200, summary: legacy.summary });
+    const filtered = await readQueue("?status=awaiting_confirmation&page=5&pageSize=50");
+    expect(filtered).toMatchObject({ total: 205, page: 5, pageSize: 50, summary: legacy.summary });
+    expect(filtered.items.map((item) => [item.id, item.status])).toEqual(
+      [5, 4, 3, 2, 1].map((index) => [id(index), "awaiting_confirmation"])
+    );
+    const hugePage = Number.MAX_SAFE_INTEGER;
+    expect(await readQueue(`?status=failed&page=${hugePage}`)).toEqual({
+      items: [], total: 1, page: hugePage, pageSize: 200, summary: legacy.summary
+    });
+    for (const query of ["page=0", "page=1&page=2", "page=9007199254740992", "pageSize=1e1", "pageSize=201"]) {
+      const response = await runtime.app.inject({ url: `${url}?${query}`, headers: { cookie } });
+      expect(response.statusCode).toBe(400);
+    }
+
+    const olderId = older.items[0]!.id;
+    const explicit = await confirm({ ids: [olderId] });
+    expect(explicit.statusCode).toBe(202);
+    expect(explicit.json()).toMatchObject({ queuedCount: 1, job: { payload: { itemIds: [olderId] } } });
+    const queued = await readQueue("?status=queued");
+    expect(queued.items.map((item) => item.id)).toEqual([id(206), olderId]);
+
+    const global = await confirm({ allAwaiting: true });
+    expect(global.statusCode).toBe(202);
+    expect(global.json().queuedCount).toBe(205);
+    expect((await readQueue()).summary).toMatchObject({ awaitingCount: 0, failedCount: 0, queuedCount: 207, deletedCount: 1 });
   });
 
   it("T1: probes all 3 providers with zero secret leaks, switches default storage, enforces delete guard, and differentiates Range capabilities", async () => {

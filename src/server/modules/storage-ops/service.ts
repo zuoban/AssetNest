@@ -933,43 +933,8 @@ export async function executeStorageMigrationJob(
 
 export function listCleanupQueue(
   db: AppDatabase,
-  statusFilter?: StorageCleanupItem["status"]
+  { status, page, pageSize }: { status?: StorageCleanupItem["status"]; page: number; pageSize: number }
 ): StorageCleanupQueueResponse {
-  const rows = (
-    statusFilter
-      ? db.raw
-          .prepare(
-            `SELECT id, storage_id, object_key, sha256, size_bytes, reason,
-                    source_job_id, status, last_error, created_at, updated_at
-             FROM storage_cleanup_queue
-             WHERE status = ?
-             ORDER BY created_at DESC
-             LIMIT 200`
-          )
-          .all(statusFilter)
-      : db.raw
-          .prepare(
-            `SELECT id, storage_id, object_key, sha256, size_bytes, reason,
-                    source_job_id, status, last_error, created_at, updated_at
-             FROM storage_cleanup_queue
-             ORDER BY created_at DESC
-             LIMIT 200`
-          )
-          .all()
-  ) as Array<{
-    id: string;
-    storage_id: string;
-    object_key: string;
-    sha256: string;
-    size_bytes: number;
-    reason: StorageCleanupItem["reason"];
-    source_job_id: string | null;
-    status: StorageCleanupItem["status"];
-    last_error: string | null;
-    created_at: string;
-    updated_at: string;
-  }>;
-
   const summaryRow = db.raw
     .prepare(
       `SELECT
@@ -987,8 +952,42 @@ export function listCleanupQueue(
     deleted_count: number | null;
     reclaimable_bytes: number | null;
   };
+  const counts = {
+    awaiting_confirmation: Number(summaryRow.awaiting_count ?? 0),
+    queued: Number(summaryRow.queued_count ?? 0),
+    failed: Number(summaryRow.failed_count ?? 0),
+    deleted: Number(summaryRow.deleted_count ?? 0)
+  };
+  const total = status ? counts[status] : Object.values(counts).reduce((sum, count) => sum + count, 0);
+  const rows = (page > Math.ceil(total / pageSize)
+    ? []
+    : db.raw
+        .prepare(
+          `SELECT id, storage_id, object_key, sha256, size_bytes, reason,
+                  source_job_id, status, last_error, created_at, updated_at
+           FROM storage_cleanup_queue
+           ${status ? "WHERE status = ?" : ""}
+           ORDER BY created_at DESC, id DESC
+           LIMIT ? OFFSET ?`
+        )
+        .all(...(status ? [status] : []), pageSize, (page - 1) * pageSize)) as Array<{
+    id: string;
+    storage_id: string;
+    object_key: string;
+    sha256: string;
+    size_bytes: number;
+    reason: StorageCleanupItem["reason"];
+    source_job_id: string | null;
+    status: StorageCleanupItem["status"];
+    last_error: string | null;
+    created_at: string;
+    updated_at: string;
+  }>;
 
   return {
+    total,
+    page,
+    pageSize,
     items: rows.map((row) => ({
       id: row.id,
       storageId: row.storage_id,
@@ -1003,10 +1002,10 @@ export function listCleanupQueue(
       updatedAt: row.updated_at
     })),
     summary: {
-      awaitingCount: Number(summaryRow.awaiting_count ?? 0),
-      queuedCount: Number(summaryRow.queued_count ?? 0),
-      failedCount: Number(summaryRow.failed_count ?? 0),
-      deletedCount: Number(summaryRow.deleted_count ?? 0),
+      awaitingCount: counts.awaiting_confirmation,
+      queuedCount: counts.queued,
+      failedCount: counts.failed,
+      deletedCount: counts.deleted,
       reclaimableBytes: Number(summaryRow.reclaimable_bytes ?? 0)
     }
   };
