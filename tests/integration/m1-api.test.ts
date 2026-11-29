@@ -90,6 +90,69 @@ afterEach(async () => {
 });
 
 describe("M1 API integration (Products, SKUs, Assets, Deduplication, Search, Security, Trash)", () => {
+  it("paginates each trash type with stable order and counts matching the legacy list", async () => {
+    const { runtime, cookie } = await bootAuthedApp();
+    const { raw } = runtime.db;
+    const earlier = "2026-01-01T00:00:00.000Z";
+    const later = "2026-01-02T00:00:00.000Z";
+    raw.exec(`
+      INSERT INTO stores (id, name, platform, market, default_language, created_at, updated_at)
+      VALUES ('trash-store', 'Trash Store', 'Shopee', 'PH', 'en', '${earlier}', '${earlier}');
+      INSERT INTO files (id, storage_id, object_key, sha256, size_bytes, mime_type, state, created_at, updated_at)
+      SELECT 'trash-file', id, 'test-file', 'test-hash', 10, 'image/png', 'ready', '${earlier}', '${earlier}'
+      FROM storage_providers LIMIT 1;
+    `);
+    for (const [id, deletedAt] of [["a", later], ["b", later], ["z", earlier], ["live", null], ["no-version", later]] as const) {
+      raw.prepare(`INSERT INTO assets (id, name, original_filename, asset_type, created_at, updated_at, deleted_at)
+        VALUES (?, ?, 'test.png', 'image', ?, ?, ?)`).run(id, id, earlier, earlier, deletedAt);
+      if (id === "no-version") continue;
+      raw.prepare(`INSERT INTO asset_versions (id, asset_id, file_id, version_no, original_filename, created_at)
+        VALUES (?, ?, 'trash-file', 1, 'test.png', ?)`).run(`v-${id}`, id, earlier);
+      raw.prepare("UPDATE assets SET current_version_id = ? WHERE id = ?").run(`v-${id}`, id);
+      raw.prepare(`INSERT INTO products (id, spu, name_zh, created_at, updated_at, deleted_at)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(id, `SPU-${id}`, id, earlier, earlier, deletedAt);
+      raw.prepare(`INSERT INTO listings (id, product_id, store_id, display_name, language, created_at, updated_at, deleted_at)
+        VALUES (?, ?, 'trash-store', ?, 'en', ?, ?, ?)`).run(id, id, id, earlier, earlier, deletedAt);
+    }
+
+    const getTrash = (query = "") => runtime.app.inject({
+      method: "GET", url: `/api/v1/trash${query}`, headers: { cookie }
+    });
+    const legacy = await getTrash();
+    expect(legacy.statusCode).toBe(200);
+    const legacyBody = legacy.json();
+    expect(Object.keys(legacyBody).sort()).toEqual(["assets", "listings", "products"]);
+
+    for (const [type, key] of [["asset", "assets"], ["product", "products"], ["listing", "listings"]]) {
+      const legacyItems = legacyBody[key] as Array<{ id: string }>;
+      expect(legacyItems.map(({ id }) => id).sort()).toEqual(["a", "b", "z"]);
+      for (const [page, ids] of [[1, ["b", "a"]], [2, ["z"]], [3, []]] as const) {
+        const result = await getTrash(`?type=${type}&page=${page}&pageSize=2`);
+        expect(result.statusCode).toBe(200);
+        expect(result.json()).toEqual({
+          items: ids.map((id) => legacyItems.find((item) => item.id === id)),
+          total: 3, page, pageSize: 2
+        });
+      }
+    }
+
+    const hugePage = await getTrash(`?type=asset&page=${Number.MAX_SAFE_INTEGER}&pageSize=50`);
+    expect(hugePage.statusCode).toBe(200);
+    expect(hugePage.json()).toEqual({ items: [], total: 3, page: Number.MAX_SAFE_INTEGER, pageSize: 50 });
+
+    for (const query of [
+      "page=1&pageSize=2", "type=asset&pageSize=2", "type=asset&page=1",
+      "type=other&page=1&pageSize=2", "type=asset&page=0&pageSize=2",
+      "type=asset&page=-1&pageSize=2", "type=asset&page=1.5&pageSize=2",
+      "type=asset&page=9007199254740992&pageSize=2", "type=asset&page=1&pageSize=0",
+      "type=asset&page=1&pageSize=51", "type=asset&page=1&pageSize=2&page=2"
+    ]) {
+      const result = await getTrash(`?${query}`);
+      expect(result.statusCode, query).toBe(400);
+      expect(result.json().error.code, query).toBe("VALIDATION_ERROR");
+    }
+  });
+
   it("breaks ties by asset ID across pages for every asset sort", async () => {
     const { runtime, cookie } = await bootAuthedApp();
     const png = await sharp({

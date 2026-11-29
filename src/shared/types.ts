@@ -396,6 +396,20 @@ export interface TrashResponse {
   listings: TrashListingItem[];
 }
 
+export interface TrashItemByType {
+  asset: TrashAssetItem;
+  product: TrashProductItem;
+  listing: TrashListingItem;
+}
+
+export type TrashType = keyof TrashItemByType;
+
+export interface TrashPageQuery<T extends TrashType = TrashType> {
+  type: T;
+  page: number;
+  pageSize: number;
+}
+
 export interface MigrationScopeInput {
   mode: "all" | "product" | "asset_ids";
   productId?: string;

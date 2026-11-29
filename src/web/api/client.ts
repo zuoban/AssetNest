@@ -52,7 +52,10 @@ import type {
   StoreStatus,
   TagDimension,
   TagRecord,
+  TrashItemByType,
+  TrashPageQuery,
   TrashResponse,
+  TrashType,
   UserProfile
 } from "../../shared/types";
 import {
@@ -711,8 +714,15 @@ export const api = {
   getTrash(options?: ApiRequestOptions): Promise<TrashResponse> {
     return requestJson("/api/v1/trash", withSignal(options));
   },
+  getTrashPage<T extends TrashType>(
+    { type, page, pageSize }: TrashPageQuery<T>,
+    options?: ApiRequestOptions
+  ): Promise<PaginatedResponse<TrashItemByType[T]>> {
+    const query = new URLSearchParams({ type, page: String(page), pageSize: String(pageSize) });
+    return requestJson(`/api/v1/trash?${query}`, withSignal(options));
+  },
   restoreTrash(
-    type: "asset" | "product" | "listing",
+    type: TrashType,
     ids: string[]
   ): Promise<{ restoredCount: number }> {
     return requestJson("/api/v1/trash/restore", {

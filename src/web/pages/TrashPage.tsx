@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertCircle,
@@ -11,55 +11,109 @@ import {
   ShieldAlert,
   Trash2
 } from "lucide-react";
-import type { TrashResponse } from "../../shared/types";
+import type { PaginatedResponse, TrashItemByType, TrashType } from "../../shared/types";
 import { api, ApiClientError } from "../api/client";
+import { startSafePolling } from "../utils/asyncControl";
 import { formatBytes, formatDateTime } from "../utils/format";
 
+const PAGE_SIZE = 50;
+const trashLabels = { asset: "素材", product: "商品", listing: "上架链接" };
+
+type TrashPageData = PaginatedResponse<TrashItemByType[TrashType]> & { type: TrashType };
+
 export function TrashPage() {
-  const [data, setData] = useState<TrashResponse | null>(null);
+  const [data, setData] = useState<TrashPageData | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const [runningGc, setRunningGc] = useState(false);
   const [forceImmediateGc, setForceImmediateGc] = useState(false);
-  const [tab, setTab] = useState<"assets" | "products" | "listings">("assets");
-  const [selectedAssetIds, setSelectedAssetIds] = useState<Set<string>>(new Set());
-  const [selectedProductIds, setSelectedProductIds] = useState<Set<string>>(new Set());
-  const [selectedListingIds, setSelectedListingIds] = useState<Set<string>>(new Set());
+  const [tab, setTab] = useState<TrashType>("asset");
+  const [pages, setPages] = useState({ asset: 1, product: 1, listing: 1 });
+  const [totals, setTotals] = useState<Partial<Record<TrashType, number>>>({});
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const [gcJobIds, setGcJobIds] = useState<string[]>([]);
+  const page = pages[tab];
+  const total = totals[tab];
+  const pageCount = total === undefined ? null : Math.max(1, Math.ceil(total / PAGE_SIZE));
 
-  const loadTrash = useCallback(async () => {
+  const changePage = (nextTab: TrashType, nextPage: number) => {
+    if (nextTab === tab && nextPage === page) return;
+    setTab(nextTab);
+    setPages((prev) => ({ ...prev, [nextTab]: nextPage }));
+    setData(null);
+    setSelectedIds(new Set());
+  };
+
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
     setLoading(true);
-    setError(null);
-    try {
-      const res = await api.getTrash();
-      setData(res);
-      setSelectedAssetIds(new Set());
-      setSelectedProductIds(new Set());
-      setSelectedListingIds(new Set());
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "加载回收站失败");
-    } finally {
-      setLoading(false);
+    setLoadError(null);
+
+    async function loadTrash() {
+      try {
+        const res = await api.getTrashPage({ type: tab, page, pageSize: PAGE_SIZE }, { signal });
+        if (signal.aborted) return;
+        setTotals((prev) => ({ ...prev, [tab]: res.total }));
+        const lastPage = Math.max(1, Math.ceil(res.total / PAGE_SIZE));
+        if (page > lastPage) {
+          setData(null);
+          setSelectedIds(new Set());
+          setPages((prev) => ({ ...prev, [tab]: lastPage }));
+          return;
+        }
+        setData({ ...res, type: tab });
+        const visibleIds = new Set(res.items.map(({ id }) => id));
+        setSelectedIds((prev) => new Set([...prev].filter((id) => visibleIds.has(id))));
+      } catch (err) {
+        if (!signal.aborted) setLoadError(err instanceof Error ? err.message : "加载回收站失败");
+      } finally {
+        if (!signal.aborted) setLoading(false);
+      }
     }
-  }, []);
+
+    void loadTrash();
+    return () => controller.abort();
+  }, [tab, page, refreshVersion]);
 
   useEffect(() => {
-    void loadTrash();
-  }, [loadTrash]);
+    if (gcJobIds.length === 0) return;
+    return startSafePolling(async (signal) => {
+      const results = await Promise.allSettled(gcJobIds.map((id) => api.getJob(id, { signal })));
+      if (signal.aborted) return;
+      const completed = new Set<string>();
+      results.forEach((result, index) => {
+        if (result.status === "fulfilled") {
+          const { id, status } = result.value;
+          if (status !== "queued" && status !== "running") completed.add(id);
+        } else if (result.reason instanceof ApiClientError && result.reason.status === 404) {
+          const id = gcJobIds[index];
+          if (id) completed.add(id);
+        }
+      });
+      if (completed.size === 0) return;
+      setGcJobIds((ids) => ids.filter((id) => !completed.has(id)));
+      setTotals({});
+      setRefreshVersion((prev) => prev + 1);
+    }, 2000);
+  }, [gcJobIds]);
 
-  const handleRestore = async (type: "asset" | "product" | "listing", ids: string[]) => {
+  const handleRestore = async (type: TrashType, ids: string[]) => {
     if (ids.length === 0) return;
     setRestoring(true);
     setError(null);
     setNotice(null);
     try {
       const res = await api.restoreTrash(type, ids);
-      const label = type === "asset" ? "素材" : type === "product" ? "商品" : "上架链接";
       setNotice(
-        `已恢复 ${res.restoredCount} 项${label}，并保留原有商品/标签关联关系与搜索索引`
+        `已恢复 ${res.restoredCount} 项${trashLabels[type]}，并保留原有商品/标签关联关系与搜索索引`
       );
-      await loadTrash();
+      setTotals((prev) => ({ ...prev, [type]: undefined }));
+      setRefreshVersion((prev) => prev + 1);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "恢复失败");
     } finally {
@@ -79,7 +133,7 @@ export function TrashPage() {
         }）。被历史版本或发布快照引用的文件将自动跳过保护。`
       );
       setForceImmediateGc(false);
-      setTimeout(() => void loadTrash(), 800);
+      setGcJobIds((ids) => [...ids, res.job.id]);
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "触发垃圾回收失败");
     } finally {
@@ -87,9 +141,25 @@ export function TrashPage() {
     }
   };
 
-  const assets = data?.assets ?? [];
-  const products = data?.products ?? [];
-  const listings = data?.listings ?? [];
+  const currentData = data?.type === tab && data.page === page ? data : null;
+  const items = currentData?.items ?? [];
+  const assets = items.filter((item) => "assetType" in item);
+  const products = items.filter((item) => "spu" in item);
+  const listings = items.filter((item) => "storeId" in item);
+  const restoreDisabled = restoring || loading || Boolean(loadError);
+
+  const selectPage = (checked: boolean) => {
+    setSelectedIds(new Set(checked ? items.map(({ id }) => id) : []));
+  };
+
+  const toggleSelection = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   return (
     <div className="space-y-4">
@@ -102,12 +172,12 @@ export function TrashPage() {
         </div>
         <button
           type="button"
-          onClick={() => void loadTrash()}
+          onClick={() => setRefreshVersion((prev) => prev + 1)}
           disabled={loading}
           className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          <span>刷新</span>
+          <span>{loadError ? "重试" : "刷新"}</span>
         </button>
       </div>
 
@@ -146,10 +216,10 @@ export function TrashPage() {
         </div>
       </div>
 
-      {error && (
+      {(loadError || error) && (
         <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
           <AlertCircle className="h-4 w-4 shrink-0" />
-          <span>{error}</span>
+          <span>{loadError || error}</span>
         </div>
       )}
       {notice && (
@@ -161,81 +231,40 @@ export function TrashPage() {
 
       <div className="flex items-center justify-between border-b border-gray-200">
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setTab("assets")}
-            className={`border-b-2 px-4 py-2.5 text-xs font-medium ${
-              tab === "assets"
-                ? "border-blue-600 text-blue-600"
-                : "border-transparent text-gray-500 hover:text-gray-800"
-            }`}
-          >
-            已删除素材 ({assets.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("products")}
-            className={`border-b-2 px-4 py-2.5 text-xs font-medium ${
-              tab === "products"
-                ? "border-blue-600 text-blue-600"
-                : "border-transparent text-gray-500 hover:text-gray-800"
-            }`}
-          >
-            已删除商品 ({products.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("listings")}
-            className={`border-b-2 px-4 py-2.5 text-xs font-medium ${
-              tab === "listings"
-                ? "border-blue-600 text-blue-600"
-                : "border-transparent text-gray-500 hover:text-gray-800"
-            }`}
-          >
-            已删除上架链接 ({listings.length})
-          </button>
+          {(Object.keys(trashLabels) as TrashType[]).map((type) => (
+            <button
+              key={type}
+              type="button"
+              onClick={() => changePage(type, pages[type])}
+              className={`border-b-2 px-4 py-2.5 text-xs font-medium ${
+                tab === type
+                  ? "border-blue-600 text-blue-600"
+                  : "border-transparent text-gray-500 hover:text-gray-800"
+              }`}
+            >
+              已删除{trashLabels[type]}{totals[type] !== undefined && ` (${totals[type]})`}
+            </button>
+          ))}
         </div>
 
-        {tab === "assets" && selectedAssetIds.size > 0 && (
+        {currentData && selectedIds.size > 0 && (
           <button
             type="button"
-            disabled={restoring}
-            onClick={() => void handleRestore("asset", Array.from(selectedAssetIds))}
+            disabled={restoreDisabled}
+            onClick={() => void handleRestore(tab, Array.from(selectedIds))}
             className="mb-1 inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            <span>批量恢复 ({selectedAssetIds.size})</span>
-          </button>
-        )}
-        {tab === "products" && selectedProductIds.size > 0 && (
-          <button
-            type="button"
-            disabled={restoring}
-            onClick={() => void handleRestore("product", Array.from(selectedProductIds))}
-            className="mb-1 inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span>批量恢复 ({selectedProductIds.size})</span>
-          </button>
-        )}
-        {tab === "listings" && selectedListingIds.size > 0 && (
-          <button
-            type="button"
-            disabled={restoring}
-            onClick={() => void handleRestore("listing", Array.from(selectedListingIds))}
-            className="mb-1 inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-            <span>批量恢复 ({selectedListingIds.size})</span>
+            <span>批量恢复 ({selectedIds.size})</span>
           </button>
         )}
       </div>
 
-      {loading && !data ? (
+      {!currentData ? (loading && (
         <div className="rounded-xl border border-gray-200 bg-white py-14 text-center text-xs text-gray-400">
           正在加载回收站...
         </div>
-      ) : tab === "assets" ? (
+      )) : tab === "asset" ? (
         assets.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-gray-300 bg-white py-14 text-center">
             <Trash2 className="h-8 w-8 text-gray-300" />
@@ -249,12 +278,8 @@ export function TrashPage() {
                   <th className="w-10 px-3.5 py-2.5">
                     <input
                       type="checkbox"
-                      checked={selectedAssetIds.size === assets.length && assets.length > 0}
-                      onChange={(e) =>
-                        setSelectedAssetIds(
-                          e.target.checked ? new Set(assets.map((a) => a.id)) : new Set()
-                        )
-                      }
+                      checked={selectedIds.size === items.length}
+                      onChange={(e) => selectPage(e.target.checked)}
                     />
                   </th>
                   <th className="px-3.5 py-2.5">素材名称</th>
@@ -270,15 +295,8 @@ export function TrashPage() {
                     <td className="px-3.5 py-2.5">
                       <input
                         type="checkbox"
-                        checked={selectedAssetIds.has(item.id)}
-                        onChange={() =>
-                          setSelectedAssetIds((prev) => {
-                            const next = new Set(prev);
-                            if (next.has(item.id)) next.delete(item.id);
-                            else next.add(item.id);
-                            return next;
-                          })
-                        }
+                        checked={selectedIds.has(item.id)}
+                        onChange={() => toggleSelection(item.id)}
                       />
                     </td>
                     <td className="px-3.5 py-2.5">
@@ -306,7 +324,7 @@ export function TrashPage() {
                     <td className="px-3.5 py-2.5 text-right">
                       <button
                         type="button"
-                        disabled={restoring}
+                        disabled={restoreDisabled}
                         onClick={() => void handleRestore("asset", [item.id])}
                         className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50"
                       >
@@ -320,7 +338,7 @@ export function TrashPage() {
             </table>
           </div>
         )
-      ) : tab === "products" ? (
+      ) : tab === "product" ? (
         products.length === 0 ? (
         <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-gray-300 bg-white py-14 text-center">
           <Package className="h-8 w-8 text-gray-300" />
@@ -334,12 +352,8 @@ export function TrashPage() {
                 <th className="w-10 px-3.5 py-2.5">
                   <input
                     type="checkbox"
-                    checked={selectedProductIds.size === products.length && products.length > 0}
-                    onChange={(e) =>
-                      setSelectedProductIds(
-                        e.target.checked ? new Set(products.map((p) => p.id)) : new Set()
-                      )
-                    }
+                    checked={selectedIds.size === items.length}
+                    onChange={(e) => selectPage(e.target.checked)}
                   />
                 </th>
                 <th className="px-3.5 py-2.5">SPU / 商品名称</th>
@@ -354,15 +368,8 @@ export function TrashPage() {
                   <td className="px-3.5 py-2.5">
                     <input
                       type="checkbox"
-                      checked={selectedProductIds.has(prod.id)}
-                      onChange={() =>
-                        setSelectedProductIds((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(prod.id)) next.delete(prod.id);
-                          else next.add(prod.id);
-                          return next;
-                        })
-                      }
+                      checked={selectedIds.has(prod.id)}
+                      onChange={() => toggleSelection(prod.id)}
                     />
                   </td>
                   <td className="px-3.5 py-2.5">
@@ -381,7 +388,7 @@ export function TrashPage() {
                   <td className="px-3.5 py-2.5 text-right">
                     <button
                       type="button"
-                      disabled={restoring}
+                      disabled={restoreDisabled}
                       onClick={() => void handleRestore("product", [prod.id])}
                       className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50"
                     >
@@ -408,12 +415,8 @@ export function TrashPage() {
                 <th className="w-10 px-3.5 py-2.5">
                   <input
                     type="checkbox"
-                    checked={selectedListingIds.size === listings.length && listings.length > 0}
-                    onChange={(e) =>
-                      setSelectedListingIds(
-                        e.target.checked ? new Set(listings.map((l) => l.id)) : new Set()
-                      )
-                    }
+                    checked={selectedIds.size === items.length}
+                    onChange={(e) => selectPage(e.target.checked)}
                   />
                 </th>
                 <th className="px-3.5 py-2.5">上架链接名称</th>
@@ -428,15 +431,8 @@ export function TrashPage() {
                   <td className="px-3.5 py-2.5">
                     <input
                       type="checkbox"
-                      checked={selectedListingIds.has(item.id)}
-                      onChange={() =>
-                        setSelectedListingIds((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(item.id)) next.delete(item.id);
-                          else next.add(item.id);
-                          return next;
-                        })
-                      }
+                      checked={selectedIds.has(item.id)}
+                      onChange={() => toggleSelection(item.id)}
                     />
                   </td>
                   <td className="px-3.5 py-2.5">
@@ -458,7 +454,7 @@ export function TrashPage() {
                   <td className="px-3.5 py-2.5 text-right">
                     <button
                       type="button"
-                      disabled={restoring}
+                      disabled={restoreDisabled}
                       onClick={() => void handleRestore("listing", [item.id])}
                       className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50"
                     >
@@ -471,6 +467,27 @@ export function TrashPage() {
             </tbody>
           </table>
         </div>
+      )}
+      {(page > 1 || (pageCount !== null && pageCount > 1)) && (
+        <nav aria-label="回收站分页" className="flex items-center justify-end gap-3 text-xs text-gray-600">
+          <button
+            type="button"
+            disabled={page <= 1}
+            onClick={() => changePage(tab, page - 1)}
+            className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 hover:bg-gray-50 disabled:opacity-50"
+          >
+            上一页
+          </button>
+          <span>第 {page}{pageCount !== null && ` / ${pageCount}`} 页</span>
+          <button
+            type="button"
+            disabled={pageCount === null || page >= pageCount}
+            onClick={() => changePage(tab, page + 1)}
+            className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 hover:bg-gray-50 disabled:opacity-50"
+          >
+            下一页
+          </button>
+        </nav>
       )}
     </div>
   );

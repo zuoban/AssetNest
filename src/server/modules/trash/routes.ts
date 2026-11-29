@@ -5,7 +5,17 @@ import type { AppDatabase } from "../../db/database.js";
 import { createRequireAuthHook } from "../../http/security.js";
 import type { JobWorker } from "../jobs/worker.js";
 import { enqueueTrashGcJob } from "./gc.js";
-import { listTrash, restoreFromTrash } from "./service.js";
+import { listTrash, listTrashPage, restoreFromTrash } from "./service.js";
+
+const positiveIntegerQuery = z.string().regex(/^\d+$/).transform(Number).pipe(
+  z.number().int().positive().safe()
+);
+
+const trashPageSchema = z.object({
+  type: z.enum(["asset", "product", "listing"]),
+  page: positiveIntegerQuery,
+  pageSize: positiveIntegerQuery.pipe(z.number().max(50))
+}).strict();
 
 const restoreSchema = z.object({
   type: z.enum(["asset", "product", "listing"]),
@@ -26,8 +36,10 @@ export function registerTrashRoutes(
 ): void {
   const requireAuth = createRequireAuthHook(db, config);
 
-  app.get("/api/v1/trash", { preHandler: requireAuth }, async () => {
-    return listTrash(db);
+  app.get("/api/v1/trash", { preHandler: requireAuth }, async (request) => {
+    const query = request.query as Record<string, unknown>;
+    if (Object.keys(query).length === 0) return listTrash(db);
+    return listTrashPage(db, trashPageSchema.parse(query));
   });
 
   app.post("/api/v1/trash/restore", { preHandler: requireAuth }, async (request) => {
