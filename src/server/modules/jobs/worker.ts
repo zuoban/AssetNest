@@ -69,6 +69,7 @@ export class JobWorker {
   private readonly abortControllers = new Map<string, AbortController>();
   private readonly idleWaiters = new Set<(error?: Error) => void>();
   private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private stopPromise: Promise<void> | null = null;
   private started = false;
   private stopping = false;
 
@@ -153,6 +154,9 @@ export class JobWorker {
   }
 
   public start(): void {
+    if (this.stopPromise) {
+      throw new Error("JobWorker 正在停止，请等待停止完成后再启动");
+    }
     if (this.started) {
       return;
     }
@@ -179,9 +183,19 @@ export class JobWorker {
     void this.tick().catch((error) => this.reportError(error));
   }
 
-  public async stop(): Promise<void> {
+  public stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+
     this.stopping = true;
     this.started = false;
+    // Block reentrant calls from abort listeners and let a current tick finish tracking its job.
+    const stopping = Promise.resolve()
+      .then(() => Promise.allSettled(this.activeJobs.values()))
+      .then(() => {
+        this.stopPromise = null;
+      });
+    this.stopPromise = stopping;
+
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -195,9 +209,7 @@ export class JobWorker {
     for (const controller of this.abortControllers.values()) {
       controller.abort();
     }
-    if (this.activeJobs.size > 0) {
-      await Promise.allSettled(Array.from(this.activeJobs.values()));
-    }
+    return stopping;
   }
 
   public async waitForIdle(timeoutMs = 15_000): Promise<void> {

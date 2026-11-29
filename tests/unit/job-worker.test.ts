@@ -29,6 +29,71 @@ function createTempDb() {
 }
 
 describe("Persistent JobWorker", () => {
+  it("shares the pending stop promise even when there are no active jobs", async () => {
+    const db = createTempDb();
+    const worker = new JobWorker(db);
+    const stopped = worker.stop();
+    try {
+      await new Promise<void>((resolve) => queueMicrotask(() => queueMicrotask(resolve)));
+      expect(worker.stop()).toBe(stopped);
+      await stopped;
+    } finally {
+      await worker.stop();
+      db.close();
+    }
+  });
+
+  it("blocks startup until the previous stop has drained active work", async () => {
+    const db = createTempDb();
+    vi.useFakeTimers();
+    const worker = new JobWorker(db, { pollIntervalMs: 1000 });
+    const { promise: releaseJob, resolve: finishJob } = Promise.withResolvers<void>();
+    const handled = vi.fn();
+    let stopFromAbort: Promise<void> | undefined;
+    worker.registerHandler("search_reindex", async (_payload, ctx) => {
+      handled(ctx.jobId);
+      ctx.signal.addEventListener("abort", () => {
+        stopFromAbort = worker.stop();
+      }, { once: true });
+      await releaseJob;
+      ctx.throwIfCancelled();
+    });
+
+    try {
+      const active = enqueueJob(db, { type: "search_reindex", payload: {} });
+      worker.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(handled).toHaveBeenCalledExactlyOnceWith(active.id);
+
+      const stopped = worker.stop();
+      const queued = enqueueJob(db, { type: "search_reindex", payload: {} });
+      expect(() => worker.start()).toThrow("JobWorker 正在停止，请等待停止完成后再启动");
+      expect(worker.stop()).toBe(stopped);
+      expect(stopFromAbort).toBe(stopped);
+      expect(worker.isRunning()).toBe(false);
+      worker.wake();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(handled).toHaveBeenCalledTimes(1);
+      expect(getJobById(db, queued.id)).toMatchObject({ status: "queued", attempts: 0 });
+
+      finishJob();
+      await stopped;
+      expect(getJobById(db, active.id)).toMatchObject({ status: "queued", attempts: 0 });
+      expect(vi.getTimerCount()).toBe(0);
+
+      worker.start();
+      await worker.waitForIdle();
+      expect(handled.mock.calls.slice(1).map(([id]) => id).sort()).toEqual([active.id, queued.id].sort());
+      expect(getJobById(db, active.id)).toMatchObject({ status: "succeeded", attempts: 1 });
+      expect(getJobById(db, queued.id)).toMatchObject({ status: "succeeded", attempts: 1 });
+    } finally {
+      finishJob();
+      await worker.stop();
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
   it.each(["fresh", "stopped"])("can retry startup recovery on a %s worker", async (initialState) => {
     const db = createTempDb();
     vi.useFakeTimers();
