@@ -48,14 +48,14 @@ pnpm tsx scripts/benchmark-m4.ts
 mkdir -p data config
 cp config/config.example.yaml config/config.yaml
 cp .env.example .env
-docker pull ghcr.io/zuoban/assetnest:0.2.0
-docker tag ghcr.io/zuoban/assetnest:0.2.0 assetnest:0.2.0
+docker pull ghcr.io/zuoban/assetnest:0.3.0
+docker tag ghcr.io/zuoban/assetnest:0.3.0 assetnest:0.3.0
 docker compose up -d --no-build
 ```
 
 如需从当前源码构建，执行 `docker compose up -d --build`。
 
-> 若构建环境需要自定义 npm 镜像源，可使用 `docker build --build-arg NPM_REGISTRY=https://registry.npmmirror.com -t assetnest:0.2.0 .`。
+> 若构建环境需要自定义 npm 镜像源，可使用 `docker build --build-arg NPM_REGISTRY=https://registry.npmmirror.com -t assetnest:0.3.0 .`。
 
 浏览器访问 `http://127.0.0.1:3000` 即可直接使用系统。健康探针地址：`GET /healthz`。
 
@@ -81,12 +81,12 @@ node dist/server/cli.js revoke-sessions
 1. **升级前先做备份**：在「系统设置」页触发一次「完整备份」（或至少触发「元数据备份」）并下载留存。
 2. **替换镜像**：使用对应版本的 `compose.yaml`，保留现有 `.env`、`config/` 和 `data/`，然后执行：
    ```bash
-   docker pull ghcr.io/zuoban/assetnest:0.2.0
-   docker tag ghcr.io/zuoban/assetnest:0.2.0 assetnest:0.2.0
+   docker pull ghcr.io/zuoban/assetnest:0.3.0
+   docker tag ghcr.io/zuoban/assetnest:0.3.0 assetnest:0.3.0
    docker compose up -d --no-build
    ```
    使用新版源码构建时，执行 `docker compose up -d --build`。
-3. **自动向前迁移**：容器启动时会校验单实例锁并自动按顺序应用 `src/server/db/migrations/` 下新增的 SQL 迁移（当前最新 Schema 版本为 `7`），保留原有 `/data` 与 `/config` 数据；`GET /healthz` 返回 `"dbReady": true` 即升级完成。
+3. **自动向前迁移**：容器启动时会校验单实例锁并自动按顺序应用 `src/server/db/migrations/` 下新增的 SQL 迁移（当前最新 Schema 版本为 `8`），保留原有 `/data` 与 `/config` 数据；`GET /healthz` 返回 `"dbReady": true` 即升级完成。
 4. **回退说明**：数据库迁移为向前单向执行，如需降级请恢复升级前导出的备份包。
 
 ## 备份与维护模式恢复
