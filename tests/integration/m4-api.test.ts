@@ -1,8 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Readable } from "node:stream";
+import { buffer } from "node:stream/consumers";
 import sharp from "sharp";
 import yauzl from "yauzl";
 import yazl from "yazl";
@@ -1640,6 +1643,310 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     ).get(manifest.backupId)).toBeUndefined();
   });
 
+  it.each(["put", "cutover", "snapshot", "sidecar", "rollback", "rollback-put"] as const)(
+    "keeps the active database and rolls back full restore objects on %s failure", async (failure) => {
+      const recoveryFailure = failure === "rollback-put";
+      const snapshotFailure = failure === "snapshot" || failure === "sidecar";
+      const source = await bootApp();
+      const sourceAssets = [];
+      for (const color of recoveryFailure ? [40, 80, 120, 160] : [40, 80, 120]) {
+        sourceAssets.push(await uploadAsset(source.runtime, source.authHeaders, {
+          filename: `restore-${color}.png`, data: await makePng(color, 60, 100, 32, 32)
+        }));
+      }
+      const backup = await source.runtime.app.inject({
+        method: "POST", url: "/api/v1/backups", headers: source.authHeaders, payload: { kind: "full" }
+      });
+      expect(backup.statusCode).toBe(202);
+      expect((await waitForJob(source.runtime, source.authHeaders, backup.json().job.id)).status).toBe("succeeded");
+      const download = await source.runtime.app.inject({
+        method: "GET", url: `/api/v1/backups/${backup.json().backup.id}/download`, headers: source.authHeaders
+      });
+      expect(download.statusCode).toBe(200);
+      const entries = await readZipEntries(download.rawPayload);
+      const manifest = JSON.parse(entries.get("manifest.json")!.toString("utf8"));
+      expect(manifest.files).toHaveLength(recoveryFailure ? 4 : 3);
+      const [overwritten, created, reused, otherOverwrite] = recoveryFailure
+        ? [manifest.files[2], manifest.files[0], manifest.files[3], manifest.files[1]]
+        : manifest.files;
+      const backupBytes = entries.get(overwritten.zipPath)!;
+      const oldBytes = Buffer.from(backupBytes);
+      oldBytes[oldBytes.length - 1] ^= 0xff;
+      const reusedBytes = entries.get(reused.zipPath)!;
+      const otherOldBytes = Buffer.from("second pre-restore object");
+
+      const target = await bootApp();
+      const { app, db, storageRegistry, worker } = target.runtime;
+      const provider = storageRegistry.require("local");
+      const liveAsset = await uploadAsset(target.runtime, target.authHeaders, {
+        filename: "live.png", data: backupBytes
+      });
+      // Let the worker finish using the good image before simulating pre-existing corruption.
+      await worker.waitForIdle();
+      await provider.delete(overwritten.objectKey);
+      await provider.put(overwritten.objectKey, Readable.from(oldBytes), { contentLength: oldBytes.length });
+      await provider.put(reused.objectKey, Readable.from(reusedBytes), { contentLength: reusedBytes.length });
+      if (recoveryFailure) {
+        await provider.put(otherOverwrite.objectKey, Readable.from(otherOldBytes), { contentLength: otherOldBytes.length });
+      }
+      expect(await provider.exists(created.objectKey)).toBe(false);
+
+      const restore = () => {
+        const multipart = buildMultipartPayload([
+          { name: "file", filename: "restore.zip", contentType: "application/zip", data: download.rawPayload }
+        ]);
+        return app.inject({
+          method: "POST", url: "/api/v1/backups/restore",
+          headers: { ...target.authHeaders, "content-type": multipart.contentType }, payload: multipart.body
+        });
+      };
+      const fetchContent = (asset: typeof liveAsset, headers: Record<string, string>) => app.inject({
+        method: "GET", headers,
+        url: `/api/v1/assets/${asset.id}/versions/${asset.currentVersionId}/content`
+      });
+      const copy = fs.copyFileSync;
+      const originalPut = provider.put.bind(provider);
+      const originalGet = provider.get.bind(provider);
+      const originalDelete = provider.delete.bind(provider);
+      const effects: Array<[string, string]> = [];
+      const tempDir = target.config.uploads.tempDir;
+      const restoreTempEntries = () => fs.readdirSync(tempDir).filter((name) => name.startsWith("restore-"));
+      const sidecarsBeforePut: Array<{ relativePath: string }> = [];
+      let recoveryPath: string | undefined;
+      let sidecarPath: string | undefined;
+      let lockRead: Promise<Buffer> | undefined;
+      let contenderEntered = false;
+      let contenderEnteredBeforeRollback = false;
+      const privateError = "injected error with private endpoint credentials";
+      const put = vi.spyOn(provider, "put").mockImplementation(async (key, stream, options) => {
+        if (key.startsWith("originals/")) effects.push(["put", key]);
+        const overwrite = recoveryFailure ? [otherOverwrite, overwritten].find((entry) => entry.objectKey === key) : undefined;
+        if (overwrite && options?.sha256 === overwrite.sha256) {
+          const recoveryDir = path.join(tempDir, restoreTempEntries().find((name) => name.startsWith("restore-recovery-"))!);
+          const sidecar = fs.readdirSync(recoveryDir).filter((name) => name.endsWith(".json"))
+            .map((name) => JSON.parse(fs.readFileSync(path.join(recoveryDir, name), "utf8")))
+            .find((record) => record.objectKey === key);
+          expect(sidecar).toBeDefined();
+          expect(fs.readFileSync(path.join(recoveryDir, sidecar.relativePath)))
+            .toEqual(key === overwritten.objectKey ? oldBytes : otherOldBytes);
+          sidecarsBeforePut.push(sidecar);
+        }
+        if (recoveryFailure && key === overwritten.objectKey) {
+          if (options?.sha256 !== sha256Hex(oldBytes)) await originalPut(key, stream, options);
+          throw new Error(privateError);
+        }
+        await originalPut(key, stream, options);
+        if (key !== created.objectKey) return;
+        if (failure === "put") {
+          lockRead = storageRegistry.withObjectLock("local", overwritten.objectKey, async () => {
+            contenderEntered = true;
+            return buffer((await originalGet(overwritten.objectKey)).stream);
+          });
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          contenderEnteredBeforeRollback = contenderEntered;
+        }
+        if (failure === "put" || failure === "rollback") throw new Error(privateError);
+      });
+      const remove = vi.spyOn(provider, "delete").mockImplementation(async (key) => {
+        if (key.startsWith("originals/")) effects.push(["delete", key]);
+        if (failure === "rollback" && key === created.objectKey) throw new Error(privateError);
+        await originalDelete(key);
+      });
+      const get = vi.spyOn(provider, "get").mockImplementation(async (key, options) => {
+        if (key === overwritten.objectKey && failure === "snapshot") throw new Error(privateError);
+        const result = await originalGet(key, options);
+        return key === overwritten.objectKey ? { ...result, contentType: "application/x-original" } : result;
+      });
+      const writeFile = fsp.writeFile;
+      const writeSidecar = failure === "sidecar" ? vi.spyOn(fsp, "writeFile").mockImplementation(async (file, data, options) => {
+        if (typeof file === "string" && path.basename(path.dirname(file)).startsWith("restore-recovery-")) {
+          throw new Error(privateError);
+        }
+        await writeFile(file, data, options);
+      }) : undefined;
+      const cutover = vi.spyOn(fs, "copyFileSync").mockImplementation((sourcePath, destination, mode) => {
+        if (failure === "cutover" && destination === db.path) throw new Error(privateError);
+        copy(sourcePath, destination, mode);
+      });
+      const originalProbe = provider.testConnection.bind(provider);
+      const probe = vi.spyOn(provider, "testConnection");
+      if (failure === "cutover") {
+        probe.mockImplementationOnce(async () => {
+          // Both requests can reach the restore handler during preflight, before maintenance mode.
+          const overlapping = await restore();
+          expect(overlapping.statusCode, overlapping.body).toBe(409);
+          expect(overlapping.json().error.message).toContain("已有恢复任务");
+          expect(worker.isRunning()).toBe(true);
+          expect(effects).toEqual([]);
+          return originalProbe();
+        });
+      }
+      try {
+        const rejected = await restore();
+        expect(rejected.statusCode, rejected.body).toBe(500);
+        expect(rejected.body).not.toContain(privateError);
+        expect(rejected.body).not.toContain(tempDir);
+        expect(rejected.json().error.message).toContain({
+          put: "写入或核对目标对象失败", cutover: "切换数据库失败",
+          snapshot: "保存覆盖前的原对象失败", sidecar: "保存覆盖前的原对象失败",
+          rollback: "1 个对象回滚失败", "rollback-put": "1 个对象回滚失败"
+        }[failure]);
+        if (failure === "rollback") {
+          expect(rejected.json().error.details.rollbackFailures).toEqual([
+            { storageId: "local", objectKey: created.objectKey, action: "delete" }
+          ]);
+        }
+        if (recoveryFailure) {
+          const failures = rejected.json().error.details.rollbackFailures;
+          recoveryPath = failures[0].recovery.relativePath;
+          sidecarPath = failures[0].recovery.sidecarRelativePath;
+          expect(recoveryPath).toMatch(/^restore-recovery-[^/\\]+[/\\]\d+$/);
+          expect(sidecarPath).toBe(`${recoveryPath}.json`);
+          expect(rejected.json().error.message).toContain(`上传临时目录下的恢复目录：${path.dirname(recoveryPath!)}`);
+          expect(failures).toEqual([{
+            storageId: "local", objectKey: overwritten.objectKey, action: "restore",
+            recovery: { relativePath: recoveryPath, sidecarRelativePath: sidecarPath, sha256: sha256Hex(oldBytes), sizeBytes: oldBytes.length }
+          }]);
+          expect(effects).toEqual([
+            ["put", created.objectKey], ["put", otherOverwrite.objectKey], ["put", overwritten.objectKey],
+            ["put", overwritten.objectKey], ["put", otherOverwrite.objectKey], ["delete", created.objectKey]
+          ]);
+        } else if (snapshotFailure) {
+          expect(effects).toEqual([]);
+        } else {
+          expect(effects).toEqual([
+            ["put", overwritten.objectKey], ["put", created.objectKey],
+            ["delete", created.objectKey], ["put", overwritten.objectKey]
+          ]);
+        }
+        if (!snapshotFailure) {
+          expect(put).toHaveBeenCalledWith(overwritten.objectKey, expect.anything(), {
+            contentLength: oldBytes.length, contentType: "application/x-original", sha256: sha256Hex(oldBytes), overwrite: true
+          });
+        }
+      } finally {
+        probe.mockRestore();
+        cutover.mockRestore();
+        writeSidecar?.mockRestore();
+        get.mockRestore();
+        remove.mockRestore();
+        put.mockRestore();
+      }
+
+      if (failure === "put") {
+        expect(await lockRead).toEqual(oldBytes);
+        expect(contenderEnteredBeforeRollback).toBe(false);
+      }
+      expect(await provider.exists(created.objectKey)).toBe(failure === "rollback");
+      const reusedObject = await provider.get(reused.objectKey);
+      expect(await buffer(reusedObject.stream)).toEqual(reusedBytes);
+      const live = await fetchContent(liveAsset, target.authHeaders);
+      expect(live.statusCode, live.body).toBe(200);
+      expect(live.rawPayload).toEqual(recoveryFailure ? backupBytes : oldBytes);
+      expect((await app.inject({ url: "/healthz" })).json()).toMatchObject({ status: "ok", dbReady: true });
+      expect(worker.isRunning()).toBe(true);
+      expect(db.raw.prepare("SELECT id FROM activity_events WHERE action = 'backup.restore' AND object_id = ?")
+        .get(manifest.backupId)).toBeUndefined();
+      if (recoveryFailure) {
+        expect(await buffer((await provider.get(otherOverwrite.objectKey)).stream)).toEqual(otherOldBytes);
+        const snapshot = path.join(tempDir, recoveryPath!);
+        const sidecar = path.join(tempDir, sidecarPath!);
+        const recoveryDir = path.dirname(snapshot);
+        const expectedSidecar = {
+          storageId: "local", objectKey: overwritten.objectKey, relativePath: path.basename(snapshot),
+          sha256: sha256Hex(oldBytes), sizeBytes: oldBytes.length, contentType: "application/x-original"
+        };
+        expect(sidecarsBeforePut).toEqual([{
+          storageId: "local", objectKey: otherOverwrite.objectKey, relativePath: expect.stringMatching(/^\d+$/),
+          sha256: sha256Hex(otherOldBytes), sizeBytes: otherOldBytes.length
+        }, expectedSidecar]);
+        const expectRecoveryPair = () => {
+          expect(fs.readdirSync(recoveryDir).sort()).toEqual([path.basename(snapshot), path.basename(sidecar)]);
+          expect(fs.readFileSync(snapshot)).toEqual(oldBytes);
+          expect(JSON.parse(fs.readFileSync(sidecar, "utf8"))).toEqual(expectedSidecar);
+        };
+        expect(restoreTempEntries()).toEqual([path.basename(recoveryDir)]);
+        expect(fs.statSync(recoveryDir).mode & 0o777).toBe(0o700);
+        expect(fs.statSync(snapshot).mode & 0o777).toBe(0o600);
+        expect(fs.statSync(sidecar).mode & 0o777).toBe(0o600);
+        expectRecoveryPair();
+
+        const cacheDir = target.config.cache.path;
+        const outsideThumbs = path.join(cacheDir, "keep.txt");
+        fs.writeFileSync(outsideThumbs, "unrelated to thumbnails");
+        const thumbs = path.join(cacheDir, "thumbs");
+        const overlappingUploads = path.join(thumbs, "uploads");
+        fs.renameSync(tempDir, overlappingUploads);
+        fs.symlinkSync(overlappingUploads, tempDir, "dir");
+        const pendingUpload = path.join(tempDir, "pending.part");
+        fs.writeFileSync(pendingUpload, "pending upload bytes");
+        const cachedFile = path.join(thumbs, "test.webp");
+        fs.writeFileSync(cachedFile, "thumbnail");
+        const cleared = await app.inject({ method: "POST", url: "/api/v1/cache/clear", headers: target.authHeaders });
+        expect(cleared.statusCode, cleared.body).toBe(200);
+        expect(cleared.json().clearedFiles).toBeGreaterThanOrEqual(1);
+        expect(cleared.json().freedBytes).toBeGreaterThanOrEqual(9);
+        expect(fs.existsSync(cachedFile)).toBe(false);
+        expect(fs.readFileSync(pendingUpload, "utf8")).toBe("pending upload bytes");
+        expectRecoveryPair();
+
+        fs.writeFileSync(cachedFile, "thumbnail");
+        const restored = await restore();
+        expect(restored.statusCode, restored.body).toBe(200);
+        expect(fs.existsSync(cachedFile)).toBe(false);
+        expect(fs.readFileSync(outsideThumbs, "utf8")).toBe("unrelated to thumbnails");
+        expect(restoreTempEntries()).toEqual([path.basename(recoveryDir)]);
+        expectRecoveryPair();
+
+        const relocatedThumbs = path.join(target.dir, "relocated-thumbs");
+        fs.renameSync(thumbs, relocatedThumbs);
+        fs.unlinkSync(tempDir);
+        fs.symlinkSync(path.join(relocatedThumbs, "uploads"), tempDir, "dir");
+        for (const aliasTarget of [tempDir, recoveryDir]) {
+          fs.symlinkSync(aliasTarget, thumbs, "dir");
+          const clearedAlias = await app.inject({ method: "POST", url: "/api/v1/cache/clear", headers: source.authHeaders });
+          expect(clearedAlias.statusCode, clearedAlias.body).toBe(200);
+          expect(clearedAlias.json()).toMatchObject({ clearedFiles: 0, freedBytes: 0 });
+          expect(fs.readFileSync(pendingUpload, "utf8")).toBe("pending upload bytes");
+          expectRecoveryPair();
+          fs.unlinkSync(thumbs);
+        }
+      } else {
+        expect(restoreTempEntries()).toEqual([]);
+      }
+
+      if (failure === "cutover") {
+        effects.length = 0;
+        const retryPut = vi.spyOn(provider, "put").mockImplementation(async (key, stream, options) => {
+          if (key.startsWith("originals/")) effects.push(["put", key]);
+          await originalPut(key, stream, options);
+        });
+        const retryDelete = vi.spyOn(provider, "delete");
+        try {
+          const restored = await restore();
+          expect(restored.statusCode, restored.body).toBe(200);
+          expect(restored.json()).toMatchObject({ restoredFileCount: 2, reusedFileCount: 1 });
+          expect(effects).toEqual([["put", overwritten.objectKey], ["put", created.objectKey]]);
+          expect(restoreTempEntries()).toEqual([]);
+          expect(retryDelete.mock.calls.map(([key]) => key)).not.toContain(created.objectKey);
+          const audit = db.raw.prepare("SELECT details_json FROM activity_events WHERE action = 'backup.restore' AND object_id = ?")
+            .get(manifest.backupId);
+          expect(JSON.parse(String(audit?.details_json))).toMatchObject({ restoredFileCount: 2, reusedFileCount: 1 });
+          for (const asset of sourceAssets) {
+            const content = await fetchContent(asset, source.authHeaders);
+            expect(content.statusCode, content.body).toBe(200);
+            expect(sha256Hex(content.rawPayload)).toBe(asset.sha256);
+          }
+          expect((await app.inject({ url: "/healthz" })).json()).toMatchObject({ status: "ok", dbReady: true });
+          expect(worker.isRunning()).toBe(true);
+        } finally {
+          retryDelete.mockRestore();
+          retryPut.mockRestore();
+        }
+      }
+    }
+  );
+
   it("restores and upgrades a legacy metadata backup even if cache cleanup fails", async () => {
     const target = await bootApp();
     const currentVersion = getCurrentSchemaVersion(target.runtime.db);
@@ -1685,12 +1992,18 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       { name: "file", filename: "legacy.zip", contentType: "application/zip", data: zip }
     ]);
     fs.rmdirSync(target.config.cache.path);
-    fs.writeFileSync(target.config.cache.path, "force readdir to fail");
+    fs.writeFileSync(target.config.cache.path, "cache path is a regular file");
+    const readCachePath = vi.spyOn(fsp, "lstat");
     const restore = await target.runtime.app.inject({
       method: "POST",
       url: "/api/v1/backups/restore",
       headers: { ...target.authHeaders, "content-type": multipart.contentType },
       payload: multipart.body
+    }).finally(() => {
+      const lookup = readCachePath.mock.calls.findIndex(([file]) => file === path.join(target.config.cache.path, "thumbs"));
+      const result = readCachePath.mock.results[lookup];
+      readCachePath.mockRestore();
+      return expect(result?.value).rejects.toMatchObject({ code: "ENOTDIR" });
     });
     expect(restore.statusCode).toBe(200);
     expect(restore.json()).toMatchObject({

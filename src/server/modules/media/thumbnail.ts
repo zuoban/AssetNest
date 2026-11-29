@@ -81,6 +81,53 @@ export async function isValidThumbnailFile(absPath: string): Promise<boolean> {
   }
 }
 
+export async function clearThumbnailCacheFiles(cacheDir: string, uploadsTempDir: string) {
+  const thumbsPath = path.join(cacheDir, "thumbs");
+  const thumbs = await fsp.lstat(thumbsPath).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== "ENOENT") throw err;
+    return undefined;
+  });
+  let clearedFiles = 0;
+  let freedBytes = 0;
+  if (!thumbs?.isDirectory()) return { clearedFiles, freedBytes };
+  const thumbsRoot = await fsp.realpath(thumbsPath);
+
+  const uploads = await fsp.stat(uploadsTempDir, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== "ENOENT") throw err;
+    return undefined;
+  });
+  async function isUploadTempDir(dir: string): Promise<boolean> {
+    if (!uploads) return false;
+    const stat = await fsp.stat(dir, { bigint: true });
+    return stat.dev === uploads.dev && stat.ino === uploads.ino;
+  }
+
+  // An overlapping cache configuration must never clear upload or recovery files.
+  for (let dir = thumbsRoot; dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    if (await isUploadTempDir(dir)) return { clearedFiles, freedBytes };
+  }
+
+  async function walk(dir: string): Promise<void> {
+    const entries = await fsp.readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (await isUploadTempDir(fullPath)) continue;
+        await walk(fullPath);
+        await fsp.rmdir(fullPath).catch(() => {});
+      } else if (entry.isFile()) {
+        const stat = await fsp.stat(fullPath).catch(() => null);
+        await fsp.rm(fullPath, { force: true }).catch(() => {});
+        clearedFiles += 1;
+        freedBytes += stat?.size ?? 0;
+      }
+    }
+  }
+
+  await walk(thumbsRoot);
+  return { clearedFiles, freedBytes };
+}
+
 async function enforceCacheLimit(cacheDir: string, maxSizeMB: number): Promise<void> {
   const thumbsRoot = path.join(path.resolve(cacheDir), "thumbs");
   if (!fs.existsSync(thumbsRoot)) {

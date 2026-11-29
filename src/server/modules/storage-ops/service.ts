@@ -21,6 +21,7 @@ import { buildStorageObjectJobLockKey, type StorageRegistry } from "../../storag
 import type { StorageProvider } from "../../storage/types.js";
 import { enqueueJob } from "../jobs/service.js";
 import { NonRetryableJobError, type JobContext, type JobWorker } from "../jobs/worker.js";
+import { clearThumbnailCacheFiles } from "../media/thumbnail.js";
 import { recordActivity } from "../system/activity.js";
 import { listStorageProviders } from "../system/service.js";
 
@@ -1261,33 +1262,8 @@ export async function clearThumbnailCache(
   config: ResolvedAppConfig,
   actorUserId: string
 ): Promise<CacheClearResult> {
-  const thumbsRoot = path.join(path.resolve(config.cache.path), "thumbs");
-  let clearedFiles = 0;
-  let freedBytes = 0;
-
-  async function walkAndDelete(dir: string): Promise<void> {
-    if (!fs.existsSync(dir)) {
-      return;
-    }
-    const entries = await fsp.readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await walkAndDelete(fullPath);
-        await fsp.rmdir(fullPath).catch(() => {});
-      } else if (entry.isFile()) {
-        const stat = await fsp.stat(fullPath).catch(() => null);
-        await fsp.rm(fullPath, { force: true }).catch(() => {});
-        clearedFiles += 1;
-        if (stat) {
-          freedBytes += stat.size;
-        }
-      }
-    }
-  }
-
-  await walkAndDelete(thumbsRoot);
-  await fsp.mkdir(thumbsRoot, { recursive: true });
+  const { clearedFiles, freedBytes } = await clearThumbnailCacheFiles(config.cache.path, config.uploads.tempDir);
+  await fsp.mkdir(path.join(config.cache.path, "thumbs"), { recursive: true });
 
   db.transaction(() => {
     db.raw

@@ -11,7 +11,9 @@ import { openDatabase, type AppDatabase } from "../../db/database.js";
 import { getDefaultMigrationsDir, runMigrations } from "../../db/migrator.js";
 import { AppError } from "../../http/errors.js";
 import type { StorageRegistry } from "../../storage/registry.js";
+import type { PutOptions, StorageProvider } from "../../storage/types.js";
 import type { JobWorker } from "../jobs/worker.js";
+import { clearThumbnailCacheFiles } from "../media/thumbnail.js";
 import { rebuildAllSearchDocuments } from "../search/service.js";
 import { recordActivity } from "../system/activity.js";
 import { syncSystemBootstrapState } from "../system/service.js";
@@ -356,13 +358,84 @@ function remapStagedFileStorage(db: AppDatabase, mapping: ReadonlyMap<string, st
   }
 }
 
-async function clearDirectoryContents(dirPath: string): Promise<void> {
-  if (!fs.existsSync(dirPath)) return;
-  const entries = await fsp.readdir(dirPath);
-  for (const entry of entries) {
-    await fsp.rm(path.join(dirPath, entry), { recursive: true, force: true }).catch(() => {});
+interface RestoreObjectRollback {
+  provider: StorageProvider;
+  objectKey: string;
+  original?: {
+    path: string;
+    sidecarPath: string;
+    options: PutOptions & { contentLength: number; sha256: string };
+  };
+}
+
+async function cleanRestoreRecoveryDirectory(dir: string, retainedFiles: Set<string>): Promise<boolean> {
+  try {
+    if (retainedFiles.size === 0) {
+      await fsp.rm(dir, { recursive: true, force: true });
+      return true;
+    }
+
+    const entries = await fsp.readdir(dir);
+    const cleanup = await Promise.allSettled(
+      entries.filter((entry) => !retainedFiles.has(entry))
+        .map((entry) => fsp.rm(path.join(dir, entry), { force: true }))
+    );
+    return cleanup.every((result) => result.status === "fulfilled");
+  } catch {
+    return false;
   }
 }
+
+async function snapshotRestoreObject(
+  provider: StorageProvider,
+  objectKey: string,
+  snapshotPath: string
+): Promise<RestoreObjectRollback> {
+  const stat = await provider.stat(objectKey).catch((err: unknown) => {
+    if (err instanceof AppError && err.code === "STORAGE_OBJECT_NOT_FOUND") return undefined;
+    throw err;
+  });
+  if (!stat) return { provider, objectKey };
+
+  const original = await provider.get(objectKey);
+  await pipeline(original.stream, fs.createWriteStream(snapshotPath, { flags: "wx", mode: 0o600, flush: true }));
+  const { sizeBytes, sha256 } = await hashFileSha256(snapshotPath);
+  if (sizeBytes !== stat.size || (original.size !== undefined && sizeBytes !== original.size)) {
+    throw new Error("原对象快照字节数不符");
+  }
+  const contentType = original.contentType ?? stat.contentType;
+  const sidecarPath = `${snapshotPath}.json`;
+  const sidecar = { storageId: provider.id, objectKey, relativePath: path.basename(snapshotPath), sha256, sizeBytes, contentType };
+  await fsp.writeFile(sidecarPath, JSON.stringify(sidecar), { flag: "wx", mode: 0o600, flush: true });
+  return {
+    provider,
+    objectKey,
+    original: {
+      path: snapshotPath,
+      sidecarPath,
+      options: { contentLength: sizeBytes, contentType, sha256 }
+    }
+  };
+}
+
+async function putRestoreObject(
+  provider: StorageProvider,
+  objectKey: string,
+  sourcePath: string,
+  options: PutOptions
+): Promise<void> {
+  const stream = fs.createReadStream(sourcePath);
+  try {
+    await provider.put(objectKey, stream, { ...options, overwrite: true });
+  } finally {
+    stream.destroy();
+  }
+  if ((await provider.stat(objectKey)).size !== options.contentLength) {
+    throw new Error("写入后字节数核对失败");
+  }
+}
+
+const activeRestoreDatabases = new Set<string>();
 
 export interface RestoreFromBackupZipParams {
   db: AppDatabase;
@@ -410,9 +483,14 @@ export async function restoreFromBackupZip(
     config.uploads.tempDir,
     `restore-staging-${crypto.randomUUID()}`
   );
-  await fsp.mkdir(stagingRoot, { recursive: true });
+  const databasePath = path.resolve(db.path);
+  if (activeRestoreDatabases.has(databasePath)) {
+    throw new AppError(409, "CONFLICT", "此数据库已有恢复任务正在执行");
+  }
+  activeRestoreDatabases.add(databasePath);
 
   try {
+    await fsp.mkdir(stagingRoot, { recursive: true, mode: 0o700 });
     const extracted = await extractZipSafely(zipPath, stagingRoot);
 
     if (!extracted.has("manifest.json")) {
@@ -553,108 +631,167 @@ export async function restoreFromBackupZip(
     try {
       await worker.stop();
 
-      const filesToWrite: typeof verifiedFiles = [];
-      const scheduledWrites = new Map<string, BackupManifestFileEntry>();
-      for (const item of verifiedFiles) {
-        const { entry, targetStorageId } = item;
-        const destination = JSON.stringify([targetStorageId, entry.objectKey]);
-        const scheduled = scheduledWrites.get(destination);
-        // A mapped destination can recur. Compare against the last write planned for it.
-        if (scheduled) {
-          if (scheduled.sizeBytes === entry.sizeBytes && scheduled.sha256 === entry.sha256) {
-            continue;
-          }
-        } else {
-          const provider = storageRegistry.require(targetStorageId);
-          if (await provider.exists(entry.objectKey)) {
-            try {
-              const existingStat = await provider.stat(entry.objectKey);
-              if (existingStat.size === entry.sizeBytes) {
-                const existingRead = await provider.get(entry.objectKey);
-                const existingHash = await hashReadableSha256(existingRead.stream);
-                if (existingHash.sizeBytes === entry.sizeBytes && existingHash.sha256 === entry.sha256) {
-                  continue;
+      const lockTargets = verifiedFiles.map(({ targetStorageId, entry }) => ({
+        storageId: targetStorageId,
+        objectKey: entry.objectKey
+      }));
+      return await storageRegistry.withObjectLocks(lockTargets, async () => {
+        const filesToWrite: typeof verifiedFiles = [];
+        const scheduledWrites = new Map<string, BackupManifestFileEntry>();
+        for (const item of verifiedFiles) {
+          const { entry, targetStorageId } = item;
+          const destination = JSON.stringify([targetStorageId, entry.objectKey]);
+          const scheduled = scheduledWrites.get(destination);
+          // A mapped destination can recur. Compare against the last write planned for it.
+          if (scheduled) {
+            if (scheduled.sizeBytes === entry.sizeBytes && scheduled.sha256 === entry.sha256) {
+              continue;
+            }
+          } else {
+            const provider = storageRegistry.require(targetStorageId);
+            if (await provider.exists(entry.objectKey)) {
+              try {
+                const existingStat = await provider.stat(entry.objectKey);
+                if (existingStat.size === entry.sizeBytes) {
+                  const existingRead = await provider.get(entry.objectKey);
+                  const existingHash = await hashReadableSha256(existingRead.stream);
+                  if (existingHash.sizeBytes === entry.sizeBytes && existingHash.sha256 === entry.sha256) {
+                    continue;
+                  }
                 }
+              } catch {
+                // Rewrite an object when its existing contents could not be verified.
               }
-            } catch {
-              // Rewrite an object when its existing contents could not be verified.
             }
           }
+          filesToWrite.push(item);
+          scheduledWrites.set(destination, entry);
         }
-        filesToWrite.push(item);
-        scheduledWrites.set(destination, entry);
-      }
-      const restoredFileCount = filesToWrite.length;
-      const reusedFileCount = verifiedFiles.length - restoredFileCount;
-      let reindexed: RestoreBackupResult["reindexed"];
-      const stagedDb = openDatabase({ dbPath: stagedDbPath, wal: false });
-      try {
-        // Disabling WAL in openDatabase only skips enabling it. Switch explicitly for a single-file copy.
-        const journal = stagedDb.raw.prepare("PRAGMA journal_mode = DELETE;").get();
-        if (journal?.journal_mode !== "delete") {
-          throw new Error("无法将暂存数据库切换到 DELETE 日志模式");
-        }
-
-        remapStagedFileStorage(stagedDb, storageMapping);
-        runMigrations(stagedDb);
-        syncSystemBootstrapState(stagedDb, config);
-        if (storageMapping.size > 0 && stagedDb.raw.prepare("PRAGMA foreign_key_check(files);").get()) {
-          throw new AppError(400, "VALIDATION_ERROR", "恢复后的文件记录存在无效的存储空间引用，已中止恢复");
-        }
-        reindexed = rebuildAllSearchDocuments(stagedDb);
-        verifySqliteIntegrity(stagedDb.raw);
-
-        const actorExists = stagedDb.raw
-          .prepare("SELECT id FROM users WHERE id = ?")
-          .get(actorUserId) as { id: string } | undefined;
-
-        recordActivity(stagedDb, {
-          actorUserId: actorExists ? actorUserId : null,
-          action: "backup.restore",
-          objectType: "backup",
-          objectId: manifest.backupId,
-          details: {
-            kind: manifest.kind,
-            schemaVersion: manifest.schemaVersion,
-            restoredFileCount,
-            reusedFileCount,
-            reindexed
+        const restoredFileCount = filesToWrite.length;
+        const reusedFileCount = verifiedFiles.length - restoredFileCount;
+        let reindexed: RestoreBackupResult["reindexed"];
+        const stagedDb = openDatabase({ dbPath: stagedDbPath, wal: false });
+        try {
+          // Disabling WAL in openDatabase only skips enabling it. Switch explicitly for a single-file copy.
+          const journal = stagedDb.raw.prepare("PRAGMA journal_mode = DELETE;").get();
+          if (journal?.journal_mode !== "delete") {
+            throw new Error("无法将暂存数据库切换到 DELETE 日志模式");
           }
-        });
-      } finally {
-        stagedDb.close();
-      }
 
-      for (const { entry, stagedPath, targetStorageId } of filesToWrite) {
-        const provider = storageRegistry.require(targetStorageId);
-        await provider.put(entry.objectKey, fs.createReadStream(stagedPath), {
-          contentLength: entry.sizeBytes,
-          contentType: entry.mimeType,
-          sha256: entry.sha256
-        });
-        const afterStat = await provider.stat(entry.objectKey);
-        if (afterStat.size !== entry.sizeBytes) {
-          throw new AppError(
-            500,
-            "INTERNAL_ERROR",
-            `文件 "${entry.objectKey}" 写入目标存储 "${targetStorageId}" 后字节数核对失败`
+          remapStagedFileStorage(stagedDb, storageMapping);
+          runMigrations(stagedDb);
+          syncSystemBootstrapState(stagedDb, config);
+          if (storageMapping.size > 0 && stagedDb.raw.prepare("PRAGMA foreign_key_check(files);").get()) {
+            throw new AppError(400, "VALIDATION_ERROR", "恢复后的文件记录存在无效的存储空间引用，已中止恢复");
+          }
+          reindexed = rebuildAllSearchDocuments(stagedDb);
+          verifySqliteIntegrity(stagedDb.raw);
+
+          const actorExists = stagedDb.raw
+            .prepare("SELECT id FROM users WHERE id = ?")
+            .get(actorUserId) as { id: string } | undefined;
+
+          recordActivity(stagedDb, {
+            actorUserId: actorExists ? actorUserId : null,
+            action: "backup.restore",
+            objectType: "backup",
+            objectId: manifest.backupId,
+            details: {
+              kind: manifest.kind,
+              schemaVersion: manifest.schemaVersion,
+              restoredFileCount,
+              reusedFileCount,
+              reindexed
+            }
+          });
+        } finally {
+          stagedDb.close();
+        }
+
+        const rollback = new Map<string, RestoreObjectRollback>();
+        let recoveryDir: string | undefined;
+        let failure = "创建对象回滚暂存目录失败";
+        try {
+          for (const { entry, stagedPath, targetStorageId } of filesToWrite) {
+            recoveryDir ??= await fsp.mkdtemp(path.join(config.uploads.tempDir, "restore-recovery-"));
+            const { objectKey } = entry;
+            const destination = JSON.stringify([targetStorageId, objectKey]);
+            const provider = storageRegistry.require(targetStorageId);
+            failure = "保存覆盖前的原对象失败";
+            const previous = rollback.get(destination) ?? await snapshotRestoreObject(
+              provider, objectKey, path.join(recoveryDir, String(rollback.size))
+            );
+            // A provider can apply a put before rejecting. Roll back each destination once,
+            // in reverse order of its last attempted write, using its first snapshot.
+            rollback.delete(destination);
+            rollback.set(destination, previous);
+            failure = "写入或核对目标对象失败";
+            await putRestoreObject(provider, objectKey, stagedPath, {
+              contentLength: entry.sizeBytes,
+              contentType: entry.mimeType,
+              sha256: entry.sha256
+            });
+          }
+
+          failure = "切换数据库失败";
+          db.replaceFileAndReopen(stagedDbPath);
+        } catch {
+          const rollbackFailures = [];
+          const retainedFiles = new Set<string>();
+          for (const { provider, objectKey, original } of Array.from(rollback.values()).reverse()) {
+            try {
+              if (original) {
+                await putRestoreObject(provider, objectKey, original.path, original.options);
+              } else {
+                await provider.delete(objectKey);
+              }
+            } catch {
+              const target = { storageId: provider.id, objectKey };
+              if (original) {
+                retainedFiles.add(path.basename(original.path));
+                retainedFiles.add(path.basename(original.sidecarPath));
+                rollbackFailures.push({
+                  ...target,
+                  action: "restore",
+                  recovery: {
+                    relativePath: path.relative(config.uploads.tempDir, original.path),
+                    sidecarRelativePath: path.relative(config.uploads.tempDir, original.sidecarPath),
+                    sha256: original.options.sha256,
+                    sizeBytes: original.options.contentLength
+                  }
+                });
+              } else {
+                rollbackFailures.push({ ...target, action: "delete" });
+              }
+            }
+          }
+          const recoveryCleanupFailure = recoveryDir && !(await cleanRestoreRecoveryDirectory(recoveryDir, retainedFiles))
+            ? { relativePath: path.relative(config.uploads.tempDir, recoveryDir) }
+            : undefined;
+          const recoveryLocation = recoveryDir && (retainedFiles.size > 0 || recoveryCleanupFailure)
+            ? `，上传临时目录下的恢复目录：${path.basename(recoveryDir)}`
+            : "";
+          throw new AppError(500, "INTERNAL_ERROR",
+            `恢复备份失败：${failure}${rollbackFailures.length ? `，${rollbackFailures.length} 个对象回滚失败` : ""}${recoveryLocation}`,
+            rollbackFailures.length || recoveryCleanupFailure
+              ? { rollbackFailures, ...(recoveryCleanupFailure ? { recoveryCleanupFailure } : {}) }
+              : undefined
           );
         }
-      }
+        if (recoveryDir) await cleanRestoreRecoveryDirectory(recoveryDir, new Set());
+        // Cache contents are disposable and cleanup is best effort after a successful swap.
+        await clearThumbnailCacheFiles(config.cache.path, config.uploads.tempDir).catch(() => {});
 
-      db.replaceFileAndReopen(stagedDbPath);
-      // Cache contents are disposable and cleanup is best effort after a successful swap.
-      await clearDirectoryContents(config.cache.path).catch(() => {});
-
-      return {
-        backupId: manifest.backupId,
-        kind: manifest.kind,
-        schemaVersion: manifest.schemaVersion,
-        restoredFileCount,
-        reusedFileCount,
-        reindexed,
-        restoredAt: new Date().toISOString()
-      };
+        return {
+          backupId: manifest.backupId,
+          kind: manifest.kind,
+          schemaVersion: manifest.schemaVersion,
+          restoredFileCount,
+          reusedFileCount,
+          reindexed,
+          restoredAt: new Date().toISOString()
+        };
+      });
     } finally {
       try {
         if (wasWorkerRunning) {
@@ -666,5 +803,6 @@ export async function restoreFromBackupZip(
     }
   } finally {
     await fsp.rm(stagingRoot, { recursive: true, force: true }).catch(() => {});
+    activeRestoreDatabases.delete(databasePath);
   }
 }

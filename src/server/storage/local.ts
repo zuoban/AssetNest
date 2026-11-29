@@ -105,10 +105,12 @@ export class LocalStorageProvider implements StorageProvider {
         if (existingStat.isSymbolicLink()) {
           throw new AppError(400, "PATH_TRAVERSAL", "目标对象为符号链接，已拒绝覆盖");
         }
-        const tempStat = await fsp.stat(tempPath);
-        if (existingStat.size === tempStat.size) {
-          await fsp.rm(tempPath, { force: true });
-          return;
+        if (!options?.overwrite) {
+          const tempStat = await fsp.stat(tempPath);
+          if (existingStat.size === tempStat.size) {
+            await fsp.rm(tempPath, { force: true });
+            return;
+          }
         }
       }
 

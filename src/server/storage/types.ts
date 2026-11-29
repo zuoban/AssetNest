@@ -12,6 +12,8 @@ export interface PutOptions {
   contentType?: string;
   contentLength?: number;
   sha256?: string;
+  /** Replace an existing object even if its size matches. */
+  overwrite?: boolean;
   signal?: AbortSignal;
 }
 
