@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
 import type { UpdateProductInput } from "../../src/server/modules/products/service.js";
-import type { SearchEntityType } from "../../src/server/modules/search/service.js";
+import { rebuildAllSearchDocuments, type SearchEntityType } from "../../src/server/modules/search/service.js";
 import type { ProductDetail } from "../../src/shared/types.js";
 
 const tempDirs: string[] = [];
@@ -305,6 +305,28 @@ describe("Listing search index synchronization & app lifecycle", () => {
     expect(await queryListings("TH")).toEqual([activeListingId]);
     expect(await queryListings("AlphaStoreOld")).toEqual([]);
     expect(await queryListings("shopee")).toEqual([]);
+
+    // Reuse the live entities and the soft-deleted listing for both full rebuilds.
+    const db = runtime.db;
+    const prepare = vi.spyOn(db.raw, "prepare");
+    try {
+      for (let run = 0; run < 2; run++) {
+        prepare.mockClear();
+        expect(rebuildAllSearchDocuments(db)).toEqual({ products: 1, assets: 1, listings: 1 });
+        const ftsDeletes = prepare.mock.calls
+          .map(([sql]) => sql.trim())
+          .filter((sql) => /^DELETE\s+FROM\s+search_fts\b/i.test(sql));
+        expect(ftsDeletes).toEqual(["DELETE FROM search_fts"]);
+        expect(matchFts.all("Lantern")).toEqual([
+          { entity_type: "asset", entity_id: assetId },
+          { entity_type: "listing", entity_id: activeListingId },
+          { entity_type: "product", entity_id: productId }
+        ]);
+        expect(matchFts.all("Trashed")).toEqual([]);
+      }
+    } finally {
+      prepare.mockRestore();
+    }
 
     // 5. Restoring the trashed listing indexes the latest updated product & store metadata
     const restoreRes = await runtime.app.inject({

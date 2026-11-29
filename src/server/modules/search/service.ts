@@ -2,12 +2,17 @@ import type { AppDatabase } from "../../db/database.js";
 
 export type SearchEntityType = "asset" | "product" | "listing";
 
+type SearchWriteOptions = {
+  /** Only use when the entity has no existing FTS row, such as after clearing the index. */
+  insertOnlyFts?: boolean;
+};
+
 export function upsertSearchDocument(
   db: AppDatabase,
   entityType: SearchEntityType,
   entityId: string,
   searchText: string,
-  options?: { insertOnlyFts?: boolean }
+  options?: SearchWriteOptions
 ): void {
   const normalized = searchText.replace(/\s+/g, " ").trim();
   const now = new Date().toISOString();
@@ -48,7 +53,11 @@ export function removeSearchDocument(
     .run(entityType, entityId);
 }
 
-export function rebuildProductSearchDocument(db: AppDatabase, productId: string): void {
+export function rebuildProductSearchDocument(
+  db: AppDatabase,
+  productId: string,
+  options?: SearchWriteOptions
+): void {
   const product = db.raw
     .prepare(
       `SELECT id, spu, name_zh, name_en, category, brand_model, supplier_name, notes, deleted_at
@@ -93,10 +102,14 @@ export function rebuildProductSearchDocument(db: AppDatabase, productId: string)
     ...skus.map((sku) => `${sku.code} ${sku.name} ${sku.attributes_json}`)
   ];
 
-  upsertSearchDocument(db, "product", productId, parts.filter(Boolean).join(" "));
+  upsertSearchDocument(db, "product", productId, parts.filter(Boolean).join(" "), options);
 }
 
-export function rebuildAssetSearchDocument(db: AppDatabase, assetId: string): void {
+export function rebuildAssetSearchDocument(
+  db: AppDatabase,
+  assetId: string,
+  options?: SearchWriteOptions
+): void {
   const asset = db.raw
     .prepare(
       `SELECT a.id, a.name, a.original_filename, a.purpose, a.source, a.notes, a.deleted_at,
@@ -181,7 +194,7 @@ export function rebuildAssetSearchDocument(db: AppDatabase, assetId: string): vo
     ...products.map((prod) => `${prod.spu} ${prod.name_zh} ${prod.name_en} ${prod.category} ${prod.brand_model}`)
   ];
 
-  upsertSearchDocument(db, "asset", assetId, parts.filter(Boolean).join(" "));
+  upsertSearchDocument(db, "asset", assetId, parts.filter(Boolean).join(" "), options);
 }
 
 export function rebuildProductLinkedAssetSearchDocuments(db: AppDatabase, productId: string): void {
@@ -234,7 +247,7 @@ export function rebuildStoreLinkedListingSearchDocuments(db: AppDatabase, storeI
 export function rebuildListingSearchDocument(
   db: AppDatabase,
   listingId: string,
-  options?: { insertOnlyFts?: boolean }
+  options?: SearchWriteOptions
 ): void {
   const exists = db.raw
     .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'listings'")
@@ -459,19 +472,20 @@ export function rebuildAllSearchDocuments(db: AppDatabase): {
   return db.transaction(() => {
     db.raw.prepare("DELETE FROM search_documents").run();
     db.raw.prepare("DELETE FROM search_fts").run();
+    const options = { insertOnlyFts: true };
 
     const productIds = db.raw
       .prepare("SELECT id FROM products WHERE deleted_at IS NULL")
       .all() as Array<{ id: string }>;
     for (const row of productIds) {
-      rebuildProductSearchDocument(db, row.id);
+      rebuildProductSearchDocument(db, row.id, options);
     }
 
     const assetIds = db.raw
       .prepare("SELECT id FROM assets WHERE deleted_at IS NULL")
       .all() as Array<{ id: string }>;
     for (const row of assetIds) {
-      rebuildAssetSearchDocument(db, row.id);
+      rebuildAssetSearchDocument(db, row.id, options);
     }
 
     const listingsTableExists = db.raw
@@ -483,7 +497,7 @@ export function rebuildAllSearchDocuments(db: AppDatabase): {
         .prepare("SELECT id FROM listings WHERE deleted_at IS NULL")
         .all() as Array<{ id: string }>;
       for (const row of listingIds) {
-        rebuildListingSearchDocument(db, row.id);
+        rebuildListingSearchDocument(db, row.id, options);
       }
       listingCount = listingIds.length;
     }
