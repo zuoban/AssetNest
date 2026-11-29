@@ -15,8 +15,34 @@ import type {
   ExportTemplateRules,
   PdpRequiredField
 } from "../../shared/types";
-import { api, ApiClientError } from "../api/client";
+import { api, ApiClientError, isAbortError } from "../api/client";
+import { LatestRequestController } from "../utils/asyncControl";
 import { formatDateTime } from "../utils/format";
+
+/** Merges a created or updated template into the sidebar list while keeping one default per platform/market. */
+export function upsertTemplateList(
+  templates: ExportTemplateRecord[],
+  saved: ExportTemplateRecord
+): ExportTemplateRecord[] {
+  const normalized = templates.map((item) => {
+    if (item.id === saved.id) return saved;
+    if (saved.isDefault && item.platform === saved.platform && item.market === saved.market) {
+      return { ...item, isDefault: false, updatedAt: saved.updatedAt };
+    }
+    return item;
+  });
+  if (!normalized.some((item) => item.id === saved.id)) {
+    normalized.push(saved);
+  }
+  return normalized.sort(
+    (a, b) =>
+      a.platform.localeCompare(b.platform) ||
+      a.market.localeCompare(b.market) ||
+      Number(b.isDefault) - Number(a.isDefault) ||
+      b.updatedAt.localeCompare(a.updatedAt) ||
+      b.id.localeCompare(a.id)
+  );
+}
 
 const DEFAULT_RULES: ExportTemplateRules = {
   folders: {
@@ -105,7 +131,9 @@ export function TemplatesPage() {
 
   const selectedIdRef = useRef<string | null>(null);
   const isCreatingRef = useRef(false);
-  const loadReqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const [templatesReq] = useState(() => new LatestRequestController());
+  const [dictsReq] = useState(() => new LatestRequestController());
 
   const hydrateForm = useCallback((tpl: ExportTemplateRecord) => {
     selectedIdRef.current = tpl.id;
@@ -123,18 +151,28 @@ export function TemplatesPage() {
     setVideoExtsText(tpl.rules.video.allowedExts.join(", "));
   }, []);
 
-  const load = useCallback(async () => {
-    const reqSeq = ++loadReqSeqRef.current;
+  const loadDictionaries = useCallback(async () => {
+    const req = dictsReq.next();
+    try {
+      const dictRes = await api.getDictionaries({}, { signal: req.signal });
+      if (!dictsReq.isCurrent(req.id)) return;
+      setDictionaries(dictRes);
+    } catch (err) {
+      if (!dictsReq.isCurrent(req.id) || isAbortError(err)) return;
+      setError(err instanceof ApiClientError ? err.message : "加载渠道字典失败");
+    } finally {
+      dictsReq.finish(req.id);
+    }
+  }, [dictsReq]);
+
+  const loadTemplates = useCallback(async () => {
+    const req = templatesReq.next();
     setLoading(true);
     setError(null);
     try {
-      const [tplRes, dictRes] = await Promise.all([
-        api.listExportTemplates(),
-        api.getDictionaries()
-      ]);
-      if (reqSeq !== loadReqSeqRef.current) return;
+      const tplRes = await api.listExportTemplates({}, { signal: req.signal });
+      if (!templatesReq.isCurrent(req.id)) return;
       setTemplates(tplRes.items);
-      setDictionaries(dictRes);
       const currentSelectedId = selectedIdRef.current;
       const currentlyCreating = isCreatingRef.current;
       if (tplRes.items.length > 0 && !currentSelectedId && !currentlyCreating) {
@@ -151,18 +189,29 @@ export function TemplatesPage() {
         }
       }
     } catch (err) {
-      if (reqSeq !== loadReqSeqRef.current) return;
+      if (!templatesReq.isCurrent(req.id) || isAbortError(err)) return;
       setError(err instanceof ApiClientError ? err.message : "加载导出模板失败");
     } finally {
-      if (reqSeq === loadReqSeqRef.current) {
+      templatesReq.finish(req.id);
+      if (templatesReq.isCurrent(req.id)) {
         setLoading(false);
       }
     }
-  }, [hydrateForm]);
+  }, [hydrateForm, templatesReq]);
+
+  const load = useCallback(async () => {
+    await Promise.all([loadTemplates(), loadDictionaries()]);
+  }, [loadDictionaries, loadTemplates]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void load();
-  }, [load]);
+    return () => {
+      mountedRef.current = false;
+      templatesReq.abort();
+      dictsReq.abort();
+    };
+  }, [dictsReq, load, templatesReq]);
 
   const startCreate = () => {
     isCreatingRef.current = true;
@@ -213,6 +262,8 @@ export function TemplatesPage() {
 
   const handleSave = async (event: FormEvent) => {
     event.preventDefault();
+    templatesReq.abort();
+    setLoading(false);
     setSaving(true);
     setError(null);
     setNotice(null);
@@ -228,37 +279,56 @@ export function TemplatesPage() {
     };
 
     try {
-      if (isCreating || !selectedId) {
-        const created = await api.createExportTemplate({
-          name,
-          platform,
-          market,
-          isDefault,
-          rules: nextRules
-        });
-        setNotice(`已新建导出模板「${created.name}」(v${created.version})`);
-        hydrateForm(created);
-        const refreshed = await api.listExportTemplates();
-        setTemplates(refreshed.items);
-      } else {
-        const updated = await api.updateExportTemplate(selectedId, {
-          name,
-          platform,
-          market,
-          isDefault,
-          rules: nextRules
-        });
-        setNotice(
-          `已更新导出模板「${updated.name}」至 v${updated.version}（历史 Release 仍保留其发布时的模板版本快照）`
-        );
-        hydrateForm(updated);
-        const refreshed = await api.listExportTemplates();
-        setTemplates(refreshed.items);
+      const creating = isCreating || !selectedId;
+      const saved = creating
+        ? await api.createExportTemplate({
+            name,
+            platform,
+            market,
+            isDefault,
+            rules: nextRules
+          })
+        : await api.updateExportTemplate(selectedId, {
+            name,
+            platform,
+            market,
+            isDefault,
+            rules: nextRules
+          });
+      if (!mountedRef.current) return;
+
+      setNotice(
+        creating
+          ? `已新建导出模板「${saved.name}」(v${saved.version})`
+          : `已更新导出模板「${saved.name}」至 v${saved.version}（历史 Release 仍保留其发布时的模板版本快照）`
+      );
+      hydrateForm(saved);
+      setTemplates((prev) => upsertTemplateList(prev, saved));
+
+      const refreshReq = templatesReq.next();
+      try {
+        const refreshed = await api.listExportTemplates({}, { signal: refreshReq.signal });
+        if (templatesReq.isCurrent(refreshReq.id)) {
+          setTemplates(refreshed.items);
+        }
+      } catch (refreshErr) {
+        if (templatesReq.isCurrent(refreshReq.id) && !isAbortError(refreshErr)) {
+          setError(
+            `模板已保存，但刷新列表失败：${
+              refreshErr instanceof ApiClientError ? refreshErr.message : "请手动刷新"
+            }`
+          );
+        }
+      } finally {
+        templatesReq.finish(refreshReq.id);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof ApiClientError ? err.message : "保存导出模板失败");
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -275,7 +345,7 @@ export function TemplatesPage() {
           <button
             type="button"
             onClick={() => void load()}
-            disabled={loading}
+            disabled={loading || saving}
             className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
@@ -284,7 +354,8 @@ export function TemplatesPage() {
           <button
             type="button"
             onClick={startCreate}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
+            disabled={saving}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" />
             新建模板
@@ -327,12 +398,13 @@ export function TemplatesPage() {
                   <button
                     key={tpl.id}
                     type="button"
+                    disabled={saving}
                     onClick={() => {
                       setError(null);
                       setNotice(null);
                       hydrateForm(tpl);
                     }}
-                    className={`w-full rounded-lg border px-3 py-2.5 text-left transition-colors ${
+                    className={`w-full rounded-lg border px-3 py-2.5 text-left transition-colors disabled:opacity-50 ${
                       active
                         ? "border-blue-300 bg-blue-50/70"
                         : "border-gray-200 bg-white hover:bg-gray-50"
@@ -372,9 +444,10 @@ export function TemplatesPage() {
         <section className="lg:col-span-8">
           <form
             onSubmit={(e) => void handleSave(e)}
-            className="space-y-5 rounded-xl border border-gray-200 bg-white p-5"
+            className="rounded-xl border border-gray-200 bg-white p-5"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
+            <fieldset disabled={saving} className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
               <div className="flex items-center gap-2">
                 <Sliders className="h-4 w-4 text-blue-600" />
                 <h2 className="text-sm font-semibold text-gray-900">
@@ -843,6 +916,7 @@ export function TemplatesPage() {
                 </div>
               </div>
             </div>
+            </fieldset>
           </form>
         </section>
       </div>

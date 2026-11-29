@@ -19,8 +19,9 @@ import type {
   StoreRecord,
   StoreStatus
 } from "../../shared/types";
-import { api, ApiClientError } from "../api/client";
+import { api, ApiClientError, isAbortError } from "../api/client";
 import { ConfirmDialog, type ConfirmDialogState } from "../components/ConfirmDialog";
+import { LatestRequestController } from "../utils/asyncControl";
 import { formatDateTime } from "../utils/format";
 
 type PageTab = "stores" | "dictionaries";
@@ -47,8 +48,10 @@ export function StoresPage() {
   const [dictionaries, setDictionaries] = useState<DictionariesResponse | null>(null);
   const [pendingAutoCreate, setPendingAutoCreate] = useState(false);
 
-  const storesReqSeqRef = useRef(0);
-  const dictsReqSeqRef = useRef(0);
+  const [storesReq] = useState(() => new LatestRequestController());
+  const [dictsReq] = useState(() => new LatestRequestController());
+  const mountedRef = useRef(true);
+  const storesDebounceTimerRef = useRef<number | null>(null);
   const hasMountedStoresLoadRef = useRef(false);
   const lastLocationKeyRef = useRef(location.key);
   const lastUrlQRef = useRef<string | null>(searchParams.get("q"));
@@ -59,6 +62,8 @@ export function StoresPage() {
   const [platformFilter, setPlatformFilter] = useState("");
   const [marketFilter, setMarketFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState<"" | StoreStatus>("");
+  const storesFilterRef = useRef({ q, platformFilter, marketFilter, statusFilter });
+  storesFilterRef.current = { q, platformFilter, marketFilter, statusFilter };
 
   // Store create/edit modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -78,60 +83,95 @@ export function StoresPage() {
   const [savingDict, setSavingDict] = useState(false);
 
   const loadDictionaries = useCallback(async () => {
-    const reqSeq = ++dictsReqSeqRef.current;
+    if (!mountedRef.current) return;
+    const req = dictsReq.next();
     try {
-      const dictsRes = await api.getDictionaries();
-      if (reqSeq !== dictsReqSeqRef.current) return;
+      const dictsRes = await api.getDictionaries({}, { signal: req.signal });
+      if (!dictsReq.isCurrent(req.id)) return;
       setDictionaries(dictsRes);
     } catch (err) {
-      if (reqSeq !== dictsReqSeqRef.current) return;
-      setPendingAutoCreate(false);
-      setError(err instanceof Error ? err.message : "加载渠道字典失败");
+      if (!dictsReq.isCurrent(req.id) || isAbortError(err)) return;
+      setError(err instanceof ApiClientError ? err.message : "加载渠道字典失败");
+    } finally {
+      dictsReq.finish(req.id);
     }
-  }, []);
+  }, [dictsReq]);
 
   const loadStores = useCallback(async () => {
-    const reqSeq = ++storesReqSeqRef.current;
+    if (!mountedRef.current) return;
+    if (storesDebounceTimerRef.current !== null) {
+      window.clearTimeout(storesDebounceTimerRef.current);
+      storesDebounceTimerRef.current = null;
+    }
+    const {
+      q: activeQ,
+      platformFilter: activePlatform,
+      marketFilter: activeMarket,
+      statusFilter: activeStatus
+    } = storesFilterRef.current;
+    const req = storesReq.next();
     setLoading(true);
     setError(null);
     try {
-      const storesRes = await api.listStores({
-        q: q.trim() || undefined,
-        platform: platformFilter || undefined,
-        market: marketFilter || undefined,
-        status: statusFilter || undefined
-      });
-      if (reqSeq !== storesReqSeqRef.current) return;
+      const storesRes = await api.listStores(
+        {
+          q: activeQ.trim() || undefined,
+          platform: activePlatform || undefined,
+          market: activeMarket || undefined,
+          status: activeStatus || undefined
+        },
+        { signal: req.signal }
+      );
+      if (!storesReq.isCurrent(req.id)) return;
       setStores(storesRes.items);
     } catch (err) {
-      if (reqSeq !== storesReqSeqRef.current) return;
-      setError(err instanceof Error ? err.message : "加载店铺数据失败");
+      if (!storesReq.isCurrent(req.id) || isAbortError(err)) return;
+      setError(err instanceof ApiClientError ? err.message : "加载店铺数据失败");
     } finally {
-      if (reqSeq === storesReqSeqRef.current) {
+      storesReq.finish(req.id);
+      if (storesReq.isCurrent(req.id)) {
         setLoading(false);
       }
     }
-  }, [q, platformFilter, marketFilter, statusFilter]);
+  }, [storesReq]);
 
   const loadData = useCallback(async () => {
     await Promise.all([loadStores(), loadDictionaries()]);
   }, [loadStores, loadDictionaries]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadDictionaries();
-  }, [loadDictionaries]);
+    return () => {
+      mountedRef.current = false;
+      dictsReq.abort();
+      storesReq.abort();
+      if (storesDebounceTimerRef.current !== null) {
+        window.clearTimeout(storesDebounceTimerRef.current);
+        storesDebounceTimerRef.current = null;
+      }
+    };
+  }, [dictsReq, loadDictionaries, storesReq]);
 
   useEffect(() => {
     if (!hasMountedStoresLoadRef.current) {
       hasMountedStoresLoadRef.current = true;
       void loadStores();
-      return;
+      return () => storesReq.abort();
     }
     const timer = window.setTimeout(() => {
+      storesDebounceTimerRef.current = null;
       void loadStores();
     }, 150);
-    return () => window.clearTimeout(timer);
-  }, [loadStores]);
+    storesDebounceTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (storesDebounceTimerRef.current === timer) {
+        storesDebounceTimerRef.current = null;
+      }
+      storesReq.abort();
+    };
+  }, [q, platformFilter, marketFilter, statusFilter, loadStores, storesReq]);
 
   const labelOf = (category: DictionaryCategory, code: string): string => {
     const list =
@@ -145,6 +185,7 @@ export function StoresPage() {
   };
 
   const openCreateModal = useCallback(() => {
+    setPendingAutoCreate(false);
     setEditingStore(null);
     setStoreName("");
     setStorePlatform(dictionaries?.platforms.find((d) => d.isActive)?.code ?? "shopee");
@@ -157,6 +198,7 @@ export function StoresPage() {
 
   const handleTabChange = useCallback(
     (nextTab: PageTab) => {
+      setPendingAutoCreate(false);
       setTab(nextTab);
       const nextParams = new URLSearchParams(searchParams);
       if (nextTab === "dictionaries") {

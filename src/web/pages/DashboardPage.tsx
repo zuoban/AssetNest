@@ -2,8 +2,9 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { AlertCircle, ArrowUpRight, Images, Layers, Package, RefreshCw } from "lucide-react";
 import type { DashboardResponse } from "../../shared/types";
-import { api, ApiClientError } from "../api/client";
+import { api, ApiClientError, isAbortError } from "../api/client";
 import { JobStatusBadge, StorageStatusBadge } from "../components/StatusBadge";
+import { LatestRequestController } from "../utils/asyncControl";
 import { formatDateTime } from "../utils/format";
 import { formatActivityAction, formatJobType, formatObjectType } from "../utils/labels";
 
@@ -11,23 +12,31 @@ export function DashboardPage() {
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [loadReq] = useState(() => new LatestRequestController());
 
   const load = useCallback(async () => {
+    const req = loadReq.next();
     setLoading(true);
     setError(null);
     try {
-      const res = await api.getDashboard();
+      const res = await api.getDashboard({ signal: req.signal });
+      if (!loadReq.isCurrent(req.id)) return;
       setData(res);
     } catch (err) {
+      if (!loadReq.isCurrent(req.id) || isAbortError(err)) return;
       setError(err instanceof ApiClientError ? err.message : "加载工作台数据失败");
     } finally {
-      setLoading(false);
+      loadReq.finish(req.id);
+      if (loadReq.isCurrent(req.id)) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [loadReq]);
 
   useEffect(() => {
     void load();
-  }, [load]);
+    return () => loadReq.abort();
+  }, [load, loadReq]);
 
   const stats = data
     ? [
