@@ -555,6 +555,65 @@ describe("Persistent JobWorker", () => {
     }
   });
 
+  it("requeues backup history during backoff and finalizes it when the retry fails early", async () => {
+    const db = createTempDb();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2025-01-01T00:00:00.000Z"));
+    const worker = new JobWorker(db, { pollIntervalMs: 500, retryBaseDelayMs: 1000 });
+    const handler = vi.fn(async () => {
+      throw new Error("重试提前失败");
+    }).mockImplementationOnce(async () => {
+      db.raw.prepare("UPDATE backups SET status = 'failed', last_error = ? WHERE id = ?")
+        .run("首次暂时失败", "target");
+      throw new Error("首次暂时失败");
+    });
+    worker.registerHandler("backup", handler);
+
+    try {
+      const job = enqueueJob(db, { type: "backup", payload: { backupId: "target" }, maxAttempts: 2 });
+      const otherJob = enqueueJob(db, {
+        type: "backup", payload: { backupId: "unrelated" }, runAfter: "2025-01-02T00:00:00.000Z"
+      });
+      db.raw.prepare(
+        `INSERT INTO backups (id, kind, job_id, file_path, schema_version, status, last_error, created_at)
+         VALUES ('target', 'metadata', ?, 'target.zip', 1, 'creating', NULL, ?),
+                ('failed', 'metadata', ?, 'failed.zip', 1, 'failed', '处理器错误', ?),
+                ('ready', 'metadata', ?, 'ready.zip', 1, 'ready', NULL, ?),
+                ('unrelated', 'metadata', ?, 'unrelated.zip', 1, 'creating', NULL, ?)`
+      ).run(job.id, job.createdAt, job.id, job.createdAt, job.id, job.createdAt, otherJob.id, otherJob.createdAt);
+      const history = db.raw.prepare("SELECT status, last_error FROM backups WHERE id = 'target'");
+      const otherHistory = db.raw.prepare("SELECT * FROM backups WHERE id <> 'target' ORDER BY id");
+      const otherRows = otherHistory.all();
+
+      worker.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getJobById(db, job.id)).toMatchObject({
+        status: "queued",
+        progressStage: "waiting_retry",
+        attempts: 1,
+        lastError: "首次暂时失败"
+      });
+      expect(db.raw.prepare("SELECT run_after FROM jobs WHERE id = ?").get(job.id))
+        .toEqual({ run_after: "2025-01-01T00:00:01.000Z" });
+      expect(history.get()).toEqual({ status: "creating", last_error: null });
+      expect(otherHistory.all()).toEqual(otherRows);
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(history.get()).toEqual({ status: "creating", last_error: null });
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(handler).toHaveBeenCalledTimes(2);
+      expect(getJobById(db, job.id)).toMatchObject({ status: "failed", attempts: 2, lastError: "重试提前失败" });
+      expect(history.get()).toEqual({ status: "failed", last_error: "重试提前失败" });
+      expect(otherHistory.all()).toEqual(otherRows);
+    } finally {
+      await worker.stop();
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
   it("enforces concurrency cap, retries transient failures, supports cancel, and recovers expired leases", async () => {
     const db = createTempDb();
     try {

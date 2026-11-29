@@ -4,6 +4,8 @@ import type { AppDatabase } from "../../db/database.js";
 import { AppError } from "../../http/errors.js";
 import { recordActivity } from "../system/activity.js";
 
+export const JOB_CANCELLED_MESSAGE = "任务已被取消";
+
 export interface EnqueueJobInput {
   type: JobType;
   payload: Record<string, unknown>;
@@ -122,7 +124,7 @@ export function getJobById(db: AppDatabase, jobId: string): JobRecord {
   return mapJobRow(row);
 }
 
-function requeueFailedJobArtifact(
+export function requeueFailedJobArtifact(
   db: AppDatabase, job: Pick<JobRow, "id" | "type" | "payload_json">, now: string
 ): void {
   if (job.type !== "backup" && job.type !== "export_zip") return;
@@ -206,11 +208,10 @@ export function retryJob(db: AppDatabase, actorUserId: string, jobId: string): J
   return getJobById(db, jobId);
 }
 
-// Call inside the transaction that marks the job cancelled.
-export function failUnfinishedCancelledJobArtifacts(
-  db: AppDatabase, job: Pick<JobRow, "id" | "type">, now: string
+// Call inside the transaction that marks the job failed or cancelled.
+export function failUnfinishedJobArtifacts(
+  db: AppDatabase, job: Pick<JobRow, "id" | "type">, now: string, reason: string
 ): void {
-  const reason = "任务已被取消";
   if (job.type === "backup") {
     db.raw
       .prepare(
@@ -254,7 +255,7 @@ export function cancelJob(db: AppDatabase, actorUserId: string, jobId: string): 
         )
         .run(now, now, jobId);
 
-      failUnfinishedCancelledJobArtifacts(db, existing, now);
+      failUnfinishedJobArtifacts(db, existing, now, JOB_CANCELLED_MESSAGE);
     } else if (existing.status === "running") {
       db.raw
         .prepare(

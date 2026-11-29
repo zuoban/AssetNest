@@ -3,14 +3,16 @@ import type { JobType } from "../../../shared/types.js";
 import type { AppDatabase } from "../../db/database.js";
 import {
   acquireJobLock,
-  failUnfinishedCancelledJobArtifacts,
+  failUnfinishedJobArtifacts,
+  JOB_CANCELLED_MESSAGE,
   releaseAllJobLocks,
   releaseJobLock,
+  requeueFailedJobArtifact,
   type JobRow
 } from "./service.js";
 
 export class JobCancelledError extends Error {
-  constructor(message = "任务已被取消") {
+  constructor(message: string = JOB_CANCELLED_MESSAGE) {
     super(message);
     this.name = "JobCancelledError";
   }
@@ -145,9 +147,9 @@ export class JobWorker {
       for (const job of staleJobs) {
         delLock.run(job.id);
         if (job.cancel_requested === 1) {
-          const { changes } = cancelJob.run(new JobCancelledError().message, now, now, job.id);
+          const { changes } = cancelJob.run(JOB_CANCELLED_MESSAGE, now, now, job.id);
           if (changes > 0) {
-            failUnfinishedCancelledJobArtifacts(this.db, job, now);
+            failUnfinishedJobArtifacts(this.db, job, now, JOB_CANCELLED_MESSAGE);
           }
         } else {
           resetJob.run(now, now, job.id);
@@ -508,7 +510,7 @@ export class JobWorker {
                  WHERE id = ?`
               )
               .run(message, now, now, job.id);
-            failUnfinishedCancelledJobArtifacts(this.db, job, now);
+            failUnfinishedJobArtifacts(this.db, job, now, JOB_CANCELLED_MESSAGE);
           } else {
             this.db.raw
               .prepare(
@@ -552,6 +554,7 @@ export class JobWorker {
                WHERE id = ?`
             )
             .run(runAfter, message, now, job.id);
+          requeueFailedJobArtifact(this.db, job, now);
         } else {
           this.db.raw
             .prepare(
@@ -566,6 +569,7 @@ export class JobWorker {
                WHERE id = ?`
             )
             .run(message, now, now, job.id);
+          failUnfinishedJobArtifacts(this.db, job, now, message);
         }
       });
     } finally {
