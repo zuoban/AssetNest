@@ -20,6 +20,7 @@ import type {
 } from "../../shared/types";
 import { api } from "../api/client";
 import { ConfirmDialog, type ConfirmDialogState } from "../components/ConfirmDialog";
+import { LatestRequestController } from "../utils/asyncControl";
 import { formatDateTime, LISTING_STATUS_META } from "../utils/format";
 
 function parseListingStatusParam(raw: string | null): "" | ListingStatus {
@@ -35,7 +36,7 @@ export function ListingsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const skipNextUrlSyncRef = useRef(false);
 
-  const [loading, setLoading] = useState(true);
+  const [listLoadStatus, setListLoadStatus] = useState<"loading" | "refreshing" | "idle">("loading");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
@@ -47,10 +48,13 @@ export function ListingsPage() {
   const pageSize = 24;
 
   const [stores, setStores] = useState<StoreRecord[]>([]);
+  const [storesLoaded, setStoresLoaded] = useState(false);
   const [products, setProducts] = useState<ProductSummary[]>([]);
   const [dictionaries, setDictionaries] = useState<DictionariesResponse | null>(null);
-  const [metaLoaded, setMetaLoaded] = useState(false);
-  const [pendingAutoCreate, setPendingAutoCreate] = useState(false);
+  const [metaStatus, setMetaStatus] = useState<"loading" | "success" | "error">("loading");
+  const [metaRequest] = useState(() => new LatestRequestController());
+  const [listingsRequest] = useState(() => new LatestRequestController());
+  const reloadListingsRef = useRef<(() => Promise<void>) | null>(null);
 
   // Filters
   const [q, setQ] = useState(searchParams.get("q") ?? "");
@@ -82,24 +86,35 @@ export function ListingsPage() {
   const [duplicating, setDuplicating] = useState(false);
 
   const loadMeta = useCallback(async () => {
+    if (metaRequest.isInFlight()) return;
+    const { id, signal } = metaRequest.next();
+    setMetaStatus("loading");
     try {
-      const [storesRes, productsRes, dictsRes] = await Promise.all([
-        api.listStores(),
-        api.listProducts({ page: 1, pageSize: 100 }),
-        api.getDictionaries()
+      const results = await Promise.allSettled([
+        api.listStores({}, { signal }).then(({ items }) => {
+          if (!metaRequest.isCurrent(id)) return;
+          setStores(items);
+          setStoresLoaded(true);
+          setDupStoreId((storeId) => items.some((store) => store.id === storeId) ? storeId : "");
+        }),
+        api.listProducts({ page: 1, pageSize: 100 }, { signal }).then(({ items }) => {
+          if (metaRequest.isCurrent(id)) setProducts(items);
+        }),
+        api.getDictionaries({}, { signal }).then((result) => {
+          if (metaRequest.isCurrent(id)) setDictionaries(result);
+        })
       ]);
-      setStores(storesRes.items);
-      setProducts(productsRes.items);
-      setDictionaries(dictsRes);
-    } catch {
-      // handled when loading listings
+      if (metaRequest.isCurrent(id)) {
+        setMetaStatus(results.every(({ status }) => status === "fulfilled") ? "success" : "error");
+      }
     } finally {
-      setMetaLoaded(true);
+      metaRequest.finish(id);
     }
-  }, []);
+  }, [metaRequest]);
 
-  const loadListings = useCallback(async () => {
-    setLoading(true);
+  const loadListings = useCallback(async (keepVisible = false) => {
+    const { id, signal } = listingsRequest.next();
+    setListLoadStatus(keepVisible ? "refreshing" : "loading");
     setError(null);
     try {
       const res = await api.listListings({
@@ -111,23 +126,38 @@ export function ListingsPage() {
         status: statusFilter || undefined,
         page,
         pageSize
-      });
+      }, { signal });
+      if (!listingsRequest.isCurrent(id)) return;
       setListings(res.items);
       setTotal(res.total);
     } catch (err) {
+      if (!listingsRequest.isCurrent(id)) return;
       setError(err instanceof Error ? err.message : "加载上架链接失败");
     } finally {
-      setLoading(false);
+      listingsRequest.finish(id);
+      if (listingsRequest.isCurrent(id)) setListLoadStatus("idle");
     }
-  }, [q, productIdFilter, storeIdFilter, platformFilter, marketFilter, statusFilter, page]);
+  }, [listingsRequest, q, productIdFilter, storeIdFilter, platformFilter, marketFilter, statusFilter, page]);
 
   useEffect(() => {
     void loadMeta();
-  }, [loadMeta]);
+    return () => metaRequest.abort();
+  }, [loadMeta, metaRequest]);
 
   useEffect(() => {
+    reloadListingsRef.current = loadListings;
     void loadListings();
-  }, [loadListings]);
+    return () => {
+      reloadListingsRef.current = null;
+      listingsRequest.abort();
+    };
+  }, [loadListings, listingsRequest]);
+
+  const handleRefresh = () => {
+    if (listingsRequest.isInFlight() || metaRequest.isInFlight()) return;
+    void loadListings(true);
+    void loadMeta();
+  };
 
   const labelOf = (category: "platform" | "market" | "language", code: string): string => {
     const list =
@@ -139,13 +169,27 @@ export function ListingsPage() {
     return list?.find((d) => d.code === code)?.label ?? code;
   };
 
-  const openCreateModal = useCallback(() => {
-    const firstProduct = products[0];
-    const firstActiveStore = stores.find((s) => s.status === "active") ?? stores[0];
-    const selectedProduct = products.find((p) => p.id === productIdFilter) ?? firstProduct;
-    const selectedStore = stores.find((s) => s.id === storeIdFilter) ?? firstActiveStore;
-    setNewProductId(productIdFilter || firstProduct?.id || "");
-    setNewStoreId(storeIdFilter || firstActiveStore?.id || "");
+  const missingCreateOptions = [
+    products.length === 0 ? "商品" : "",
+    stores.length === 0 ? "店铺" : ""
+  ].filter(Boolean).join("和");
+  const createBlockedReason = metaStatus === "loading"
+    ? "正在加载上架选项…"
+    : metaStatus === "error"
+      ? "上架选项加载失败，请重试"
+      : missingCreateOptions
+        ? `请先创建${missingCreateOptions}`
+        : "";
+
+  const openCreateModal = useCallback((preferredProductId: string, preferredStoreId: string) => {
+    const selectedProduct = preferredProductId
+      ? products.find((p) => p.id === preferredProductId)
+      : products[0];
+    const selectedStore = preferredStoreId
+      ? stores.find((s) => s.id === preferredStoreId)
+      : stores.find((s) => s.status === "active") ?? stores[0];
+    setNewProductId(selectedProduct?.id ?? "");
+    setNewStoreId(selectedStore?.id ?? "");
     setNewDisplayName(
       selectedProduct && selectedStore
         ? `${selectedProduct.nameZh} · ${selectedStore.name}`
@@ -157,34 +201,23 @@ export function ListingsPage() {
     setNewStatus("draft");
     setNewNotes("");
     setCreateOpen(true);
-  }, [products, stores, productIdFilter, storeIdFilter]);
+  }, [products, stores]);
+
+  const autoCreateRequested = searchParams.get("action") === "new";
+  const hasFilterParams =
+    searchParams.has("q") ||
+    searchParams.has("productId") ||
+    searchParams.has("storeId") ||
+    searchParams.has("platform") ||
+    searchParams.has("market") ||
+    searchParams.has("status");
 
   useEffect(() => {
     if (skipNextUrlSyncRef.current) {
       skipNextUrlSyncRef.current = false;
       return;
     }
-
-    const urlAction = searchParams.get("action");
-    const hasFilterParams = Boolean(
-      searchParams.has("q") ||
-        searchParams.has("productId") ||
-        searchParams.has("storeId") ||
-        searchParams.has("platform") ||
-        searchParams.has("market") ||
-        searchParams.has("status")
-    );
-
-    if (urlAction === "new") {
-      setPendingAutoCreate(true);
-      const nextParams = new URLSearchParams(searchParams);
-      nextParams.delete("action");
-      skipNextUrlSyncRef.current = true;
-      setSearchParams(nextParams, { replace: true });
-      if (!hasFilterParams) {
-        return;
-      }
-    }
+    if (autoCreateRequested && !hasFilterParams) return;
 
     setQ(searchParams.get("q") ?? "");
     setProductIdFilter(searchParams.get("productId") ?? "");
@@ -193,13 +226,24 @@ export function ListingsPage() {
     setMarketFilter(searchParams.get("market") ?? "");
     setStatusFilter(parseListingStatusParam(searchParams.get("status")));
     setPage(1);
-  }, [searchParams, location.key, setSearchParams]);
+  }, [searchParams, location.key, autoCreateRequested, hasFilterParams]);
 
   useEffect(() => {
-    if (!metaLoaded || !pendingAutoCreate) return;
-    openCreateModal();
-    setPendingAutoCreate(false);
-  }, [metaLoaded, pendingAutoCreate, openCreateModal]);
+    if (!autoCreateRequested || createBlockedReason || dupTarget || confirmDialog) return;
+    if (!createOpen) {
+      openCreateModal(
+        hasFilterParams ? searchParams.get("productId") ?? "" : productIdFilter,
+        hasFilterParams ? searchParams.get("storeId") ?? "" : storeIdFilter
+      );
+    }
+    const nextParams = new URLSearchParams(searchParams);
+    nextParams.delete("action");
+    skipNextUrlSyncRef.current = true;
+    setSearchParams(nextParams, { replace: true });
+  }, [
+    autoCreateRequested, createBlockedReason, createOpen, dupTarget, confirmDialog,
+    hasFilterParams, openCreateModal, productIdFilter, searchParams, setSearchParams, storeIdFilter
+  ]);
 
   useEffect(() => {
     if (!createOpen && !dupTarget) return;
@@ -257,26 +301,26 @@ export function ListingsPage() {
 
   const openDuplicateModal = (item: ListingSummary) => {
     setDupTarget(item);
-    setDupStoreId(item.storeId);
+    setDupStoreId(!storesLoaded || stores.some((store) => store.id === item.storeId) ? item.storeId : "");
     setDupDisplayName(`${item.displayName} (副本)`);
     setDupLanguage(item.language);
   };
 
   const handleDuplicateListing = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!dupTarget) return;
+    if (!dupTarget || !dupStoreId) return;
     setDuplicating(true);
     setError(null);
     setNotice(null);
     try {
       const duplicated = await api.duplicateListing(dupTarget.id, {
-        storeId: dupStoreId || undefined,
+        storeId: dupStoreId,
         displayName: dupDisplayName.trim() || undefined,
         language: dupLanguage || undefined
       });
       setDupTarget(null);
       setNotice(`已复制为独立草稿「${duplicated.displayName}」`);
-      await loadListings();
+      await reloadListingsRef.current?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : "复制上架链接失败");
     } finally {
@@ -298,7 +342,7 @@ export function ListingsPage() {
           await api.deleteListing(item.id);
           setConfirmDialog(null);
           setNotice(`已将「${item.displayName}」移入回收站`);
-          await loadListings();
+          await reloadListingsRef.current?.();
         } catch (err) {
           setError(err instanceof Error ? err.message : "删除上架链接失败");
         } finally {
@@ -328,21 +372,18 @@ export function ListingsPage() {
           </Link>
           <button
             type="button"
-            onClick={() => void loadListings()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-700 hover:bg-gray-50"
+            onClick={handleRefresh}
+            disabled={listLoadStatus !== "idle" || metaStatus === "loading"}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
           >
             <RefreshCw className="h-3.5 w-3.5" />
             刷新
           </button>
           <button
             type="button"
-            onClick={openCreateModal}
-            disabled={products.length === 0 || stores.length === 0}
-            title={
-              products.length === 0 || stores.length === 0
-                ? "请先创建至少一个商品和一个店铺"
-                : "新建上架链接"
-            }
+            onClick={() => openCreateModal(productIdFilter, storeIdFilter)}
+            disabled={Boolean(createBlockedReason)}
+            title={createBlockedReason || "新建上架链接"}
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" />
@@ -357,6 +398,27 @@ export function ListingsPage() {
           外部平台发布状态（草稿 / 已准备 / 已上架 / 已归档）由运营人员手动维护，系统不自动直连或同步外部电商平台 API。
         </span>
       </div>
+
+      {metaStatus === "error" ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+          <div role="alert" className="flex items-center gap-2">
+            <Info className="h-4 w-4 shrink-0" />
+            <span>部分上架选项加载失败，请重试。</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadMeta()}
+            className="rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 font-medium hover:bg-amber-100"
+          >
+            重试加载选项
+          </button>
+        </div>
+      ) : createBlockedReason && (
+        <div role="status" className="flex items-center gap-2 text-xs text-gray-600">
+          <Info className="h-4 w-4 shrink-0" />
+          {createBlockedReason}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-700">
@@ -459,7 +521,7 @@ export function ListingsPage() {
         </select>
       </div>
 
-      {loading ? (
+      {listLoadStatus === "loading" || (listLoadStatus === "refreshing" && listings.length === 0) ? (
         <div className="rounded-xl border border-gray-200 bg-white p-10 text-center text-xs text-gray-500">
           正在加载上架链接...
         </div>
@@ -467,11 +529,11 @@ export function ListingsPage() {
         <div className="rounded-xl border border-dashed border-gray-300 bg-white p-10 text-center">
           <Layers className="mx-auto h-8 w-8 text-gray-400" />
           <p className="mt-2 text-sm font-medium text-gray-800">暂无匹配的上架链接</p>
-          <p className="mt-1 text-xs text-gray-500">
-            {stores.length === 0
-              ? "请先前往「店铺与字典」创建店铺，再创建商品上架链接"
-              : "点击「新建上架链接」为商品在不同平台与店铺编排素材组与多语言文案"}
-          </p>
+          {!createBlockedReason && (
+            <p className="mt-1 text-xs text-gray-500">
+              点击「新建上架链接」为商品在不同平台与店铺编排素材组与多语言文案
+            </p>
+          )}
         </div>
       ) : (
         <>
@@ -772,7 +834,7 @@ export function ListingsPage() {
                 </button>
                 <button
                   type="submit"
-                  disabled={creating}
+                  disabled={creating || !newProductId || !newStoreId}
                   className="rounded-lg bg-blue-600 px-4 py-2 font-medium text-white hover:bg-blue-700 disabled:opacity-50"
                 >
                   {creating ? "创建中..." : "创建并进入工作台"}
@@ -808,6 +870,7 @@ export function ListingsPage() {
               <div>
                 <label className="mb-1 block font-medium text-gray-700">目标店铺</label>
                 <select
+                  required
                   value={dupStoreId}
                   onChange={(e) => {
                     setDupStoreId(e.target.value);
@@ -816,6 +879,10 @@ export function ListingsPage() {
                   }}
                   className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2"
                 >
+                  <option value="" disabled>请选择目标店铺</option>
+                  {!storesLoaded && (
+                    <option value={dupTarget.storeId}>{dupTarget.storeName}（原店铺）</option>
+                  )}
                   {stores.map((st) => (
                     <option key={st.id} value={st.id}>
                       {st.name} ({st.platform}/{st.market})
@@ -840,6 +907,9 @@ export function ListingsPage() {
                   onChange={(e) => setDupLanguage(e.target.value)}
                   className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2"
                 >
+                  {dupLanguage && !dictionaries?.languages.some((lang) => lang.code === dupLanguage) && (
+                    <option value={dupLanguage}>{dupLanguage}</option>
+                  )}
                   {dictionaries?.languages.map((lang) => (
                     <option key={lang.code} value={lang.code}>
                       {lang.label}
@@ -857,7 +927,7 @@ export function ListingsPage() {
                 </button>
                 <button
                   type="submit"
-                  disabled={duplicating}
+                  disabled={duplicating || !dupStoreId}
                   className="rounded-lg bg-blue-600 px-4 py-2 font-medium text-white hover:bg-blue-700 disabled:opacity-50"
                 >
                   {duplicating ? "复制中..." : "确认复制"}

@@ -8,7 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode
 } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { matchPath, useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
   BookOpen,
@@ -1117,11 +1117,15 @@ export function CommandPalette({
       onClose();
       if (openInNewTab) {
         window.open(item.to, "_blank", "noopener,noreferrer");
-      } else {
+      } else if (
+        item.id !== "action-new-listing" ||
+        !matchPath("/listings", location.pathname) ||
+        new URLSearchParams(location.search).get("action") !== "new"
+      ) {
         navigate(item.to);
       }
     },
-    [navigate, onClose]
+    [location.pathname, location.search, navigate, onClose]
   );
 
   const handleClearRecents = (event: ReactMouseEvent) => {
