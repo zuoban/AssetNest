@@ -257,6 +257,9 @@ export function createListing(
   const listingId = crypto.randomUUID();
   const now = new Date().toISOString();
   const displayName = input.displayName.trim();
+  if (!displayName) {
+    throw new AppError(400, "VALIDATION_ERROR", "上架链接名称不能为空");
+  }
   const skuIds = Array.from(new Set(input.skuIds ?? []));
 
   db.transaction(() => {
@@ -283,7 +286,15 @@ export function createListing(
       throw new AppError(404, "NOT_FOUND", "目标店铺不存在");
     }
 
-    const language = (input.language ?? store.default_language).trim() || store.default_language;
+    let language: string;
+    if (input.language !== undefined) {
+      language = input.language.trim();
+      if (!language) {
+        throw new AppError(400, "VALIDATION_ERROR", "上架链接语言不能为空");
+      }
+    } else {
+      language = store.default_language;
+    }
 
     if (skuIds.length > 0) {
       const placeholders = skuIds.map(() => "?").join(", ");
@@ -371,26 +382,33 @@ export function updateListing(
   listingId: string,
   input: UpdateListingInput
 ): ListingDetail {
-  const existing = getListingDetail(db, listingId);
   const now = new Date().toISOString();
 
-  const nextDisplayName =
-    input.displayName !== undefined ? input.displayName.trim() : existing.displayName;
-  const nextLanguage = input.language !== undefined ? input.language.trim() : existing.language;
-  const nextExternalId =
-    input.externalId !== undefined ? input.externalId?.trim() || null : existing.externalId;
-  const nextExternalUrl =
-    input.externalUrl !== undefined ? input.externalUrl?.trim() || null : existing.externalUrl;
-  const nextStatus = input.status ?? existing.status;
-  const nextNotes = input.notes !== undefined ? input.notes.trim() : existing.notes;
-
   db.transaction(() => {
+    const existing = getListingDetail(db, listingId);
+
+    const nextDisplayName =
+      input.displayName !== undefined ? input.displayName.trim() : existing.displayName;
+    if (input.displayName !== undefined && !nextDisplayName) {
+      throw new AppError(400, "VALIDATION_ERROR", "上架链接名称不能为空");
+    }
+    const nextLanguage = input.language !== undefined ? input.language.trim() : existing.language;
+    if (input.language !== undefined && !nextLanguage) {
+      throw new AppError(400, "VALIDATION_ERROR", "上架链接语言不能为空");
+    }
+    const nextExternalId =
+      input.externalId !== undefined ? input.externalId?.trim() || null : existing.externalId;
+    const nextExternalUrl =
+      input.externalUrl !== undefined ? input.externalUrl?.trim() || null : existing.externalUrl;
+    const nextStatus = input.status ?? existing.status;
+    const nextNotes = input.notes !== undefined ? input.notes.trim() : existing.notes;
+
     db.raw
       .prepare(
         `UPDATE listings
          SET display_name = ?, language = ?, external_id = ?, external_url = ?,
              status = ?, notes = ?, updated_at = ?
-         WHERE id = ?`
+         WHERE id = ? AND deleted_at IS NULL`
       )
       .run(
         nextDisplayName,
@@ -403,7 +421,14 @@ export function updateListing(
         listingId
       );
 
-    rebuildListingSearchDocument(db, listingId);
+    const searchFieldsChanged =
+      nextDisplayName !== existing.displayName ||
+      nextLanguage !== existing.language ||
+      nextExternalId !== existing.externalId ||
+      nextNotes !== existing.notes;
+    if (searchFieldsChanged) {
+      rebuildListingSearchDocument(db, listingId);
+    }
     recordActivity(db, {
       actorUserId,
       action: "listing.update",
@@ -421,13 +446,16 @@ export function softDeleteListing(
   actorUserId: string,
   listingId: string
 ): { id: string; deletedAt: string } {
-  const existing = getListingDetail(db, listingId);
   const deletedAt = new Date().toISOString();
 
   db.transaction(() => {
-    db.raw
-      .prepare("UPDATE listings SET deleted_at = ?, updated_at = ? WHERE id = ?")
+    const existing = getListingDetail(db, listingId);
+    const res = db.raw
+      .prepare("UPDATE listings SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL")
       .run(deletedAt, deletedAt, listingId);
+    if (res.changes === 0) {
+      throw new AppError(404, "NOT_FOUND", "上架链接不存在或已移入回收站");
+    }
     rebuildListingSearchDocument(db, listingId);
     recordActivity(db, {
       actorUserId,

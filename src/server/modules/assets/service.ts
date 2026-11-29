@@ -1019,6 +1019,12 @@ export function getAssetDetail(db: AppDatabase, assetId: string): AssetDetail {
   };
 }
 
+function sameIdSet(existingIds: string[], nextIds: string[]): boolean {
+  if (existingIds.length !== nextIds.length) return false;
+  const set = new Set(existingIds);
+  return nextIds.every((id) => set.has(id));
+}
+
 export function updateAsset(
   db: AppDatabase,
   actorUserId: string,
@@ -1028,8 +1034,19 @@ export function updateAsset(
   const now = new Date().toISOString();
   db.transaction(() => {
     const existing = db.raw
-      .prepare("SELECT id FROM assets WHERE id = ? AND deleted_at IS NULL")
-      .get(assetId);
+      .prepare(
+        "SELECT id, name, folder_id, purpose, source, notes FROM assets WHERE id = ? AND deleted_at IS NULL"
+      )
+      .get(assetId) as
+      | {
+          id: string;
+          name: string;
+          folder_id: string | null;
+          purpose: string;
+          source: string;
+          notes: string;
+        }
+      | undefined;
     if (!existing) {
       throw new AppError(404, "NOT_FOUND", "素材不存在或已在回收站中");
     }
@@ -1042,26 +1059,37 @@ export function updateAsset(
 
     const sets: string[] = ["updated_at = ?"];
     const params: Array<string | number | null> = [now];
+    let searchFieldsChanged = false;
 
     if (input.name !== undefined) {
+      const nextName = input.name.trim();
+      if (!nextName) {
+        throw new AppError(400, "VALIDATION_ERROR", "素材名称不能为空");
+      }
       sets.push("name = ?");
-      params.push(input.name.trim());
+      params.push(nextName);
+      if (nextName !== existing.name) searchFieldsChanged = true;
     }
     if (input.folderId !== undefined) {
       sets.push("folder_id = ?");
       params.push(input.folderId);
+      if (input.folderId !== existing.folder_id) searchFieldsChanged = true;
     }
     if (input.purpose !== undefined) {
+      const nextPurpose = input.purpose.trim() || "other";
       sets.push("purpose = ?");
-      params.push(input.purpose.trim() || "other");
+      params.push(nextPurpose);
+      if (nextPurpose !== existing.purpose) searchFieldsChanged = true;
     }
     if (input.isFavorite !== undefined) {
       sets.push("is_favorite = ?");
       params.push(input.isFavorite ? 1 : 0);
     }
     if (input.source !== undefined) {
+      const nextSource = input.source.trim();
       sets.push("source = ?");
-      params.push(input.source.trim());
+      params.push(nextSource);
+      if (nextSource !== existing.source) searchFieldsChanged = true;
     }
     if (input.sourceUrl !== undefined) {
       sets.push("source_url = ?");
@@ -1070,31 +1098,50 @@ export function updateAsset(
     if (input.notes !== undefined) {
       sets.push("notes = ?");
       params.push(input.notes);
+      if (input.notes !== existing.notes) searchFieldsChanged = true;
     }
 
     db.raw.prepare(`UPDATE assets SET ${sets.join(", ")} WHERE id = ?`).run(...params, assetId);
 
     if (input.tagIds !== undefined) {
-      db.raw.prepare("DELETE FROM asset_tags WHERE asset_id = ?").run(assetId);
-      const insertTag = db.raw.prepare(
-        "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, created_at) VALUES (?, ?, ?)"
-      );
-      for (const tagId of validated.tagIds) {
-        insertTag.run(assetId, tagId, now);
+      const existingTagIds = (
+        db.raw
+          .prepare("SELECT tag_id FROM asset_tags WHERE asset_id = ?")
+          .all(assetId) as Array<{ tag_id: string }>
+      ).map((row) => row.tag_id);
+      if (!sameIdSet(existingTagIds, validated.tagIds)) {
+        db.raw.prepare("DELETE FROM asset_tags WHERE asset_id = ?").run(assetId);
+        const insertTag = db.raw.prepare(
+          "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, created_at) VALUES (?, ?, ?)"
+        );
+        for (const tagId of validated.tagIds) {
+          insertTag.run(assetId, tagId, now);
+        }
+        searchFieldsChanged = true;
       }
     }
 
     if (input.productIds !== undefined) {
-      db.raw.prepare("DELETE FROM product_assets WHERE asset_id = ?").run(assetId);
-      const insertProd = db.raw.prepare(
-        "INSERT OR IGNORE INTO product_assets (product_id, asset_id, created_at) VALUES (?, ?, ?)"
-      );
-      for (const productId of validated.productIds) {
-        insertProd.run(productId, assetId, now);
+      const existingProductIds = (
+        db.raw
+          .prepare("SELECT product_id FROM product_assets WHERE asset_id = ?")
+          .all(assetId) as Array<{ product_id: string }>
+      ).map((row) => row.product_id);
+      if (!sameIdSet(existingProductIds, validated.productIds)) {
+        db.raw.prepare("DELETE FROM product_assets WHERE asset_id = ?").run(assetId);
+        const insertProd = db.raw.prepare(
+          "INSERT OR IGNORE INTO product_assets (product_id, asset_id, created_at) VALUES (?, ?, ?)"
+        );
+        for (const productId of validated.productIds) {
+          insertProd.run(productId, assetId, now);
+        }
+        searchFieldsChanged = true;
       }
     }
 
-    rebuildAssetSearchDocument(db, assetId);
+    if (searchFieldsChanged) {
+      rebuildAssetSearchDocument(db, assetId);
+    }
     recordActivity(db, {
       actorUserId,
       action: "asset.update",
@@ -1123,8 +1170,8 @@ export function batchOperateAssets(
   db.transaction(() => {
     const idPlaceholders = uniqueIds.map(() => "?").join(", ");
     const activeRows = db.raw
-      .prepare(`SELECT id FROM assets WHERE id IN (${idPlaceholders}) AND deleted_at IS NULL`)
-      .all(...uniqueIds) as Array<{ id: string }>;
+      .prepare(`SELECT id, folder_id FROM assets WHERE id IN (${idPlaceholders}) AND deleted_at IS NULL`)
+      .all(...uniqueIds) as Array<{ id: string; folder_id: string | null }>;
     const activeAssetIds = activeRows.map((row) => row.id);
 
     if (input.action === "move_folder") {
@@ -1134,14 +1181,17 @@ export function batchOperateAssets(
           throw new AppError(404, "NOT_FOUND", "目标目录不存在");
         }
       }
+      const targetFolderId = input.folderId ?? null;
       const stmt = db.raw.prepare(
         "UPDATE assets SET folder_id = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL"
       );
-      for (const assetId of activeAssetIds) {
-        const res = stmt.run(input.folderId ?? null, now, assetId);
+      for (const row of activeRows) {
+        const res = stmt.run(targetFolderId, now, row.id);
         if (res.changes > 0) {
           affectedCount += 1;
-          rebuildAssetSearchDocument(db, assetId);
+          if (row.folder_id !== targetFolderId) {
+            rebuildAssetSearchDocument(db, row.id);
+          }
         }
       }
     } else if (input.action === "add_tags") {
@@ -1151,11 +1201,14 @@ export function batchOperateAssets(
           "INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, created_at) VALUES (?, ?, ?)"
         );
         for (const assetId of activeAssetIds) {
+          let changed = false;
           for (const tagId of tagIds) {
-            stmt.run(assetId, tagId, now);
+            if (stmt.run(assetId, tagId, now).changes > 0) changed = true;
           }
           affectedCount += 1;
-          rebuildAssetSearchDocument(db, assetId);
+          if (changed) {
+            rebuildAssetSearchDocument(db, assetId);
+          }
         }
       }
     } else if (input.action === "remove_tags") {
@@ -1163,11 +1216,14 @@ export function batchOperateAssets(
       if (tagIds.length > 0) {
         const stmt = db.raw.prepare("DELETE FROM asset_tags WHERE asset_id = ? AND tag_id = ?");
         for (const assetId of activeAssetIds) {
+          let changed = false;
           for (const tagId of tagIds) {
-            stmt.run(assetId, tagId);
+            if (stmt.run(assetId, tagId).changes > 0) changed = true;
           }
           affectedCount += 1;
-          rebuildAssetSearchDocument(db, assetId);
+          if (changed) {
+            rebuildAssetSearchDocument(db, assetId);
+          }
         }
       }
     } else if (input.action === "link_products") {
@@ -1177,11 +1233,14 @@ export function batchOperateAssets(
           "INSERT OR IGNORE INTO product_assets (product_id, asset_id, created_at) VALUES (?, ?, ?)"
         );
         for (const assetId of activeAssetIds) {
+          let changed = false;
           for (const productId of productIds) {
-            stmt.run(productId, assetId, now);
+            if (stmt.run(productId, assetId, now).changes > 0) changed = true;
           }
           affectedCount += 1;
-          rebuildAssetSearchDocument(db, assetId);
+          if (changed) {
+            rebuildAssetSearchDocument(db, assetId);
+          }
         }
       }
     } else if (input.action === "unlink_products") {
@@ -1189,11 +1248,14 @@ export function batchOperateAssets(
       if (productIds.length > 0) {
         const stmt = db.raw.prepare("DELETE FROM product_assets WHERE product_id = ? AND asset_id = ?");
         for (const assetId of activeAssetIds) {
+          let changed = false;
           for (const productId of productIds) {
-            stmt.run(productId, assetId);
+            if (stmt.run(productId, assetId).changes > 0) changed = true;
           }
           affectedCount += 1;
-          rebuildAssetSearchDocument(db, assetId);
+          if (changed) {
+            rebuildAssetSearchDocument(db, assetId);
+          }
         }
       }
     } else if (input.action === "soft_delete") {

@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
 import { AppError } from "../../src/server/http/errors.js";
+import { batchOperateAssets, updateAsset } from "../../src/server/modules/assets/service.js";
+import { createListing, softDeleteListing, updateListing } from "../../src/server/modules/listings/service.js";
 import { createStore, listStores, updateStore } from "../../src/server/modules/listings/stores.js";
 import type { UpdateProductInput } from "../../src/server/modules/products/service.js";
 import { rebuildAllSearchDocuments, type SearchEntityType } from "../../src/server/modules/search/service.js";
@@ -749,5 +751,286 @@ describe("Listing search index synchronization & app lifecycle", () => {
       listStores(runtime.db, { platform: "amazon", market: "US" }).map((s) => s.id)
     ).toEqual(["st_tie_a", "st_tie_z"]);
     expect(listTags(runtime.db, "scene").some((t) => t.id === parentTag.id)).toBe(true);
+  });
+
+  it("skips FTS rebuilds for non-indexed listing/asset updates and no-op asset batch actions", async () => {
+    const { runtime } = await bootApp();
+    const actor = runtime.db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
+    const csrfHeaders = { "x-assetnest-request": "1" };
+
+    const productRes = await runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/products",
+      headers: csrfHeaders,
+      payload: { spu: "SPU-ASSET-LISTING-SYNC", nameZh: "精简重建测试品" }
+    });
+    expect(productRes.statusCode).toBe(201);
+    const productId = productRes.json<{ id: string }>().id;
+
+    const store = createStore(runtime.db, actor.id, {
+      name: "SyncStore",
+      platform: "shopee",
+      market: "PH",
+      defaultLanguage: "en"
+    });
+    const folderA = createFolder(runtime.db, actor.id, { name: "FolderAlpha" });
+    const folderB = createFolder(runtime.db, actor.id, { name: "FolderBeta" });
+    const tagA = createTag(runtime.db, actor.id, { dimension: "scene", name: "TagAlpha" });
+    const tagB = createTag(runtime.db, actor.id, { dimension: "scene", name: "TagBeta" });
+
+    const listing = createListing(runtime.db, actor.id, {
+      productId,
+      storeId: store.id,
+      displayName: "Initial Listing Name",
+      language: "en"
+    });
+
+    const boundary = "----AssetNestAssetSyncBoundary";
+    const uploadBody = Buffer.from(
+      `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="folderId"\r\n\r\n${folderA.id}\r\n` +
+        `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="file"; filename="item-sync.txt"\r\n` +
+        `Content-Type: text/plain\r\n\r\nasset content\r\n` +
+        `--${boundary}--\r\n`
+    );
+    const uploadRes = await runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/assets/upload",
+      headers: {
+        ...csrfHeaders,
+        "content-type": `multipart/form-data; boundary=${boundary}`
+      },
+      payload: uploadBody
+    });
+    expect(uploadRes.statusCode).toBe(201);
+    const assetId = uploadRes.json<{ items: Array<{ id: string }> }>().items[0]!.id;
+
+    const marker = "2000-01-01T00:00:00.000Z";
+    const markAllDocs = () =>
+      runtime.db.raw.prepare("UPDATE search_documents SET updated_at = ?").run(marker);
+    const getRebuiltTypes = () =>
+      (
+        runtime.db.raw
+          .prepare("SELECT entity_type FROM search_documents WHERE updated_at != ? ORDER BY entity_type")
+          .all(marker) as Array<{ entity_type: string }>
+      ).map((row) => row.entity_type);
+
+    // 1. Listing non-indexed fields -> zero FTS writes
+    markAllDocs();
+    updateListing(runtime.db, actor.id, listing.id, {
+      displayName: " Initial Listing Name ",
+      status: "ready",
+      externalUrl: "https://example.com/item/1"
+    });
+    expect(getRebuiltTypes()).toEqual([]);
+
+    // Listing indexed fields each rebuild listing FTS
+    for (const patch of [
+      { displayName: "Updated Listing Title" },
+      { language: "th" },
+      { externalId: "EXT-98765" },
+      { notes: "SpecialListingNote" }
+    ]) {
+      markAllDocs();
+      updateListing(runtime.db, actor.id, listing.id, patch);
+      expect(getRebuiltTypes()).toEqual(["listing"]);
+    }
+    const listingSearch = await runtime.app.inject({
+      method: "GET",
+      url: "/api/v1/listings?q=SpecialListingNote"
+    });
+    expect(listingSearch.json<{ items: Array<{ id: string }> }>().items.map((i) => i.id)).toEqual([
+      listing.id
+    ]);
+
+    // 2. Asset non-indexed fields (isFavorite, sourceUrl) -> zero FTS writes
+    markAllDocs();
+    updateAsset(runtime.db, actor.id, assetId, {
+      isFavorite: true,
+      sourceUrl: "https://example.com/source"
+    });
+    expect(getRebuiltTypes()).toEqual([]);
+
+    // Asset indexed fields each rebuild asset FTS
+    for (const patch of [
+      { name: "RenamedSyncAsset" },
+      { folderId: folderB.id },
+      { purpose: "detail_image" },
+      { source: "StudioShot" },
+      { notes: "UniqueAssetNote" },
+      { tagIds: [tagA.id] },
+      { productIds: [productId] }
+    ]) {
+      markAllDocs();
+      updateAsset(runtime.db, actor.id, assetId, patch);
+      expect(getRebuiltTypes()).toEqual(["asset"]);
+    }
+
+    // Passing unchanged tagIds/productIds skips FTS rebuild
+    markAllDocs();
+    updateAsset(runtime.db, actor.id, assetId, {
+      tagIds: [tagA.id],
+      productIds: [productId]
+    });
+    expect(getRebuiltTypes()).toEqual([]);
+
+    for (const q of ["RenamedSyncAsset", "FolderBeta", "StudioShot", "UniqueAssetNote", "TagAlpha", "SPU-ASSET-LISTING-SYNC"]) {
+      const res = await runtime.app.inject({ method: "GET", url: `/api/v1/assets?q=${q}` });
+      expect(res.json<{ items: Array<{ id: string }> }>().items.map((i) => i.id)).toEqual([
+        assetId
+      ]);
+    }
+
+    // 3. No-op batch operations keep affectedCount while skipping FTS rebuilds
+    for (const batchInput of [
+      { assetIds: [assetId], action: "move_folder" as const, folderId: folderB.id },
+      { assetIds: [assetId], action: "add_tags" as const, tagIds: [tagA.id] },
+      { assetIds: [assetId], action: "remove_tags" as const, tagIds: [tagB.id] },
+      { assetIds: [assetId], action: "link_products" as const, productIds: [productId] }
+    ]) {
+      markAllDocs();
+      const res = batchOperateAssets(runtime.db, actor.id, batchInput);
+      expect(res.affectedCount).toBe(1);
+      expect(getRebuiltTypes()).toEqual([]);
+    }
+
+    const matchAssetFts = (token: string) =>
+      (
+        runtime.db.raw
+          .prepare("SELECT entity_id FROM search_fts WHERE entity_type = 'asset' AND search_fts MATCH ?")
+          .all(`"${token}"`) as Array<{ entity_id: string }>
+      ).map((row) => row.entity_id);
+
+    // Actual batch changes (move_folder, add_tags, remove_tags, unlink_products, link_products) rebuild asset FTS and update FTS tokens
+    markAllDocs();
+    expect(
+      batchOperateAssets(runtime.db, actor.id, {
+        assetIds: [assetId],
+        action: "move_folder",
+        folderId: folderA.id
+      }).affectedCount
+    ).toBe(1);
+    expect(getRebuiltTypes()).toEqual(["asset"]);
+    expect(matchAssetFts("FolderAlpha")).toEqual([assetId]);
+    expect(matchAssetFts("FolderBeta")).toEqual([]);
+
+    markAllDocs();
+    expect(
+      batchOperateAssets(runtime.db, actor.id, {
+        assetIds: [assetId],
+        action: "add_tags",
+        tagIds: [tagB.id]
+      }).affectedCount
+    ).toBe(1);
+    expect(getRebuiltTypes()).toEqual(["asset"]);
+    expect(matchAssetFts("TagBeta")).toEqual([assetId]);
+
+    markAllDocs();
+    expect(
+      batchOperateAssets(runtime.db, actor.id, {
+        assetIds: [assetId],
+        action: "remove_tags",
+        tagIds: [tagB.id]
+      }).affectedCount
+    ).toBe(1);
+    expect(getRebuiltTypes()).toEqual(["asset"]);
+    expect(matchAssetFts("TagBeta")).toEqual([]);
+
+    markAllDocs();
+    expect(
+      batchOperateAssets(runtime.db, actor.id, {
+        assetIds: [assetId],
+        action: "unlink_products",
+        productIds: [productId]
+      }).affectedCount
+    ).toBe(1);
+    expect(getRebuiltTypes()).toEqual(["asset"]);
+    expect(matchAssetFts("SPU-ASSET-LISTING-SYNC")).toEqual([]);
+
+    // Second unlink is now a no-op -> skips FTS rebuild
+    markAllDocs();
+    expect(
+      batchOperateAssets(runtime.db, actor.id, {
+        assetIds: [assetId],
+        action: "unlink_products",
+        productIds: [productId]
+      }).affectedCount
+    ).toBe(1);
+    expect(getRebuiltTypes()).toEqual([]);
+
+    markAllDocs();
+    expect(
+      batchOperateAssets(runtime.db, actor.id, {
+        assetIds: [assetId],
+        action: "link_products",
+        productIds: [productId]
+      }).affectedCount
+    ).toBe(1);
+    expect(getRebuiltTypes()).toEqual(["asset"]);
+    expect(matchAssetFts("SPU-ASSET-LISTING-SYNC")).toEqual([assetId]);
+
+    // 4. Blank trimmed validation & partial update on legacy blank rows
+    for (const badCall of [
+      () =>
+        createListing(runtime.db, actor.id, {
+          productId,
+          storeId: store.id,
+          displayName: "   "
+        }),
+      () =>
+        createListing(runtime.db, actor.id, {
+          productId,
+          storeId: store.id,
+          displayName: "Valid Name",
+          language: "   "
+        }),
+      () => updateListing(runtime.db, actor.id, listing.id, { displayName: "   " }),
+      () => updateListing(runtime.db, actor.id, listing.id, { language: "   " }),
+      () => updateAsset(runtime.db, actor.id, assetId, { name: "   " })
+    ]) {
+      try {
+        badCall();
+        expect.unreachable("expected blank trimmed input to throw");
+      } catch (err) {
+        expect(err).toBeInstanceOf(AppError);
+        expect(err).toMatchObject({ statusCode: 400, code: "VALIDATION_ERROR" });
+      }
+    }
+
+    // Legacy blank-named/blank-language listing & blank-named asset still allow partial updates on other fields
+    runtime.db.raw
+      .prepare("UPDATE listings SET display_name = '', language = '' WHERE id = ?")
+      .run(listing.id);
+    expect(updateListing(runtime.db, actor.id, listing.id, { status: "published" }).status).toBe(
+      "published"
+    );
+    runtime.db.raw.prepare("UPDATE assets SET name = '' WHERE id = ?").run(assetId);
+    expect(updateAsset(runtime.db, actor.id, assetId, { isFavorite: false }).isFavorite).toBe(false);
+
+    // 5. softDeleteListing removes both search_documents and search_fts, and rejects subsequent update/delete with 404
+    softDeleteListing(runtime.db, actor.id, listing.id);
+    expect(
+      runtime.db.raw
+        .prepare("SELECT 1 FROM search_documents WHERE entity_type = 'listing' AND entity_id = ?")
+        .get(listing.id)
+    ).toBeUndefined();
+    expect(
+      runtime.db.raw
+        .prepare("SELECT 1 FROM search_fts WHERE entity_type = 'listing' AND entity_id = ?")
+        .get(listing.id)
+    ).toBeUndefined();
+    for (const afterDeleteCall of [
+      () => updateListing(runtime.db, actor.id, listing.id, { status: "archived" }),
+      () => softDeleteListing(runtime.db, actor.id, listing.id)
+    ]) {
+      try {
+        afterDeleteCall();
+        expect.unreachable("expected post-delete operation to throw 404");
+      } catch (err) {
+        expect(err).toBeInstanceOf(AppError);
+        expect(err).toMatchObject({ statusCode: 404, code: "NOT_FOUND" });
+      }
+    }
   });
 });
