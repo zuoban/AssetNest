@@ -942,7 +942,7 @@ export function getAssetDetail(db: AppDatabase, assetId: string): AssetDetail {
            FROM product_master_images pmi
            JOIN products p ON p.id = pmi.product_id
            WHERE pmi.asset_version_id IN (${placeholders}) AND pmi.unlocked_at IS NULL
-           ORDER BY pmi.is_primary DESC, pmi.locked_at ASC`
+           ORDER BY pmi.is_primary DESC, pmi.locked_at ASC, pmi.id ASC`
         )
         .all(...versionIds) as Array<{
         master_image_id: string;

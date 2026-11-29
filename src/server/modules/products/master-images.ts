@@ -6,6 +6,7 @@ import type {
 } from "../../../shared/types.js";
 import type { AppDatabase } from "../../db/database.js";
 import { AppError } from "../../http/errors.js";
+import { rebuildAssetSearchDocument } from "../search/service.js";
 import { recordActivity } from "../system/activity.js";
 
 interface MasterImageRow {
@@ -103,7 +104,7 @@ export function listProductMasterImages(
        JOIN files f ON f.id = av.file_id
        JOIN storage_providers sp ON sp.id = f.storage_id
        WHERE ${whereClause}
-       ORDER BY (pmi.unlocked_at IS NOT NULL) ASC, pmi.is_primary DESC, pmi.locked_at DESC`
+       ORDER BY (pmi.unlocked_at IS NOT NULL) ASC, pmi.is_primary DESC, pmi.locked_at DESC, pmi.id DESC`
     )
     .all(productId) as unknown as MasterImageRow[];
 
@@ -123,38 +124,47 @@ export function lockProductMasterImage(
   productId: string,
   input: LockMasterImageInput
 ): ProductMasterImageRecord {
-  const product = ensureProductExists(db, productId);
-  const versionRow = db.raw
-    .prepare(
-      `SELECT av.id, av.asset_id, av.version_no, a.deleted_at
-       FROM asset_versions av
-       JOIN assets a ON a.id = av.asset_id
-       WHERE av.id = ?`
-    )
-    .get(input.assetVersionId) as
-    | { id: string; asset_id: string; version_no: number; deleted_at: string | null }
-    | undefined;
-
-  if (!versionRow || versionRow.deleted_at !== null) {
-    throw new AppError(404, "NOT_FOUND", "指定的素材版本不存在或已移入回收站");
-  }
-
-  const duplicateActive = db.raw
-    .prepare(
-      `SELECT id FROM product_master_images
-       WHERE product_id = ? AND asset_version_id = ? AND unlocked_at IS NULL`
-    )
-    .get(productId, input.assetVersionId) as { id: string } | undefined;
-  if (duplicateActive) {
-    throw new AppError(409, "CONFLICT", "该素材版本已锁定为当前商品的母图");
-  }
-
   const masterId = crypto.randomUUID();
   const now = new Date().toISOString();
   const angle = (input.angle ?? "front").trim() || "front";
   const lockNote = (input.lockNote ?? "").trim();
 
   db.transaction(() => {
+    const product = ensureProductExists(db, productId);
+    const versionRow = db.raw
+      .prepare(
+        `SELECT av.id, av.asset_id, av.version_no, a.asset_type, a.deleted_at
+         FROM asset_versions av
+         JOIN assets a ON a.id = av.asset_id
+         WHERE av.id = ?`
+      )
+      .get(input.assetVersionId) as
+      | {
+          id: string;
+          asset_id: string;
+          version_no: number;
+          asset_type: string;
+          deleted_at: string | null;
+        }
+      | undefined;
+
+    if (!versionRow || versionRow.deleted_at !== null) {
+      throw new AppError(404, "NOT_FOUND", "指定的素材版本不存在或已移入回收站");
+    }
+    if (versionRow.asset_type !== "image") {
+      throw new AppError(400, "VALIDATION_ERROR", "仅图片素材可锁定为商品母图");
+    }
+
+    const duplicateActive = db.raw
+      .prepare(
+        `SELECT id FROM product_master_images
+         WHERE product_id = ? AND asset_version_id = ? AND unlocked_at IS NULL`
+      )
+      .get(productId, input.assetVersionId) as { id: string } | undefined;
+    if (duplicateActive) {
+      throw new AppError(409, "CONFLICT", "该素材版本已锁定为当前商品的母图");
+    }
+
     const activeCountRow = db.raw
       .prepare(
         "SELECT COUNT(*) AS count FROM product_master_images WHERE product_id = ? AND unlocked_at IS NULL"
@@ -178,14 +188,17 @@ export function lockProductMasterImage(
       )
       .run(masterId, productId, input.assetVersionId, angle, shouldBePrimary ? 1 : 0, lockNote, now);
 
-    // Ensure asset is linked to this product and fill cover if empty
-    db.raw
+    // Ensure asset is linked to this product, sync search index on new link, and fill cover if empty
+    const linkResult = db.raw
       .prepare("INSERT OR IGNORE INTO product_assets (product_id, asset_id, created_at) VALUES (?, ?, ?)")
       .run(productId, versionRow.asset_id, now);
+    if (linkResult.changes > 0) {
+      rebuildAssetSearchDocument(db, versionRow.asset_id);
+    }
     if (shouldBePrimary) {
       db.raw
         .prepare(
-          "UPDATE products SET cover_version_id = COALESCE(cover_version_id, ?), updated_at = ? WHERE id = ?"
+          "UPDATE products SET cover_version_id = ?, updated_at = ? WHERE id = ? AND cover_version_id IS NULL"
         )
         .run(input.assetVersionId, now, productId);
     }
@@ -272,65 +285,86 @@ export function unlockProductMasterImage(
   masterId: string,
   input: UnlockMasterImageInput
 ): { unlocked: ProductMasterImageRecord; replacement: ProductMasterImageRecord | null } {
-  const product = ensureProductExists(db, productId);
   const unlockNote = input.unlockNote.trim();
   if (!unlockNote) {
     throw new AppError(400, "VALIDATION_ERROR", "解除或替换母图必须填写原因备注");
-  }
-
-  const existing = db.raw
-    .prepare(
-      `SELECT id, asset_version_id, angle, is_primary, unlocked_at
-       FROM product_master_images
-       WHERE id = ? AND product_id = ?`
-    )
-    .get(masterId, productId) as
-    | {
-        id: string;
-        asset_version_id: string;
-        angle: string;
-        is_primary: number;
-        unlocked_at: string | null;
-      }
-    | undefined;
-
-  if (!existing) {
-    throw new AppError(404, "NOT_FOUND", "母图记录不存在");
-  }
-  if (existing.unlocked_at !== null) {
-    throw new AppError(409, "CONFLICT", "该母图已处于解除锁定状态");
-  }
-
-  let replacementVersion:
-    | { id: string; asset_id: string; version_no: number; deleted_at: string | null }
-    | undefined;
-  if (input.replacementAssetVersionId) {
-    replacementVersion = db.raw
-      .prepare(
-        `SELECT av.id, av.asset_id, av.version_no, a.deleted_at
-         FROM asset_versions av
-         JOIN assets a ON a.id = av.asset_id
-         WHERE av.id = ?`
-      )
-      .get(input.replacementAssetVersionId) as
-      | { id: string; asset_id: string; version_no: number; deleted_at: string | null }
-      | undefined;
-    if (!replacementVersion || replacementVersion.deleted_at !== null) {
-      throw new AppError(404, "NOT_FOUND", "替换用的素材版本不存在或已移入回收站");
-    }
   }
 
   const now = new Date().toISOString();
   let replacementId: string | null = null;
 
   db.transaction(() => {
-    db.raw
+    const product = ensureProductExists(db, productId);
+    const existing = db.raw
+      .prepare(
+        `SELECT id, asset_version_id, angle, is_primary, unlocked_at
+         FROM product_master_images
+         WHERE id = ? AND product_id = ?`
+      )
+      .get(masterId, productId) as
+      | {
+          id: string;
+          asset_version_id: string;
+          angle: string;
+          is_primary: number;
+          unlocked_at: string | null;
+        }
+      | undefined;
+
+    if (!existing) {
+      throw new AppError(404, "NOT_FOUND", "母图记录不存在");
+    }
+    if (existing.unlocked_at !== null) {
+      throw new AppError(409, "CONFLICT", "该母图已处于解除锁定状态");
+    }
+
+    let replacementVersion:
+      | {
+          id: string;
+          asset_id: string;
+          version_no: number;
+          asset_type: string;
+          deleted_at: string | null;
+        }
+      | undefined;
+    if (input.replacementAssetVersionId) {
+      if (input.replacementAssetVersionId === existing.asset_version_id) {
+        throw new AppError(400, "VALIDATION_ERROR", "替换的目标版本不能与当前母图版本相同");
+      }
+      replacementVersion = db.raw
+        .prepare(
+          `SELECT av.id, av.asset_id, av.version_no, a.asset_type, a.deleted_at
+           FROM asset_versions av
+           JOIN assets a ON a.id = av.asset_id
+           WHERE av.id = ?`
+        )
+        .get(input.replacementAssetVersionId) as
+        | {
+            id: string;
+            asset_id: string;
+            version_no: number;
+            asset_type: string;
+            deleted_at: string | null;
+          }
+        | undefined;
+      if (!replacementVersion || replacementVersion.deleted_at !== null) {
+        throw new AppError(404, "NOT_FOUND", "替换用的素材版本不存在或已移入回收站");
+      }
+      if (replacementVersion.asset_type !== "image") {
+        throw new AppError(400, "VALIDATION_ERROR", "仅图片素材可作为替换母图");
+      }
+    }
+
+    const unlockRes = db.raw
       .prepare(
         `UPDATE product_master_images
          SET unlocked_at = ?, unlock_note = ?, is_primary = 0
-         WHERE id = ?`
+         WHERE id = ? AND unlocked_at IS NULL`
       )
       .run(now, unlockNote, masterId);
+    if (unlockRes.changes === 0) {
+      throw new AppError(409, "CONFLICT", "该母图已处于解除锁定状态");
+    }
 
     if (replacementVersion) {
       const dup = db.raw
@@ -371,15 +405,18 @@ export function unlockProductMasterImage(
           now
         );
 
-      db.raw
+      const linkResult = db.raw
         .prepare("INSERT OR IGNORE INTO product_assets (product_id, asset_id, created_at) VALUES (?, ?, ?)")
         .run(productId, replacementVersion.asset_id, now);
+      if (linkResult.changes > 0) {
+        rebuildAssetSearchDocument(db, replacementVersion.asset_id);
+      }
     } else if (existing.is_primary === 1) {
       const nextPrimary = db.raw
         .prepare(
           `SELECT id FROM product_master_images
            WHERE product_id = ? AND unlocked_at IS NULL
-           ORDER BY locked_at ASC LIMIT 1`
+           ORDER BY locked_at ASC, id ASC LIMIT 1`
         )
         .get(productId) as { id: string } | undefined;
       if (nextPrimary) {
