@@ -1,0 +1,565 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { loadConfig } from "../../src/server/config/loader.js";
+import { openDatabase, type AppDatabase } from "../../src/server/db/database.js";
+import { runMigrations } from "../../src/server/db/migrator.js";
+import { createApp, type AppRuntime } from "../../src/server/http/app.js";
+import { AppError } from "../../src/server/http/errors.js";
+import {
+  canonicalizeSkuAttributes,
+  createProduct,
+  createSku,
+  softDeleteProduct,
+  updateProduct,
+  updateSku
+} from "../../src/server/modules/products/service.js";
+import { searchEntityIds } from "../../src/server/modules/search/service.js";
+
+const tempDirs: string[] = [];
+const dbs: AppDatabase[] = [];
+const runtimes: AppRuntime[] = [];
+
+function expectAppError(
+  fn: () => unknown,
+  statusCode: number,
+  code: string,
+  messageMatch?: RegExp | string
+): void {
+  let caught: unknown;
+  try {
+    fn();
+  } catch (err) {
+    caught = err;
+  }
+  expect(caught).toBeInstanceOf(AppError);
+  expect((caught as AppError).statusCode).toBe(statusCode);
+  expect((caught as AppError).code).toBe(code);
+  if (messageMatch !== undefined) {
+    if (typeof messageMatch === "string") {
+      expect((caught as AppError).message).toContain(messageMatch);
+    } else {
+      expect((caught as AppError).message).toMatch(messageMatch);
+    }
+  }
+}
+
+function createTestEnv(): { db: AppDatabase; actorUserId: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "assetnest-product-sku-"));
+  tempDirs.push(dir);
+  const db = openDatabase({ dbPath: path.join(dir, "test.db") });
+  runMigrations(db);
+  dbs.push(db);
+
+  const now = new Date().toISOString();
+  const actorUserId = "usr_sku_tester";
+  db.raw
+    .prepare(
+      `INSERT INTO users (id, username, display_name, password_hash, role, created_at, updated_at)
+       VALUES (?, 'sku_tester', 'SKU Tester', 'hash', 'admin', ?, ?)`
+    )
+    .run(actorUserId, now, now);
+
+  db.raw
+    .prepare(
+      `INSERT OR IGNORE INTO storage_providers (id, name, type, config_ref, enabled, status, created_at, updated_at)
+       VALUES ('local', 'Local Storage', 'local', 'local', 1, 'healthy', ?, ?)`
+    )
+    .run(now, now);
+
+  return { db, actorUserId };
+}
+
+function seedImageAsset(db: AppDatabase, name: string): { assetId: string; versionId: string } {
+  const now = new Date().toISOString();
+  const fileId = crypto.randomUUID();
+  const assetId = crypto.randomUUID();
+  const versionId = crypto.randomUUID();
+  const sha = crypto.createHash("sha256").update(`${name}-${fileId}`).digest("hex");
+
+  db.raw
+    .prepare(
+      `INSERT INTO files (id, storage_id, object_key, sha256, size_bytes, mime_type, ext, width, height, state, created_at, updated_at)
+       VALUES (?, 'local', ?, ?, 1024, 'image/png', 'png', 800, 800, 'ready', ?, ?)`
+    )
+    .run(fileId, `objects/${sha}.png`, sha, now, now);
+
+  db.raw
+    .prepare(
+      `INSERT INTO assets (id, name, original_filename, asset_type, purpose, created_at, updated_at)
+       VALUES (?, ?, ?, 'image', 'other', ?, ?)`
+    )
+    .run(assetId, name, `${name}.png`, now, now);
+
+  db.raw
+    .prepare(
+      `INSERT INTO asset_versions (id, asset_id, file_id, version_no, original_filename, thumb_status, created_at)
+       VALUES (?, ?, ?, 1, ?, 'ready', ?)`
+    )
+    .run(versionId, assetId, fileId, `${name}.png`, now);
+
+  db.raw
+    .prepare("UPDATE assets SET current_version_id = ? WHERE id = ?")
+    .run(versionId, assetId);
+
+  return { assetId, versionId };
+}
+
+function getProductSearchDocUpdatedAt(db: AppDatabase, productId: string): string | undefined {
+  const row = db.raw
+    .prepare(
+      "SELECT updated_at FROM search_documents WHERE entity_type = 'product' AND entity_id = ?"
+    )
+    .get(productId) as { updated_at: string } | undefined;
+  return row?.updated_at;
+}
+
+function matchProductFtsIds(db: AppDatabase, token: string): string[] {
+  const rows = db.raw
+    .prepare(
+      `SELECT entity_id
+       FROM search_fts
+       WHERE entity_type = 'product' AND search_fts MATCH ?`
+    )
+    .all(`"${token.replace(/"/g, "\"\"")}"`) as Array<{ entity_id: string }>;
+  return rows.map((row) => row.entity_id);
+}
+
+afterEach(async () => {
+  while (runtimes.length > 0) {
+    await runtimes.pop()!.close();
+  }
+  while (dbs.length > 0) {
+    dbs.pop()!.close();
+  }
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("canonicalizeSkuAttributes", () => {
+  it("rejects case-insensitive and whitespace-trimmed duplicate attribute keys", () => {
+    expectAppError(
+      () => canonicalizeSkuAttributes({ Color: "Red", color: "Blue" }),
+      400,
+      "VALIDATION_ERROR",
+      "存在重复定义"
+    );
+    expectAppError(
+      () => canonicalizeSkuAttributes({ " size ": "M", size: "L" }),
+      400,
+      "VALIDATION_ERROR",
+      "存在重复定义"
+    );
+  });
+
+  it("preserves legacy English collation ordering, Unicode equivalence policy, and own __proto__ keys", () => {
+    const a = canonicalizeSkuAttributes({ Size: "M", Color: "  ", color: " Red " });
+    const b = canonicalizeSkuAttributes({ color: "Red", Size: "M" });
+    expect(a.normalized).toEqual({ color: "Red", Size: "M" });
+    expect(a.canonical).toBe(JSON.stringify([["color", "red"], ["size", "m"]]));
+    expect(a.canonical).toBe(b.canonical);
+
+    // Matches legacy en-collation canonical format for non-ASCII keys (é sorts before size)
+    const legacyAccented = canonicalizeSkuAttributes({ Size: "M", "\u00e9": "Red" });
+    expect(legacyAccented.canonical).toBe(JSON.stringify([["\u00e9", "red"], ["size", "m"]]));
+
+    // Distinct NFC vs NFD forms remain distinct, and canonical order is order-independent despite localeCompare === 0
+    const nfcFirst = canonicalizeSkuAttributes({ "\u00e9": "NFC", "e\u0301": "NFD" });
+    const nfdFirst = canonicalizeSkuAttributes({ "e\u0301": "NFD", "\u00e9": "NFC" });
+    expect(Object.keys(nfcFirst.normalized)).toHaveLength(2);
+    expect(nfcFirst.canonical).toBe(nfdFirst.canonical);
+
+    // Keys trimming to __proto__ are rejected consistently at service & HTTP boundaries
+    expectAppError(
+      () => canonicalizeSkuAttributes(Object.fromEntries([["__proto__", "custom"]])),
+      400,
+      "VALIDATION_ERROR",
+      "__proto__"
+    );
+    expectAppError(
+      () => canonicalizeSkuAttributes({ " __proto__ ": "custom" }),
+      400,
+      "VALIDATION_ERROR",
+      "__proto__"
+    );
+  });
+});
+
+describe("product and SKU service hardening", () => {
+  it("validates blank fields and blank coverVersionId on product create/update", () => {
+    const { db, actorUserId } = createTestEnv();
+    const img = seedImageAsset(db, "cover-1");
+
+    expectAppError(
+      () => createProduct(db, actorUserId, { spu: "   ", nameZh: "测试商品" }),
+      400,
+      "VALIDATION_ERROR",
+      "SPU 不能为空"
+    );
+    expectAppError(
+      () => createProduct(db, actorUserId, { spu: "SPU-001", nameZh: "   " }),
+      400,
+      "VALIDATION_ERROR",
+      "商品中文名不能为空"
+    );
+
+    const product = createProduct(db, actorUserId, { spu: "SPU-001", nameZh: "测试商品" });
+
+    expectAppError(
+      () => updateProduct(db, actorUserId, product.id, { spu: "   " }),
+      400,
+      "VALIDATION_ERROR",
+      "SPU 不能为空"
+    );
+    expectAppError(
+      () => updateProduct(db, actorUserId, product.id, { nameZh: "   " }),
+      400,
+      "VALIDATION_ERROR",
+      "商品中文名不能为空"
+    );
+    expectAppError(
+      () => updateProduct(db, actorUserId, product.id, { coverVersionId: "" }),
+      400,
+      "VALIDATION_ERROR",
+      "封面素材版本 ID 不能为空"
+    );
+    expectAppError(
+      () => updateProduct(db, actorUserId, product.id, { coverVersionId: "   " }),
+      400,
+      "VALIDATION_ERROR",
+      "封面素材版本 ID 不能为空"
+    );
+
+    const withCover = updateProduct(db, actorUserId, product.id, {
+      coverVersionId: ` ${img.versionId} `
+    });
+    expect(withCover.coverVersionId).toBe(img.versionId);
+
+    const cleared = updateProduct(db, actorUserId, product.id, { coverVersionId: null });
+    expect(cleared.coverVersionId).toBeNull();
+
+    // Soft-deleted product returns 404 before field-level 400
+    softDeleteProduct(db, actorUserId, product.id);
+    expectAppError(
+      () => updateProduct(db, actorUserId, product.id, { spu: "   " }),
+      404,
+      "NOT_FOUND",
+      "回收站"
+    );
+  });
+
+  it("validates SKU fields, distinguishes 400 duplicate keys containing UNIQUE from 409 conflicts, and syncs FTS cleanly", () => {
+    const { db, actorUserId } = createTestEnv();
+    const product = createProduct(db, actorUserId, { spu: "SPU-SKU-1", nameZh: "SKU测试商品" });
+    const otherProduct = createProduct(db, actorUserId, { spu: "SPU-SKU-2", nameZh: "其他商品" });
+    const img = seedImageAsset(db, "sku-cover");
+
+    expectAppError(
+      () =>
+        createSku(db, actorUserId, product.id, {
+          code: "   ",
+          name: "Black",
+          attributes: { color: "Black" }
+        }),
+      400,
+      "VALIDATION_ERROR",
+      "SKU 编码不能为空"
+    );
+    expectAppError(
+      () =>
+        createSku(db, actorUserId, product.id, {
+          code: "SKU-1",
+          name: "   ",
+          attributes: { color: "Black" }
+        }),
+      400,
+      "VALIDATION_ERROR",
+      "SKU 名称不能为空"
+    );
+    expectAppError(
+      () =>
+        createSku(db, actorUserId, product.id, {
+          code: "SKU-1",
+          name: "Black",
+          attributes: { color: "Black" },
+          primaryAssetVersionId: ""
+        }),
+      400,
+      "VALIDATION_ERROR",
+      "SKU 主图素材版本 ID 不能为空"
+    );
+    // Duplicate key literally named "UNIQUE" must still return 400 (never misclassified as 409)
+    expectAppError(
+      () =>
+        createSku(db, actorUserId, product.id, {
+          code: "SKU-1",
+          name: "Black",
+          attributes: { unique: "A", UNIQUE: "B" }
+        }),
+      400,
+      "VALIDATION_ERROR",
+      "存在重复定义"
+    );
+
+    const sku = createSku(db, actorUserId, product.id, {
+      code: "SKUCODEOLD",
+      name: "SkuNameOld",
+      attributes: { Color: "ObsidianOld", "\u00e9": "Accent" },
+      primaryAssetVersionId: ` ${img.versionId} `
+    });
+    expect(sku.primaryAssetVersionId).toBe(img.versionId);
+
+    // Genuine SQLite uniqueness conflicts return 409
+    expectAppError(
+      () =>
+        createSku(db, actorUserId, product.id, {
+          code: "SKUCODEOLD",
+          name: "DupCode",
+          attributes: { Color: "Different" }
+        }),
+      409,
+      "CONFLICT",
+      "全局已存在"
+    );
+    expectAppError(
+      () =>
+        createSku(db, actorUserId, product.id, {
+          code: "SKU-NEW-CODE",
+          name: "DupAttrs",
+          attributes: { color: "obsidianold", "\u00e9": "accent" }
+        }),
+      409,
+      "CONFLICT",
+      "相同规格组合"
+    );
+
+    // Update non-indexed SKU fields only -> product search doc is not rebuilt
+    const sentinel = "2000-01-01T00:00:00.000Z";
+    db.raw
+      .prepare(
+        "UPDATE search_documents SET updated_at = ? WHERE entity_type = 'product' AND entity_id = ?"
+      )
+      .run(sentinel, product.id);
+
+    const updatedNonIndexed = updateSku(db, actorUserId, product.id, sku.id, {
+      status: "inactive",
+      primaryAssetVersionId: null,
+      extraSpecs: [{ specKey: "重量", specValue: "300", unit: "g" }]
+    });
+    expect(updatedNonIndexed.status).toBe("inactive");
+    expect(updatedNonIndexed.primaryAssetVersionId).toBeNull();
+    expect(getProductSearchDocUpdatedAt(db, product.id)).toBe(sentinel);
+
+    // Blank/invalid fields on update (including UNIQUE duplicate key) -> 400
+    expectAppError(
+      () => updateSku(db, actorUserId, product.id, sku.id, { primaryAssetVersionId: "" }),
+      400,
+      "VALIDATION_ERROR",
+      "SKU 主图素材版本 ID 不能为空"
+    );
+    expectAppError(
+      () => updateSku(db, actorUserId, product.id, sku.id, { code: "   " }),
+      400,
+      "VALIDATION_ERROR",
+      "SKU 编码不能为空"
+    );
+    expectAppError(
+      () => updateSku(db, actorUserId, product.id, sku.id, { name: "   " }),
+      400,
+      "VALIDATION_ERROR",
+      "SKU 名称不能为空"
+    );
+    expectAppError(
+      () =>
+        updateSku(db, actorUserId, product.id, sku.id, {
+          attributes: { unique: "A", UNIQUE: "B" }
+        }),
+      400,
+      "VALIDATION_ERROR",
+      "存在重复定义"
+    );
+
+    // Direct search_fts MATCH verification for code, name, and attributes updates (old terms cleared)
+    updateSku(db, actorUserId, product.id, sku.id, { code: "SKUCODENEW" });
+    expect(matchProductFtsIds(db, "SKUCODENEW")).toContain(product.id);
+    expect(matchProductFtsIds(db, "SKUCODEOLD")).not.toContain(product.id);
+
+    updateSku(db, actorUserId, product.id, sku.id, { name: "SkuNameNew" });
+    expect(matchProductFtsIds(db, "SkuNameNew")).toContain(product.id);
+    expect(matchProductFtsIds(db, "SkuNameOld")).not.toContain(product.id);
+
+    updateSku(db, actorUserId, product.id, sku.id, {
+      attributes: { Color: "EmeraldUniqueToken" }
+    });
+    expect(matchProductFtsIds(db, "EmeraldUniqueToken")).toContain(product.id);
+    expect(matchProductFtsIds(db, "ObsidianOld")).not.toContain(product.id);
+
+    // Wrong-product or missing SKU returns 404 before field-level 400
+    expectAppError(
+      () => updateSku(db, actorUserId, otherProduct.id, sku.id, { code: "   " }),
+      404,
+      "NOT_FOUND",
+      "SKU 不存在"
+    );
+    expectAppError(
+      () => updateSku(db, actorUserId, product.id, "missing-sku-id", { code: "   " }),
+      404,
+      "NOT_FOUND",
+      "SKU 不存在"
+    );
+
+    // Soft-deleted product returns 404 before field-level 400
+    softDeleteProduct(db, actorUserId, product.id);
+    expectAppError(
+      () =>
+        createSku(db, actorUserId, product.id, {
+          code: "   ",
+          name: "   ",
+          attributes: {}
+        }),
+      404,
+      "NOT_FOUND",
+      "不存在或已删除"
+    );
+    expectAppError(
+      () => updateSku(db, actorUserId, product.id, sku.id, { code: "   " }),
+      404,
+      "NOT_FOUND",
+      "不存在或已删除"
+    );
+  });
+
+  it("rejects whitespace-colliding SKU attribute keys over HTTP instead of silently overwriting", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "assetnest-sku-http-"));
+    tempDirs.push(dir);
+    const config = loadConfig({
+      cwd: dir,
+      env: { ASSETNEST_DATA_DIR: path.join(dir, "data"), ASSETNEST_ACCESS_CODE: "test-access-code" }
+    });
+    const runtime = await createApp({
+      config,
+      acquireInstanceLock: false,
+      logger: false
+    });
+    await runtime.worker.stop();
+    runtimes.push(runtime);
+
+    const loginRes = await runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      headers: { "x-assetnest-request": "1" },
+      payload: { accessCode: "test-access-code" }
+    });
+    expect(loginRes.statusCode).toBe(200);
+    const setCookieHeader = loginRes.headers["set-cookie"];
+    const cookieList = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader ?? ""];
+    const cookiePair = cookieList.map((entry) => entry.split(";")[0]).filter(Boolean).join("; ");
+    const headers = {
+      cookie: cookiePair,
+      "x-assetnest-request": "1"
+    };
+
+    const prodRes = await runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/products",
+      headers,
+      payload: { spu: "SPU-HTTP-SKU", nameZh: "HTTP SKU 商品" }
+    });
+    expect(prodRes.statusCode).toBe(201);
+    const productId = prodRes.json().id as string;
+
+    // Creating SKU with whitespace-colliding keys must fail with 400 instead of silently dropping "M"
+    const badCreateRes = await runtime.app.inject({
+      method: "POST",
+      url: `/api/v1/products/${productId}/skus`,
+      headers,
+      payload: {
+        code: "SKU-HTTP-1",
+        name: "Colliding",
+        attributes: { " size ": "M", size: "L" }
+      }
+    });
+    expect(badCreateRes.statusCode).toBe(400);
+    expect(badCreateRes.json().error.code).toBe("VALIDATION_ERROR");
+
+    // Valid SKU create, then PATCH with whitespace-colliding keys must also fail with 400
+    const goodCreateRes = await runtime.app.inject({
+      method: "POST",
+      url: `/api/v1/products/${productId}/skus`,
+      headers,
+      payload: {
+        code: "SKU-HTTP-1",
+        name: "Valid",
+        attributes: { " size ": "M" }
+      }
+    });
+    expect(goodCreateRes.statusCode).toBe(201);
+    const skuId = goodCreateRes.json().id as string;
+    expect(goodCreateRes.json().attributes).toEqual({ size: "M" });
+
+    const badPatchRes = await runtime.app.inject({
+      method: "PATCH",
+      url: `/api/v1/products/${productId}/skus/${skuId}`,
+      headers,
+      payload: {
+        attributes: { " size ": "M", size: "L" }
+      }
+    });
+    expect(badPatchRes.statusCode).toBe(400);
+    expect(badPatchRes.json().error.code).toBe("VALIDATION_ERROR");
+
+    // Padded __proto__ key is rejected with 400 at the HTTP boundary
+    const badProtoRes = await runtime.app.inject({
+      method: "POST",
+      url: `/api/v1/products/${productId}/skus`,
+      headers,
+      payload: {
+        code: "SKU-HTTP-PROTO",
+        name: "Proto",
+        attributes: { " __proto__ ": "x" }
+      }
+    });
+    expect(badProtoRes.statusCode).toBe(400);
+    expect(badProtoRes.json().error.code).toBe("VALIDATION_ERROR");
+  });
+
+  it("rolls back softDeleteProduct atomically when activity logging fails", () => {
+    const { db, actorUserId } = createTestEnv();
+    const product = createProduct(db, actorUserId, {
+      spu: "SPU-DEL-ATOMIC",
+      nameZh: "原子删除测试"
+    });
+    createSku(db, actorUserId, product.id, {
+      code: "SKU-DEL-1",
+      name: "Default",
+      attributes: { size: "M" }
+    });
+
+    db.raw.exec(`
+      CREATE TEMP TRIGGER fail_product_soft_delete
+      BEFORE INSERT ON activity_events
+      WHEN NEW.action = 'product.soft_delete'
+      BEGIN
+        SELECT RAISE(ABORT, 'forced_soft_delete_failure');
+      END;
+    `);
+    expect(() => softDeleteProduct(db, actorUserId, product.id)).toThrow(
+      /forced_soft_delete_failure/
+    );
+    db.raw.exec("DROP TRIGGER temp.fail_product_soft_delete;");
+
+    const row = db.raw
+      .prepare("SELECT deleted_at FROM products WHERE id = ?")
+      .get(product.id) as { deleted_at: string | null };
+    expect(row.deleted_at).toBeNull();
+    expect(searchEntityIds(db, "product", "SPU-DEL-ATOMIC")).toContain(product.id);
+
+    const deleted = softDeleteProduct(db, actorUserId, product.id);
+    expect(deleted.impact.skuCount).toBe(1);
+    expect(deleted.impact.warning).toContain("1 个 SKU");
+    expect(searchEntityIds(db, "product", "SPU-DEL-ATOMIC")).not.toContain(product.id);
+  });
+});

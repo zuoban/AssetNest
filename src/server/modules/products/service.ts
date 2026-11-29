@@ -124,17 +124,36 @@ export function canonicalizeSkuAttributes(attributes: Record<string, string>): {
   normalized: Record<string, string>;
   canonical: string;
 } {
-  const entries = Object.entries(attributes)
-    .map(([key, value]) => [key.trim(), value.trim()] as const)
-    .filter(([key, value]) => key.length > 0 && value.length > 0)
-    .sort(([leftKey], [rightKey]) => leftKey.localeCompare(rightKey, "en"));
-
-  const normalized: Record<string, string> = {};
-  for (const [key, value] of entries) {
-    normalized[key] = value;
+  const seenLowerKeys = new Set<string>();
+  const entries: Array<readonly [string, string, string]> = [];
+  for (const [rawKey, rawValue] of Object.entries(attributes)) {
+    const key = rawKey.trim();
+    const value = rawValue.trim();
+    if (!key || !value) {
+      continue;
+    }
+    const lowerKey = key.toLowerCase();
+    if (lowerKey === "__proto__") {
+      throw new AppError(400, "VALIDATION_ERROR", '规格属性名不能为 "__proto__"');
+    }
+    if (seenLowerKeys.has(lowerKey)) {
+      throw new AppError(400, "VALIDATION_ERROR", `规格属性 "${key}" 存在重复定义`);
+    }
+    seenLowerKeys.add(lowerKey);
+    entries.push([key, value, lowerKey] as const);
   }
+
+  entries.sort(([leftKey, , leftLower], [rightKey, , rightLower]) => {
+    const cmp = leftKey.localeCompare(rightKey, "en");
+    if (cmp !== 0) {
+      return cmp;
+    }
+    return leftLower < rightLower ? -1 : leftLower > rightLower ? 1 : 0;
+  });
+
+  const normalized = Object.fromEntries(entries.map(([key, value]) => [key, value]));
   const canonical = JSON.stringify(
-    entries.map(([key, value]) => [key.toLowerCase(), value.toLowerCase()])
+    entries.map(([, value, lowerKey]) => [lowerKey, value.toLowerCase()])
   );
   return { normalized, canonical };
 }
@@ -188,7 +207,10 @@ function mapSkuRow(row: SkuRow): SkuRecord {
 }
 
 function isUniqueConstraintError(err: unknown): boolean {
-  return err instanceof Error && err.message.toUpperCase().includes("UNIQUE");
+  if (err instanceof AppError || !(err instanceof Error)) {
+    return false;
+  }
+  return /UNIQUE constraint failed/i.test(err.message);
 }
 
 export function listProducts(
@@ -320,11 +342,20 @@ export function createProduct(
   actorUserId: string,
   input: CreateProductInput
 ): ProductDetail {
+  const spu = input.spu.trim();
+  const nameZh = input.nameZh.trim();
+  if (!spu) {
+    throw new AppError(400, "VALIDATION_ERROR", "SPU 不能为空");
+  }
+  if (!nameZh) {
+    throw new AppError(400, "VALIDATION_ERROR", "商品中文名不能为空");
+  }
+
   const productId = crypto.randomUUID();
   const now = new Date().toISOString();
 
   try {
-    db.transaction(() => {
+    return db.transaction(() => {
       db.raw
         .prepare(
           `INSERT INTO products (
@@ -336,8 +367,8 @@ export function createProduct(
         )
         .run(
           productId,
-          input.spu.trim(),
-          input.nameZh.trim(),
+          spu,
+          nameZh,
           (input.nameEn ?? "").trim(),
           (input.category ?? "").trim(),
           (input.brandModel ?? "").trim(),
@@ -377,17 +408,17 @@ export function createProduct(
         action: "product.create",
         objectType: "product",
         objectId: productId,
-        details: { spu: input.spu.trim(), nameZh: input.nameZh.trim() }
+        details: { spu, nameZh }
       });
+
+      return getProductDetail(db, productId);
     });
   } catch (err) {
     if (isUniqueConstraintError(err)) {
-      throw new AppError(409, "CONFLICT", `SPU "${input.spu.trim()}" 已存在`);
+      throw new AppError(409, "CONFLICT", `SPU "${spu}" 已存在`);
     }
     throw err;
   }
-
-  return getProductDetail(db, productId);
 }
 
 function ensureActiveAssetVersionExists(
@@ -418,7 +449,7 @@ export function updateProduct(
 ): ProductDetail {
   const now = new Date().toISOString();
   try {
-    db.transaction(() => {
+    return db.transaction(() => {
       const existing = db.raw
         .prepare(
           `SELECT spu, name_zh, name_en, category, brand_model, supplier_name, notes
@@ -433,14 +464,33 @@ export function updateProduct(
         throw new AppError(404, "NOT_FOUND", "商品不存在或已进入回收站");
       }
 
-      if (input.coverVersionId) {
-        ensureActiveAssetVersionExists(
-          db,
-          input.coverVersionId,
-          400,
-          "VALIDATION_ERROR",
-          "指定的封面素材版本不存在或已移入回收站"
-        );
+      const nextSpu = input.spu !== undefined ? input.spu.trim() : undefined;
+      if (nextSpu !== undefined && !nextSpu) {
+        throw new AppError(400, "VALIDATION_ERROR", "SPU 不能为空");
+      }
+      const nextNameZh = input.nameZh !== undefined ? input.nameZh.trim() : undefined;
+      if (nextNameZh !== undefined && !nextNameZh) {
+        throw new AppError(400, "VALIDATION_ERROR", "商品中文名不能为空");
+      }
+
+      let nextCoverVersionId: string | null | undefined;
+      if (input.coverVersionId !== undefined) {
+        if (input.coverVersionId === null) {
+          nextCoverVersionId = null;
+        } else {
+          const trimmedCoverId = input.coverVersionId.trim();
+          if (!trimmedCoverId) {
+            throw new AppError(400, "VALIDATION_ERROR", "封面素材版本 ID 不能为空");
+          }
+          ensureActiveAssetVersionExists(
+            db,
+            trimmedCoverId,
+            400,
+            "VALIDATION_ERROR",
+            "指定的封面素材版本不存在或已移入回收站"
+          );
+          nextCoverVersionId = trimmedCoverId;
+        }
       }
 
       const sets: string[] = ["updated_at = ?"];
@@ -456,8 +506,8 @@ export function updateProduct(
 
       // Each group lists the fields shared with an additional search document type.
       const listingSearchFields = [
-        ["spu", input.spu?.trim()],
-        ["name_zh", input.nameZh?.trim()],
+        ["spu", nextSpu],
+        ["name_zh", nextNameZh],
         ["name_en", input.nameEn?.trim()]
       ] as const;
       const assetSearchFields = [
@@ -486,9 +536,9 @@ export function updateProduct(
         sets.push("supplier_url = ?");
         params.push(input.supplierUrl.trim());
       }
-      if (input.coverVersionId !== undefined) {
+      if (nextCoverVersionId !== undefined) {
         sets.push("cover_version_id = ?");
-        params.push(input.coverVersionId);
+        params.push(nextCoverVersionId);
       }
       if (input.status !== undefined) {
         sets.push("status = ?");
@@ -500,7 +550,7 @@ export function updateProduct(
       }
 
       db.raw
-        .prepare(`UPDATE products SET ${sets.join(", ")} WHERE id = ?`)
+        .prepare(`UPDATE products SET ${sets.join(", ")} WHERE id = ? AND deleted_at IS NULL`)
         .run(...params, productId);
 
       if (input.specs !== undefined) {
@@ -540,6 +590,8 @@ export function updateProduct(
         objectId: productId,
         details: { updatedFields: Object.keys(input) }
       });
+
+      return getProductDetail(db, productId);
     });
   } catch (err) {
     if (isUniqueConstraintError(err)) {
@@ -547,8 +599,6 @@ export function updateProduct(
     }
     throw err;
   }
-
-  return getProductDetail(db, productId);
 }
 
 export function softDeleteProduct(
@@ -566,63 +616,64 @@ export function softDeleteProduct(
     warning: string | null;
   };
 } {
-  const existing = db.raw
-    .prepare("SELECT id, spu, name_zh FROM products WHERE id = ? AND deleted_at IS NULL")
-    .get(productId) as { id: string; spu: string; name_zh: string } | undefined;
-
-  if (!existing) {
-    throw new AppError(404, "NOT_FOUND", "商品不存在或已在回收站中");
-  }
-
-  const skuCount = (
-    db.raw.prepare("SELECT COUNT(*) AS count FROM skus WHERE product_id = ?").get(productId) as {
-      count: number;
-    }
-  ).count;
-  const linkedAssetCount = (
-    db.raw
-      .prepare(
-        `SELECT COUNT(*) AS count
-         FROM product_assets pa
-         JOIN assets a ON a.id = pa.asset_id
-         WHERE pa.product_id = ? AND a.deleted_at IS NULL`
-      )
-      .get(productId) as { count: number }
-  ).count;
-
-  const hasListingsTable = Boolean(
-    db.raw
-      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'listings'")
-      .get()
-  );
-  const listingCount = hasListingsTable
-    ? (
-        db.raw
-          .prepare("SELECT COUNT(*) AS count FROM listings WHERE product_id = ? AND deleted_at IS NULL")
-          .get(productId) as { count: number }
-      ).count
-    : 0;
-  const hasMasterTable = Boolean(
-    db.raw
-      .prepare(
-        "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'product_master_images'"
-      )
-      .get()
-  );
-  const masterImageCount = hasMasterTable
-    ? (
-        db.raw
-          .prepare(
-            "SELECT COUNT(*) AS count FROM product_master_images WHERE product_id = ? AND unlocked_at IS NULL"
-          )
-          .get(productId) as { count: number }
-      ).count
-    : 0;
-
   const deletedAt = new Date().toISOString();
-  db.transaction(() => {
+
+  return db.transaction(() => {
+    const existing = db.raw
+      .prepare("SELECT id, spu, name_zh FROM products WHERE id = ? AND deleted_at IS NULL")
+      .get(productId) as { id: string; spu: string; name_zh: string } | undefined;
+
+    if (!existing) {
+      throw new AppError(404, "NOT_FOUND", "商品不存在或已在回收站中");
+    }
+
+    const skuCount = (
+      db.raw.prepare("SELECT COUNT(*) AS count FROM skus WHERE product_id = ?").get(productId) as {
+        count: number;
+      }
+    ).count;
+    const linkedAssetCount = (
+      db.raw
+        .prepare(
+          `SELECT COUNT(*) AS count
+           FROM product_assets pa
+           JOIN assets a ON a.id = pa.asset_id
+           WHERE pa.product_id = ? AND a.deleted_at IS NULL`
+        )
+        .get(productId) as { count: number }
+    ).count;
+
+    const hasListingsTable = Boolean(
+      db.raw
+        .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'listings'")
+        .get()
+    );
+    const listingCount = hasListingsTable
+      ? (
+          db.raw
+            .prepare("SELECT COUNT(*) AS count FROM listings WHERE product_id = ? AND deleted_at IS NULL")
+            .get(productId) as { count: number }
+        ).count
+      : 0;
+    const hasMasterTable = Boolean(
+      db.raw
+        .prepare(
+          "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'product_master_images'"
+        )
+        .get()
+    );
+    const masterImageCount = hasMasterTable
+      ? (
+          db.raw
+            .prepare(
+              "SELECT COUNT(*) AS count FROM product_master_images WHERE product_id = ? AND unlocked_at IS NULL"
+            )
+            .get(productId) as { count: number }
+        ).count
+      : 0;
+
     db.raw
-      .prepare("UPDATE products SET deleted_at = ?, updated_at = ? WHERE id = ?")
+      .prepare("UPDATE products SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL")
       .run(deletedAt, deletedAt, productId);
     rebuildProductSearchDocument(db, productId);
     rebuildProductLinkedAssetSearchDocuments(db, productId);
@@ -633,24 +684,24 @@ export function softDeleteProduct(
       objectId: productId,
       details: { spu: existing.spu, skuCount, linkedAssetCount, listingCount, masterImageCount }
     });
+
+    const warning =
+      skuCount > 0 || linkedAssetCount > 0 || listingCount > 0 || masterImageCount > 0
+        ? `该商品包含 ${skuCount} 个 SKU、${linkedAssetCount} 条素材、${masterImageCount} 张锁定母图与 ${listingCount} 条上架链接；已软删除至回收站，恢复后将保留全部关联。`
+        : null;
+
+    return {
+      id: productId,
+      deletedAt,
+      impact: {
+        skuCount,
+        linkedAssetCount,
+        listingCount,
+        masterImageCount,
+        warning
+      }
+    };
   });
-
-  const warning =
-    skuCount > 0 || linkedAssetCount > 0 || listingCount > 0 || masterImageCount > 0
-      ? `该商品包含 ${skuCount} 个 SKU、${linkedAssetCount} 条素材、${masterImageCount} 张锁定母图与 ${listingCount} 条上架链接；已软删除至回收站，恢复后将保留全部关联。`
-      : null;
-
-  return {
-    id: productId,
-    deletedAt,
-    impact: {
-      skuCount,
-      linkedAssetCount,
-      listingCount,
-      masterImageCount,
-      warning
-    }
-  };
 }
 
 export function createSku(
@@ -659,12 +710,11 @@ export function createSku(
   productId: string,
   input: CreateSkuInput
 ): SkuRecord {
-  const { normalized, canonical } = canonicalizeSkuAttributes(input.attributes);
   const skuId = crypto.randomUUID();
   const now = new Date().toISOString();
 
   try {
-    db.transaction(() => {
+    return db.transaction(() => {
       const product = db.raw
         .prepare("SELECT id, spu FROM products WHERE id = ? AND deleted_at IS NULL")
         .get(productId) as { id: string; spu: string } | undefined;
@@ -673,14 +723,31 @@ export function createSku(
         throw new AppError(404, "NOT_FOUND", "所属商品不存在或已删除");
       }
 
-      if (input.primaryAssetVersionId) {
+      const code = input.code.trim();
+      const name = input.name.trim();
+      if (!code) {
+        throw new AppError(400, "VALIDATION_ERROR", "SKU 编码不能为空");
+      }
+      if (!name) {
+        throw new AppError(400, "VALIDATION_ERROR", "SKU 名称不能为空");
+      }
+
+      const { normalized, canonical } = canonicalizeSkuAttributes(input.attributes);
+
+      let primaryAssetVersionId: string | null = null;
+      if (input.primaryAssetVersionId !== undefined && input.primaryAssetVersionId !== null) {
+        const trimmedVersionId = input.primaryAssetVersionId.trim();
+        if (!trimmedVersionId) {
+          throw new AppError(400, "VALIDATION_ERROR", "SKU 主图素材版本 ID 不能为空");
+        }
         ensureActiveAssetVersionExists(
           db,
-          input.primaryAssetVersionId,
+          trimmedVersionId,
           404,
           "NOT_FOUND",
           "指定的 SKU 主图素材版本不存在或已移入回收站"
         );
+        primaryAssetVersionId = trimmedVersionId;
       }
 
       db.raw
@@ -693,12 +760,12 @@ export function createSku(
         .run(
           skuId,
           productId,
-          input.code.trim(),
-          input.name.trim(),
+          code,
+          name,
           JSON.stringify(normalized),
           canonical,
           JSON.stringify(input.extraSpecs ?? []),
-          input.primaryAssetVersionId ?? null,
+          primaryAssetVersionId,
           input.status ?? "active",
           now,
           now
@@ -710,8 +777,13 @@ export function createSku(
         action: "sku.create",
         objectType: "sku",
         objectId: skuId,
-        details: { productId, code: input.code.trim() }
+        details: { productId, code }
       });
+
+      const row = db.raw
+        .prepare("SELECT * FROM skus WHERE id = ?")
+        .get(skuId) as unknown as SkuRow;
+      return mapSkuRow(row);
     });
   } catch (err) {
     if (isUniqueConstraintError(err)) {
@@ -723,11 +795,6 @@ export function createSku(
     }
     throw err;
   }
-
-  const row = db.raw
-    .prepare("SELECT * FROM skus WHERE id = ?")
-    .get(skuId) as unknown as SkuRow;
-  return mapSkuRow(row);
 }
 
 export function updateSku(
@@ -739,7 +806,7 @@ export function updateSku(
 ): SkuRecord {
   const now = new Date().toISOString();
   try {
-    db.transaction(() => {
+    return db.transaction(() => {
       const product = db.raw
         .prepare("SELECT id FROM products WHERE id = ? AND deleted_at IS NULL")
         .get(productId) as { id: string } | undefined;
@@ -756,39 +823,69 @@ export function updateSku(
         throw new AppError(404, "NOT_FOUND", "SKU 不存在");
       }
 
-      if (input.primaryAssetVersionId) {
-        ensureActiveAssetVersionExists(
-          db,
-          input.primaryAssetVersionId,
-          404,
-          "NOT_FOUND",
-          "指定的 SKU 主图素材版本不存在或已移入回收站"
-        );
+      const nextCode = input.code !== undefined ? input.code.trim() : undefined;
+      if (nextCode !== undefined && !nextCode) {
+        throw new AppError(400, "VALIDATION_ERROR", "SKU 编码不能为空");
+      }
+      const nextName = input.name !== undefined ? input.name.trim() : undefined;
+      if (nextName !== undefined && !nextName) {
+        throw new AppError(400, "VALIDATION_ERROR", "SKU 名称不能为空");
+      }
+
+      let nextPrimaryAssetVersionId: string | null | undefined;
+      if (input.primaryAssetVersionId !== undefined) {
+        if (input.primaryAssetVersionId === null) {
+          nextPrimaryAssetVersionId = null;
+        } else {
+          const trimmedVersionId = input.primaryAssetVersionId.trim();
+          if (!trimmedVersionId) {
+            throw new AppError(400, "VALIDATION_ERROR", "SKU 主图素材版本 ID 不能为空");
+          }
+          ensureActiveAssetVersionExists(
+            db,
+            trimmedVersionId,
+            404,
+            "NOT_FOUND",
+            "指定的 SKU 主图素材版本不存在或已移入回收站"
+          );
+          nextPrimaryAssetVersionId = trimmedVersionId;
+        }
       }
 
       const sets: string[] = ["updated_at = ?"];
       const params: Array<string | null> = [now];
+      let productSearchChanged = false;
 
-      if (input.code !== undefined) {
+      if (nextCode !== undefined) {
         sets.push("code = ?");
-        params.push(input.code.trim());
+        params.push(nextCode);
+        if (nextCode !== existing.code) {
+          productSearchChanged = true;
+        }
       }
-      if (input.name !== undefined) {
+      if (nextName !== undefined) {
         sets.push("name = ?");
-        params.push(input.name.trim());
+        params.push(nextName);
+        if (nextName !== existing.name) {
+          productSearchChanged = true;
+        }
       }
       if (input.attributes !== undefined) {
         const { normalized, canonical } = canonicalizeSkuAttributes(input.attributes);
+        const nextAttributesJson = JSON.stringify(normalized);
         sets.push("attributes_json = ?", "attributes_canonical = ?");
-        params.push(JSON.stringify(normalized), canonical);
+        params.push(nextAttributesJson, canonical);
+        if (nextAttributesJson !== existing.attributes_json) {
+          productSearchChanged = true;
+        }
       }
       if (input.extraSpecs !== undefined) {
         sets.push("extra_specs_json = ?");
         params.push(JSON.stringify(input.extraSpecs));
       }
-      if (input.primaryAssetVersionId !== undefined) {
+      if (nextPrimaryAssetVersionId !== undefined) {
         sets.push("primary_asset_version_id = ?");
-        params.push(input.primaryAssetVersionId);
+        params.push(nextPrimaryAssetVersionId);
       }
       if (input.status !== undefined) {
         sets.push("status = ?");
@@ -799,7 +896,9 @@ export function updateSku(
         .prepare(`UPDATE skus SET ${sets.join(", ")} WHERE id = ? AND product_id = ?`)
         .run(...params, skuId, productId);
 
-      rebuildProductSearchDocument(db, productId);
+      if (productSearchChanged) {
+        rebuildProductSearchDocument(db, productId);
+      }
       recordActivity(db, {
         actorUserId,
         action: "sku.update",
@@ -807,6 +906,11 @@ export function updateSku(
         objectId: skuId,
         details: { productId, updatedFields: Object.keys(input) }
       });
+
+      const updated = db.raw
+        .prepare("SELECT * FROM skus WHERE id = ?")
+        .get(skuId) as unknown as SkuRow;
+      return mapSkuRow(updated);
     });
   } catch (err) {
     if (isUniqueConstraintError(err)) {
@@ -818,11 +922,6 @@ export function updateSku(
     }
     throw err;
   }
-
-  const updated = db.raw
-    .prepare("SELECT * FROM skus WHERE id = ?")
-    .get(skuId) as unknown as SkuRow;
-  return mapSkuRow(updated);
 }
 
 export function deleteSku(

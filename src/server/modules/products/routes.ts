@@ -85,10 +85,18 @@ const updateProductSchema = z.object({
   specs: z.array(specSchema).max(100).optional()
 });
 
+const skuAttributesSchema = z.record(
+  z
+    .string()
+    .refine((key) => key.trim().length > 0, "规格属性名不能为空")
+    .refine((key) => key.trim().toLowerCase() !== "__proto__", '规格属性名不能为 "__proto__"'),
+  z.string().trim().min(1)
+);
+
 const createSkuSchema = z.object({
   code: z.string().trim().min(1, "SKU 编码不能为空").max(80),
   name: z.string().trim().min(1, "SKU 名称不能为空").max(200),
-  attributes: z.record(z.string().trim().min(1), z.string().trim().min(1)).default({}),
+  attributes: skuAttributesSchema.default({}),
   extraSpecs: z.array(specSchema).max(50).optional(),
   primaryAssetVersionId: z.string().uuid().nullable().optional(),
   status: z.enum(["active", "inactive"]).optional()
@@ -97,7 +105,7 @@ const createSkuSchema = z.object({
 const updateSkuSchema = z.object({
   code: z.string().trim().min(1).max(80).optional(),
   name: z.string().trim().min(1).max(200).optional(),
-  attributes: z.record(z.string().trim().min(1), z.string().trim().min(1)).optional(),
+  attributes: skuAttributesSchema.optional(),
   extraSpecs: z.array(specSchema).max(50).optional(),
   primaryAssetVersionId: z.string().uuid().nullable().optional(),
   status: z.enum(["active", "inactive"]).optional()
