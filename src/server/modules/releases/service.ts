@@ -721,14 +721,23 @@ export function restoreReleaseToNewDraft(
       ).map((r) => r.id)
     );
 
-    const oldToNewListingSkuId = new Map<string, string>();
-    const skuCodeToNewListingSkuId = new Map<string, string>();
+    const skuIdBySnapshotListingSkuId = new Map<string, string>();
+    const skuIdBySnapshotCode = new Map<string, string | null>();
+    const newListingSkuIdBySkuId = new Map<string, string>();
     const insertSku = db.raw.prepare(
       `INSERT INTO listing_skus (id, listing_id, sku_id, channel_code, display_name, position)
        VALUES (?, ?, ?, ?, ?, ?)`
     );
 
     snapshot.skus.forEach((sku, idx) => {
+      // Deleted SKUs still count when deciding whether a historical code is unique.
+      skuIdBySnapshotListingSkuId.set(sku.listingSkuId, sku.skuId);
+      for (const code of [sku.channelCode, sku.skuCode]) {
+        if (!code) continue;
+        const matchedSkuId = skuIdBySnapshotCode.get(code);
+        skuIdBySnapshotCode.set(code, matchedSkuId === undefined || matchedSkuId === sku.skuId ? sku.skuId : null);
+      }
+
       if (!existingSkus.has(sku.skuId)) return;
       const newLskuId = crypto.randomUUID();
       insertSku.run(
@@ -739,9 +748,7 @@ export function restoreReleaseToNewDraft(
         sku.displayName,
         idx
       );
-      oldToNewListingSkuId.set(sku.listingSkuId, newLskuId);
-      if (sku.channelCode) skuCodeToNewListingSkuId.set(sku.channelCode, newLskuId);
-      if (sku.skuCode) skuCodeToNewListingSkuId.set(sku.skuCode, newLskuId);
+      newListingSkuIdBySkuId.set(sku.skuId, newLskuId);
     });
 
     const setMap = ensureListingAssetSetsInTx(db, newListingId, now);
@@ -762,10 +769,15 @@ export function restoreReleaseToNewDraft(
       if (!versionExistsStmt.get(asset.assetVersionId)) continue;
       let mappedListingSkuId: string | null = null;
       if (asset.kind === "sku") {
-        mappedListingSkuId =
-          (asset.listingSkuId ? oldToNewListingSkuId.get(asset.listingSkuId) : undefined) ??
-          (asset.listingSkuCode ? skuCodeToNewListingSkuId.get(asset.listingSkuCode) : undefined) ??
-          null;
+        let skuId = asset.skuId;
+        if (asset.listingSkuId != null) {
+          const snapshotSkuId = skuIdBySnapshotListingSkuId.get(asset.listingSkuId);
+          if (snapshotSkuId === undefined || (skuId != null && skuId !== snapshotSkuId)) continue;
+          skuId = snapshotSkuId;
+        } else if (skuId == null && asset.listingSkuCode) {
+          skuId = skuIdBySnapshotCode.get(asset.listingSkuCode) ?? null;
+        }
+        mappedListingSkuId = skuId == null ? null : newListingSkuIdBySkuId.get(skuId) ?? null;
         if (!mappedListingSkuId) continue;
       }
       const pos = posByKind[asset.kind];

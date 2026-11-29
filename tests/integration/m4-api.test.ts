@@ -14,6 +14,7 @@ import { loadConfig } from "../../src/server/config/loader.js";
 import { openDatabase } from "../../src/server/db/database.js";
 import { getCurrentSchemaVersion, getDefaultMigrationsDir, runMigrations } from "../../src/server/db/migrator.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
+import type { ReleaseSnapshotData } from "../../src/server/modules/releases/service.js";
 import * as activity from "../../src/server/modules/system/activity.js";
 import {
   startTestS3Server,
@@ -855,6 +856,108 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       expect(f).not.toHaveProperty("reviewStatus");
       expect(sha256Hex(stdEntries.get(f.relativePath)!)).toBe(f.sha256);
     }
+  });
+
+  it("restores SKU images by frozen identity and only falls back to unique historical codes", async () => {
+    const { runtime, authHeaders } = await bootApp({ startWorker: false });
+    async function request<T>(
+      method: "GET" | "POST" | "PUT" | "DELETE", url: string, status: number, payload?: object
+    ): Promise<T> {
+      const response = await runtime.app.inject({ method, url, headers: authHeaders, payload });
+      expect(response.statusCode, response.body).toBe(status);
+      return response.json<T>();
+    }
+
+    const store = await request<{ id: string }>("POST", "/api/v1/stores", 201, {
+      name: "Restore SKU Store", platform: "amazon", market: "US", defaultLanguage: "en"
+    });
+    const product = await request<{ id: string }>("POST", "/api/v1/products", 201, {
+      spu: "RESTORE-SKU", nameZh: "恢复 SKU", status: "active"
+    });
+    const skusPath = `/api/v1/products/${product.id}/skus`;
+    const listingSkuItems: Array<{ skuId: string; channelCode: string }> = [];
+    for (const [code, channelCode] of [
+      ["SOURCE", "PAIR"], ["SURVIVOR", "SOURCE"], ["PAIR", "SOURCE"], ["UNIQUE", "UNIQUE-CHANNEL"]
+    ] as const) {
+      const sku = await request<{ id: string }>("POST", skusPath, 201, {
+        code, name: code, attributes: { color: code }
+      });
+      listingSkuItems.push({ skuId: sku.id, channelCode });
+    }
+    type Draft = { id: string; skus: Array<{ id: string; skuId: string }> };
+    const listing = await request<Draft>("POST", "/api/v1/listings", 201, {
+      productId: product.id, storeId: store.id, displayName: "Restore SKU", language: "en"
+    });
+    const listingPath = `/api/v1/listings/${listing.id}`;
+    const mapped = await request<Draft>("PUT", `${listingPath}/skus`, 200, { items: listingSkuItems });
+    const skuAssets = [];
+    for (const [index, sku] of mapped.skus.entries()) {
+      const image = await uploadAsset(runtime, authHeaders, {
+        filename: `restore-sku-${index}.png`, data: await makePng(index * 40, 80, 120, 32, 32), productId: product.id
+      });
+      skuAssets.push({ assetVersionId: image.currentVersionId, listingSkuId: sku.id });
+    }
+    await request("PUT", `${listingPath}/asset-sets/sku`, 200, { items: skuAssets });
+    type FrozenRelease = { id: string; snapshot: ReleaseSnapshotData };
+    const source = await request<FrozenRelease>("POST", `${listingPath}/releases`, 201, { isDraftPackage: true });
+    expect(source.snapshot.assets).toHaveLength(4);
+    const [deleted, skuOnly, full, unique] = source.snapshot.assets;
+    if (!deleted || !skuOnly || !full || !unique) throw new Error("Missing frozen SKU image fixture");
+    const codeOnly = (asset: ReleaseSnapshotData["assets"][number], listingSkuCode: string) => ({
+      ...asset, listingSkuId: undefined, skuId: undefined, listingSkuCode
+    });
+    const historicalSnapshot = {
+      ...source.snapshot,
+      assets: [
+        codeOnly(deleted, "PAIR"), // Ambiguous even though only one candidate survives.
+        codeOnly(deleted, "SOURCE"), // Three distinct SKUs share this code.
+        codeOnly(unique, "UNIQUE"),
+        codeOnly(unique, "UNIQUE-CHANNEL"),
+        { ...deleted, listingSkuId: undefined },
+        { ...skuOnly, listingSkuId: crypto.randomUUID(), listingSkuCode: "UNIQUE" },
+        { ...skuOnly, listingSkuId: undefined, listingSkuCode: "UNIQUE" },
+        { ...full, skuId: undefined, listingSkuCode: "UNIQUE" },
+        { ...full, skuId: skuOnly.skuId },
+        codeOnly(deleted, "MISSING"),
+        full
+      ].map((asset, position) => ({ ...asset, position }))
+    };
+    const historicalId = crypto.randomUUID();
+    const historicalJson = JSON.stringify(historicalSnapshot);
+    runtime.db.raw.prepare(`
+      INSERT INTO releases (
+        id, listing_id, release_no, release_code, is_draft_package, template_id, template_version,
+        pdp_version_id, validation_summary_json, immutable_snapshot_json, note, created_at
+      )
+      SELECT ?, listing_id, release_no + 1, release_code || '-legacy', is_draft_package, template_id, template_version,
+             pdp_version_id, validation_summary_json, ?, note, created_at
+      FROM releases WHERE id = ?
+    `).run(historicalId, historicalJson, source.id);
+
+    await request("PUT", `${listingPath}/skus`, 200, { items: listingSkuItems.slice(1) });
+    const deletion = await request<{ deleted: boolean }>("DELETE", `${skusPath}/${deleted.skuId}`, 200);
+    expect(deletion.deleted).toBe(true);
+
+    async function expectRestored(releaseId: string, expectedAssets: ReleaseSnapshotData["assets"]) {
+      const draft = await request<Draft>("POST", `/api/v1/releases/${releaseId}/restore-draft`, 201, {});
+      expect(draft.skus.map((sku) => sku.skuId)).toEqual(listingSkuItems.slice(1).map((sku) => sku.skuId));
+      type Item = { listingSkuId: string; assetVersionId: string; position: number };
+      const { sets } = await request<{ sets: { sku: { items: Item[] } } }>(
+        "GET", `/api/v1/listings/${draft.id}/asset-sets`, 200
+      );
+      expect(sets.sku.items.map(({ listingSkuId, assetVersionId, position }) => ({
+        listingSkuId, assetVersionId, position
+      }))).toEqual(expectedAssets.map(({ skuId, assetVersionId }, position) => ({
+        listingSkuId: draft.skus.find((sku) => sku.skuId === skuId)?.id, assetVersionId, position
+      })));
+    }
+
+    await expectRestored(source.id, [skuOnly, full, unique]);
+    await expectRestored(historicalId, [unique, unique, skuOnly, full, full]);
+    expect((await request<FrozenRelease>("GET", `/api/v1/releases/${source.id}`, 200)).snapshot)
+      .toEqual(source.snapshot);
+    expect((await request<FrozenRelease>("GET", `/api/v1/releases/${historicalId}`, 200)).snapshot)
+      .toEqual(JSON.parse(historicalJson));
   });
 
   it("paginates authenticated ZIP export history within a Release in deterministic order", async () => {
