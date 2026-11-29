@@ -156,11 +156,11 @@ export class JobWorker {
     if (this.started) {
       return;
     }
-    this.started = true;
-    this.stopping = false;
     this.recoverStaleJobs(true);
     this.pollTimer = setInterval(() => this.runBackgroundTick(), this.pollIntervalMs);
     this.pollTimer.unref?.();
+    this.started = true;
+    this.stopping = false;
     this.wake();
   }
 

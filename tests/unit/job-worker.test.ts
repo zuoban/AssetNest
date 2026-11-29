@@ -29,6 +29,53 @@ function createTempDb() {
 }
 
 describe("Persistent JobWorker", () => {
+  it.each(["fresh", "stopped"])("can retry startup recovery on a %s worker", async (initialState) => {
+    const db = createTempDb();
+    vi.useFakeTimers();
+    const worker = new JobWorker(db, { pollIntervalMs: 1000 });
+    const handler = vi.fn(async () => ({ recovered: true }));
+    worker.registerHandler("search_reindex", handler);
+
+    try {
+      if (initialState === "stopped") {
+        worker.start();
+        await vi.advanceTimersByTimeAsync(0);
+        await worker.stop();
+      }
+
+      const job = enqueueJob(db, { type: "search_reindex", payload: {} });
+      db.raw.prepare(
+        "UPDATE jobs SET status = 'running', lease_owner = 'previous-worker', lease_until = ? WHERE id = ?"
+      ).run(new Date(Date.now() + 60_000).toISOString(), job.id);
+      const recoveryError = new Error("Simulated startup recovery failure");
+      const recover = vi.spyOn(worker, "recoverStaleJobs").mockImplementationOnce(() => {
+        throw recoveryError;
+      });
+
+      expect(() => worker.start()).toThrow(recoveryError);
+      expect(worker.isRunning()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      if (initialState === "stopped") worker.wake();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(recover).toHaveBeenCalledExactlyOnceWith(true);
+      expect(handler).not.toHaveBeenCalled();
+      expect(getJobById(db, job.id).status).toBe("running");
+
+      worker.start();
+      worker.start();
+      expect(worker.isRunning()).toBe(true);
+      expect(recover.mock.calls).toEqual([[true], [true]]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(handler).toHaveBeenCalledOnce();
+      expect(getJobById(db, job.id)).toMatchObject({ status: "succeeded", attempts: 1 });
+      expect(vi.getTimerCount()).toBe(1);
+    } finally {
+      await worker.stop();
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
   it.each(["wake", "poll"])("continues after a claim failure on background %s", async (entry) => {
     const db = createTempDb();
     vi.useFakeTimers();
