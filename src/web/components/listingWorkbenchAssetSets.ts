@@ -34,6 +34,24 @@ export function reuseSkuImages(
   return [...currentItems.filter((item) => !item.listingSkuId || !changed.has(item.listingSkuId)).map(setItemInput), ...changes];
 }
 
+export interface SiblingSwitcherItem {
+  id: string;
+  market: string;
+  platform: string;
+  storeName: string;
+}
+
+/** Ensures the active listing is always represented in the sibling channel switcher. */
+export function buildSiblingSwitcherItems<T extends SiblingSwitcherItem>(
+  siblings: T[],
+  current: SiblingSwitcherItem
+): SiblingSwitcherItem[] {
+  if (siblings.some((item) => item.id === current.id)) {
+    return siblings;
+  }
+  return [current, ...siblings];
+}
+
 export function mergeUploadBatch(
   currentItems: SetItemInput[],
   orderedVersions: string[],

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { AssetSetItemRecord, ListingSkuRecord } from "../../src/shared/types";
-import { mergeUploadBatch, reuseSkuImages, setItemInput } from "../../src/web/components/listingWorkbenchAssetSets";
+import {
+  buildSiblingSwitcherItems,
+  mergeUploadBatch,
+  reuseSkuImages,
+  setItemInput
+} from "../../src/web/components/listingWorkbenchAssetSets";
 
 const image = (assetVersionId: string, listingSkuId: string | null = null) => ({ assetVersionId, listingSkuId });
 
@@ -49,5 +54,22 @@ describe("reuseSkuImages", () => {
     expect(reuseSkuImages(sourceSkus, source, targetSkus, current, true)).toEqual([
       image("current-c", "target-c"), image("first-a", "target-a"), image("fixed-b", "target-b")
     ]);
+  });
+});
+
+describe("buildSiblingSwitcherItems", () => {
+  const current = { id: "l-51", market: "SG", platform: "shopee", storeName: "SG Main" };
+  const topSiblings = [
+    { id: "l-1", market: "PH", platform: "shopee", storeName: "PH Main" },
+    { id: "l-2", market: "TH", platform: "tiktok", storeName: "TH Main" }
+  ];
+
+  it("prepends the active listing when it falls outside the initial 50-item sibling page", () => {
+    expect(buildSiblingSwitcherItems(topSiblings, current)).toEqual([current, ...topSiblings]);
+  });
+
+  it("keeps existing order without duplicating when the active listing is already included", () => {
+    const withCurrent = [topSiblings[0]!, current, topSiblings[1]!];
+    expect(buildSiblingSwitcherItems(withCurrent, current)).toBe(withCurrent);
   });
 });

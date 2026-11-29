@@ -58,7 +58,14 @@ import { LatestRequestController } from "../utils/asyncControl";
 import { ConfirmDialog, type ConfirmDialogState } from "../components/ConfirmDialog";
 import { useFileDrop } from "../components/FileDropButton";
 import { BatchAssetUpload } from "../components/BatchAssetUpload";
-import { isUsableSkuImage, mergeUploadBatch, reuseSkuImages, setItemInput, type SetItemInput } from "../components/listingWorkbenchAssetSets";
+import {
+  buildSiblingSwitcherItems,
+  isUsableSkuImage,
+  mergeUploadBatch,
+  reuseSkuImages,
+  setItemInput,
+  type SetItemInput
+} from "../components/listingWorkbenchAssetSets";
 import { ListingPdpPanel } from "../components/ListingPdpPanel";
 import { PdpRequestGuard } from "../components/listingPdp";
 import { ListingReleasePanel } from "../components/ListingReleasePanel";
@@ -70,6 +77,7 @@ import {
 import { recordRecentVisit } from "../utils/commandPalette";
 
 const PICKER_PAGE_SIZE = 24;
+const PICKER_SEARCH_DEBOUNCE_MS = 200;
 const ASSET_GROUP_LABELS: Record<AssetSetKind, string> = {
   carousel: "轮播图组", detail: "详情图组", sku: "SKU 图组", video: "视频组"
 };
@@ -351,6 +359,7 @@ function ListingWorkbench({ id }: { id?: string }) {
   const [listing, setListing] = useState<ListingDetail | null>(null);
   const [product, setProduct] = useState<ProductDetail | null>(null);
   const [siblings, setSiblings] = useState<ListingSummary[]>([]);
+  const [siblingsTotal, setSiblingsTotal] = useState(0);
   const [stores, setStores] = useState<StoreRecord[]>([]);
   const [dictionaries, setDictionaries] = useState<DictionariesResponse | null>(null);
   const [assetSets, setAssetSets] = useState<ListingAssetSetsResponse | null>(null);
@@ -385,6 +394,10 @@ function ListingWorkbench({ id }: { id?: string }) {
   const [pickerPage, setPickerPage] = useState(1);
   const [pickerTotal, setPickerTotal] = useState(0);
   const [pickerError, setPickerError] = useState<string | null>(null);
+  const [pickerLoadError, setPickerLoadError] = useState<string | null>(null);
+  const [pickerRetryTick, setPickerRetryTick] = useState(0);
+  const lastLoadedPickerQueryRef = useRef("");
+  const lastLoadedPickerTabRef = useRef<"product" | "all" | "sibling">("product");
   const [pickerSourceTab, setPickerSourceTab] = useState<"product" | "all" | "sibling">("product");
   const [pickerQuery, setPickerQuery] = useState("");
   const [pickerAssets, setPickerAssets] = useState<AssetListItem[]>([]);
@@ -468,6 +481,7 @@ function ListingWorkbench({ id }: { id?: string }) {
 
       setProduct(prodRes);
       setSiblings(sibRes.items);
+      setSiblingsTotal(sibRes.total);
 
       const boundBySkuId = new Map(detailRes.skus.map((s) => [s.skuId, s]));
       const nextSkuDraft: Record<
@@ -728,10 +742,13 @@ function ListingWorkbench({ id }: { id?: string }) {
     setPickerSkuTargets(skuTargets);
     setPickerReplaceItem(replaceItem);
     setPickerSourceTab(source);
+    lastLoadedPickerQueryRef.current = "";
+    lastLoadedPickerTabRef.current = source;
     setPickerQuery("");
     setPickerPage(1);
     setPickerSelected([]);
     setPickerError(null);
+    setPickerLoadError(null);
     setPickerLoading(true);
     setPickerSiblingId(siblings.find((sibling) => sibling.id === pickerSiblingId && sibling.id !== id)?.id
       ?? siblings.find((sibling) => sibling.id !== id)?.id ?? "");
@@ -739,11 +756,12 @@ function ListingWorkbench({ id }: { id?: string }) {
   };
 
   const pickerProductId = listing?.productId;
+  const trimmedPickerQuery = pickerQuery.trim();
   useEffect(() => {
     if (!pickerOpen || !pickerProductId) return;
     const controller = new AbortController();
     setPickerLoading(true);
-    setPickerError(null);
+    setPickerLoadError(null);
     setPickerSiblingSets(null);
     setPickerSibling(null);
     const load = async () => {
@@ -762,7 +780,7 @@ function ListingWorkbench({ id }: { id?: string }) {
           const result = await api.listAssets(
             {
               productId: pickerSourceTab === "product" ? pickerProductId : undefined,
-              q: pickerQuery.trim() || undefined,
+              q: trimmedPickerQuery || undefined,
               type: pickerKind === "video" ? "video" : "image",
               page: pickerPage,
               pageSize: PICKER_PAGE_SIZE
@@ -779,17 +797,47 @@ function ListingWorkbench({ id }: { id?: string }) {
         }
       } catch (error) {
         if (!controller.signal.aborted && !isAbortError(error)) {
-          setPickerError(error instanceof Error ? error.message : "加载素材失败");
+          setPickerLoadError(error instanceof Error ? error.message : "加载素材失败");
         }
       } finally {
         if (!controller.signal.aborted) setPickerLoading(false);
       }
     };
+
+    const shouldDebounce =
+      pickerSourceTab !== "sibling" &&
+      pickerSourceTab === lastLoadedPickerTabRef.current &&
+      trimmedPickerQuery !== lastLoadedPickerQueryRef.current;
+    if (shouldDebounce) {
+      const timer = window.setTimeout(() => {
+        lastLoadedPickerQueryRef.current = trimmedPickerQuery;
+        lastLoadedPickerTabRef.current = pickerSourceTab;
+        void load();
+      }, PICKER_SEARCH_DEBOUNCE_MS);
+      return () => {
+        window.clearTimeout(timer);
+        controller.abort();
+      };
+    }
+
+    lastLoadedPickerTabRef.current = pickerSourceTab;
+    if (pickerSourceTab !== "sibling") {
+      lastLoadedPickerQueryRef.current = trimmedPickerQuery;
+    }
     void load();
     return () => {
       controller.abort();
     };
-  }, [pickerOpen, pickerProductId, pickerSourceTab, pickerQuery, pickerKind, pickerSiblingId, pickerPage]);
+  }, [
+    pickerOpen,
+    pickerProductId,
+    pickerSourceTab,
+    trimmedPickerQuery,
+    pickerKind,
+    pickerSiblingId,
+    pickerPage,
+    pickerRetryTick
+  ]);
 
   const togglePickerVersion = (id: string, name: string) => {
     setPickerSelected((current) => current.some((item) => item.id === id) ? current.filter((item) => item.id !== id)
@@ -972,6 +1020,9 @@ function ListingWorkbench({ id }: { id?: string }) {
 
   const statusMeta = LISTING_STATUS_META[listing.status];
   const otherSiblings = siblings.filter((s) => s.id !== listing.id);
+  const siblingSwitcherItems = buildSiblingSwitcherItems(siblings, listing);
+  const siblingsTruncated = siblingsTotal > siblingSwitcherItems.length;
+  const otherSiblingsTruncated = Math.max(0, siblingsTotal - 1) > otherSiblings.length;
   const isFixItem = (item: AssetSetItemRecord) => fixTarget?.kind === item.kind
     && !!fixTarget.assetVersionId && fixTarget.assetVersionId === item.assetVersionId;
   const skuItems = assetSets?.sets.sku.items ?? [];
@@ -1045,10 +1096,10 @@ function ListingWorkbench({ id }: { id?: string }) {
         </div>
       </div>
 
-      {siblings.length > 1 && (
+      {(siblingsTotal > 1 || siblingSwitcherItems.length > 1) && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-gray-200 bg-white px-3.5 py-2.5 text-xs">
           <span className="font-medium text-gray-500">同商品多渠道切换：</span>
-          {siblings.map((sib) => {
+          {siblingSwitcherItems.map((sib) => {
             const isCurrent = sib.id === listing.id;
             return (
               <Link
@@ -1067,6 +1118,19 @@ function ListingWorkbench({ id }: { id?: string }) {
               </Link>
             );
           })}
+          {siblingsTruncated && (
+            <span className="ml-auto flex items-center gap-2 text-[11px] text-gray-500">
+              <span>
+                仅展示 {siblingSwitcherItems.length} / {siblingsTotal} 条
+              </span>
+              <Link
+                to={`/listings?productId=${encodeURIComponent(listing.productId)}`}
+                className="font-medium text-blue-600 hover:text-blue-700 hover:underline"
+              >
+                查看全部
+              </Link>
+            </span>
+          )}
         </div>
       )}
 
@@ -1863,31 +1927,58 @@ function ListingWorkbench({ id }: { id?: string }) {
                     value={pickerQuery}
                     disabled={savingSet}
                     aria-label="搜索素材名"
-                    onChange={(e) => { setPickerPage(1); setPickerQuery(e.target.value); }}
+                    onChange={(e) => {
+                      const nextValue = e.target.value;
+                      if (nextValue.trim() !== pickerQuery.trim()) {
+                        setPickerPage(1);
+                      }
+                      setPickerQuery(nextValue);
+                    }}
                     placeholder="搜索素材名..."
                     className="w-full rounded-lg border border-gray-200 py-1 pr-2.5 pl-8 text-xs"
                   />
                 </div>
               ) : (
-                <select
-                  value={pickerSiblingId}
-                  aria-label="来源上架链接"
-                  disabled={savingSet}
-                  onChange={(e) => setPickerSiblingId(e.target.value)}
-                  className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs"
-                >
-                  {otherSiblings.map((sib) => (
-                    <option key={sib.id} value={sib.id}>
-                      {sib.displayName} ({sib.market} {sib.platform})
-                    </option>
-                  ))}
-                </select>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={pickerSiblingId}
+                    aria-label="来源上架链接"
+                    disabled={savingSet}
+                    onChange={(e) => setPickerSiblingId(e.target.value)}
+                    className="rounded-lg border border-gray-200 bg-white px-2.5 py-1 text-xs"
+                  >
+                    {otherSiblings.map((sib) => (
+                      <option key={sib.id} value={sib.id}>
+                        {sib.displayName} ({sib.market} {sib.platform})
+                      </option>
+                    ))}
+                  </select>
+                  {otherSiblingsTruncated && (
+                    <span className="text-[11px] text-gray-500">
+                      仅展示最近 {otherSiblings.length} 条其他渠道
+                    </span>
+                  )}
+                </div>
               )}
             </div>
 
             <div className="flex-1 overflow-y-auto p-5">
               {pickerLoading ? (
                 <div className="py-10 text-center text-xs text-gray-500">正在加载候选素材...</div>
+              ) : pickerLoadError ? (
+                <div
+                  role="alert"
+                  className="flex flex-col items-center justify-center gap-2 rounded-xl border border-rose-200 bg-rose-50 py-10 text-center text-xs text-rose-700"
+                >
+                  <span>{pickerLoadError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPickerRetryTick((n) => n + 1)}
+                    className="rounded-md border border-rose-300 bg-white px-3 py-1 font-medium text-rose-700 hover:bg-rose-100"
+                  >
+                    重试加载
+                  </button>
+                </div>
               ) : pickerSourceTab === "sibling" ? (
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
                   {siblingItems.length === 0 ? (
@@ -1959,7 +2050,7 @@ function ListingWorkbench({ id }: { id?: string }) {
                 </div>
               )}
             </div>
-            {pickerSourceTab !== "sibling" && (
+            {pickerSourceTab !== "sibling" && !pickerLoadError && (
               <nav aria-label="选图分页" className="flex items-center justify-center gap-4 border-t border-gray-100 px-5 py-2 text-xs">
                 <button type="button" disabled={pickerPage <= 1 || pickerLoading || savingSet} onClick={() => setPickerPage((page) => page - 1)} className="text-blue-700 disabled:opacity-40">上一页</button>
                 <span>第 {pickerPage} / {pickerPages} 页 · 共 {pickerTotal} 项</span>
