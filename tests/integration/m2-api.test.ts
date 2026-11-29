@@ -511,6 +511,8 @@ describe("M2 API integration (S3/WebDAV, Migration, Cleanup, Offline Degradation
     runtime = pausedBoot.runtime;
     cookie = pausedBoot.cookie;
     headers = { cookie, "x-assetnest-request": "1" };
+    // Enqueue wakes the worker even without polling. Pause it until the failure is configured.
+    await runtime.worker.stop();
 
     const mig2Res = await runtime.app.inject({
       method: "POST",

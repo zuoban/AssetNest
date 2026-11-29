@@ -29,6 +29,55 @@ function createTempDb() {
 }
 
 describe("Persistent JobWorker", () => {
+  it.each(["start", "expired lease"])("keeps an active job tracked during recovery on %s", async (recovery) => {
+    const db = createTempDb();
+    const worker = new JobWorker(db);
+    const signals: AbortSignal[] = [];
+    const { promise: releaseJob, resolve: finishJob } = Promise.withResolvers<void>();
+    worker.registerHandler("search_reindex", async (_payload, ctx) => {
+      signals.push(ctx.signal);
+      expect(ctx.acquireLock("file:active-job")).toBe(true);
+      await releaseJob;
+      ctx.throwIfCancelled();
+    });
+
+    try {
+      const job = enqueueJob(db, { type: "search_reindex", payload: {} });
+      expect(await worker.tick()).toBe(1);
+      if (recovery === "start") {
+        worker.start();
+      } else {
+        db.raw.prepare("UPDATE jobs SET lease_until = ? WHERE id = ?")
+          .run("2000-01-01T00:00:00.000Z", job.id);
+      }
+      await worker.tick();
+      expect(signals).toHaveLength(1);
+      expect(getJobById(db, job.id)).toMatchObject({ status: "running", attempts: 1 });
+      const lock = db.raw.prepare("SELECT job_id FROM job_locks WHERE resource_key = ?")
+        .get("file:active-job");
+      expect(lock).toEqual({ job_id: job.id });
+
+      const stopped = worker.stop();
+      expect(signals[0]?.aborted).toBe(true);
+      finishJob();
+      await stopped;
+      expect(getJobById(db, job.id)).toMatchObject({
+        status: "queued",
+        progressStage: "paused_for_shutdown",
+        attempts: 0
+      });
+
+      worker.registerHandler("search_reindex", async () => ({ resumed: true }));
+      worker.start();
+      await worker.waitForIdle();
+      expect(getJobById(db, job.id)).toMatchObject({ status: "succeeded", attempts: 1 });
+    } finally {
+      finishJob();
+      await worker.stop();
+      db.close();
+    }
+  });
+
   it("enforces concurrency cap, retries transient failures, supports cancel, and recovers expired leases", async () => {
     const db = createTempDb();
     try {

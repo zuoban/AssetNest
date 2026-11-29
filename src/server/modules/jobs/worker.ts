@@ -101,7 +101,9 @@ export class JobWorker {
               .all(now)
       ) as Array<{ id: string }>;
 
-      if (rows.length === 0) {
+      // A locally tracked job can still be running at startup or after a delayed heartbeat.
+      const staleJobs = rows.filter(({ id }) => !this.activeJobs.has(id));
+      if (staleJobs.length === 0) {
         return 0;
       }
 
@@ -117,11 +119,11 @@ export class JobWorker {
          WHERE id = ? AND status = 'running'`
       );
 
-      for (const row of rows) {
-        delLock.run(row.id);
-        resetJob.run(now, now, row.id);
+      for (const job of staleJobs) {
+        delLock.run(job.id);
+        resetJob.run(now, now, job.id);
       }
-      return rows.length;
+      return staleJobs.length;
     });
   }
 
