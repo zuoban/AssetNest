@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   AlertCircle,
@@ -41,6 +41,18 @@ interface ListingReleasePanelProps {
   onFixAsset?: (target: AssetFixTarget) => void;
 }
 
+interface PreflightSelection {
+  templateId: string;
+  templates: Pick<ExportTemplateRecord, "id" | "name" | "version">[];
+}
+
+type PreflightScope = Pick<ListingDetail, "id" | "platform" | "market" | "storeId" | "language">;
+type PreflightState = { scope: PreflightScope } & (
+  | { status: "pending"; selection?: PreflightSelection }
+  | { status: "error"; selection?: PreflightSelection; message: string }
+  | { status: "complete"; selection: PreflightSelection; requestId: number; result: ListingValidationResult }
+);
+
 type ReleaseListState = { status: "loading" | "loaded" } | { status: "error"; message: string };
 const RELEASE_LIST_TIMEOUT_MS = 15_000;
 
@@ -81,10 +93,19 @@ export function ListingReleasePanel(props: ListingReleasePanelProps) {
 function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanelProps) {
   const navigate = useNavigate();
 
-  const [templates, setTemplates] = useState<ExportTemplateRecord[]>([]);
-  const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
-  const [validation, setValidation] = useState<ListingValidationResult | null>(null);
-  const [validating, setValidating] = useState(false);
+  const { id, platform, market, storeId, language } = listing;
+  const preflightScope = useMemo(
+    () => ({ id, platform, market, storeId, language }),
+    [id, platform, market, storeId, language]
+  );
+  const [preflight, setPreflight] = useState<PreflightState | null>(null);
+  const currentPreflight = preflight?.scope === preflightScope ? preflight : null;
+  const selection = currentPreflight?.selection;
+  const selectedTemplateId = selection?.templateId ?? "";
+  const validating = !currentPreflight || currentPreflight.status === "pending";
+  const completedPreflight = currentPreflight?.status === "complete" ? currentPreflight : null;
+  const validation = completedPreflight?.result;
+  const passedPreflight = validation?.canCreateFormalRelease ? completedPreflight : null;
 
   const [releases, setReleases] = useState<ReleaseSummary[]>([]);
   const [releaseListState, setReleaseListState] = useState<ReleaseListState>({ status: "loading" });
@@ -105,32 +126,51 @@ function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanel
   const [detailReq] = useState(() => new LatestRequestController());
   const panelSignal = useRef<AbortSignal | null>(null);
 
-  const runValidation = useCallback(
-    async (templateId?: string, externalSignal?: AbortSignal) => {
-      const req = validationReq.next(externalSignal);
-      setValidating(true);
-      setError(null);
-      try {
-        const res = await api.validateListing(listing.id, templateId || undefined, {
-          signal: req.signal
-        });
+  const runValidation = useCallback(async (requestedSelection?: PreflightSelection) => {
+    const req = validationReq.next();
+    const scope = preflightScope;
+    let selection = requestedSelection;
+    setPreflight({ scope, status: "pending", selection });
+    try {
+      if (!selection) {
+        const { items } = await api.listExportTemplates(undefined, { signal: req.signal });
         if (!validationReq.isCurrent(req.id)) return;
-        setValidation(res);
-        if (!templateId) {
-          setSelectedTemplateId(res.templateId);
-        }
-      } catch (err) {
-        if (!validationReq.isCurrent(req.id) || isAbortError(err)) return;
-        setError(err instanceof ApiClientError ? err.message : "预检执行失败");
-      } finally {
-        validationReq.finish(req.id);
-        if (validationReq.isCurrent(req.id)) {
-          setValidating(false);
-        }
+        const matchingTemplates = items.filter((t) => t.platform === scope.platform && t.market === scope.market);
+        const preferred = matchingTemplates.find((t) => t.isDefault) ?? matchingTemplates[0] ?? items[0];
+        selection = { templateId: preferred?.id ?? "", templates: items };
+        setPreflight({ scope, status: "pending", selection });
       }
-    },
-    [listing.id, validationReq]
-  );
+
+      const { templateId, templates } = selection;
+      const result = await api.validateListing(scope.id, templateId || undefined, { signal: req.signal });
+      if (!validationReq.isCurrent(req.id)) return;
+      if (result.listingId !== scope.id || !result.templateId || (templateId && result.templateId !== templateId)) {
+        setPreflight({ scope, status: "error", selection, message: "预检结果与当前上架链接或模板不匹配，请重试。" });
+        return;
+      }
+
+      const resolvedTemplates = templates.some((t) => t.id === result.templateId)
+        ? templates
+        : [...templates, { id: result.templateId, name: result.templateName, version: result.templateVersion }];
+      setPreflight({
+        scope,
+        status: "complete",
+        selection: { templateId: result.templateId, templates: resolvedTemplates },
+        requestId: req.id,
+        result
+      });
+    } catch (err) {
+      if (!validationReq.isCurrent(req.id)) return;
+      setPreflight({
+        scope,
+        status: "error",
+        selection,
+        message: err instanceof ApiClientError ? err.message : selection ? "预检执行失败" : "加载发布模板失败"
+      });
+    } finally {
+      validationReq.finish(req.id);
+    }
+  }, [preflightScope, validationReq]);
 
   const loadReleases = useCallback(
     async (externalSignal?: AbortSignal) => {
@@ -170,45 +210,11 @@ function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanel
     };
   }, [detailReq, loadReleases, releasesReq]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    setValidation(null);
-    setValidating(false);
-
-    async function init() {
-      let tplRes: { items: ExportTemplateRecord[] };
-      try {
-        tplRes = await api.listExportTemplates(undefined, { signal: controller.signal });
-      } catch (err) {
-        if (!controller.signal.aborted && !isAbortError(err)) {
-          setError(err instanceof ApiClientError ? err.message : "加载发布模块失败");
-        }
-        return;
-      }
-
-      if (controller.signal.aborted) return;
-      setTemplates(tplRes.items);
-      const preferred =
-        tplRes.items.find(
-          (t) => t.platform === listing.platform && t.market === listing.market && t.isDefault
-        ) ??
-        tplRes.items.find(
-          (t) => t.platform === listing.platform && t.market === listing.market
-        ) ??
-        tplRes.items[0];
-      if (preferred) {
-        setSelectedTemplateId(preferred.id);
-        await runValidation(preferred.id, controller.signal);
-      } else {
-        await runValidation(undefined, controller.signal);
-      }
-    }
-    void init();
-    return () => {
-      controller.abort();
-      validationReq.abort();
-    };
-  }, [listing.market, listing.platform, runValidation, validationReq]);
+  // Invalidate the old channel's request in the same commit that updates the controls.
+  useLayoutEffect(() => {
+    void runValidation();
+    return () => validationReq.abort();
+  }, [runValidation, validationReq]);
 
   const hasRunningExport = releases.some(
     (rel) => rel.latestExport?.status === "queued" || rel.latestExport?.status === "running"
@@ -269,7 +275,9 @@ function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanel
 
   const handleCreateRelease = async (isDraftPackage: boolean) => {
     const signal = panelSignal.current;
-    if (!signal || signal.aborted) return;
+    if (!signal || signal.aborted || creatingMode !== null) return;
+    // A new preflight invalidates the previous request before React commits its pending state.
+    if (!isDraftPackage && (!passedPreflight || !validationReq.isCurrent(passedPreflight.requestId))) return;
     setCreatingMode(isDraftPackage ? "draft" : "formal");
     setError(null);
     setNotice(null);
@@ -381,12 +389,11 @@ function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanel
             <select
               value={selectedTemplateId}
               onChange={(e) => {
-                setSelectedTemplateId(e.target.value);
-                void runValidation(e.target.value);
+                if (selection) void runValidation({ ...selection, templateId: e.target.value });
               }}
               className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs text-gray-800"
             >
-              {templates.map((tpl) => (
+              {selection?.templates.map((tpl) => (
                 <option key={tpl.id} value={tpl.id}>
                   {tpl.name} (v{tpl.version})
                 </option>
@@ -400,9 +407,8 @@ function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanel
             </Link>
             <button
               type="button"
-              disabled={validating}
-              onClick={() => void runValidation(selectedTemplateId)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+              onClick={() => void runValidation(selection)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${validating ? "animate-spin" : ""}`} />
               重新预检
@@ -410,6 +416,15 @@ function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanel
           </div>
         </div>
 
+        {validating && (
+          <div role="status" className="rounded-lg bg-gray-50 px-3.5 py-2.5 text-xs text-gray-600">正在预检…</div>
+        )}
+        {currentPreflight?.status === "error" && (
+          <div role="alert" className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{currentPreflight.message}</span>
+          </div>
+        )}
         {validation && (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-3 rounded-lg bg-gray-50 px-3.5 py-2.5 text-xs">
@@ -506,7 +521,7 @@ function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanel
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={creatingMode !== null || !validation?.canCreateFormalRelease}
+              disabled={creatingMode !== null || !passedPreflight}
               onClick={() => void handleCreateRelease(false)}
               className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-45"
             >
