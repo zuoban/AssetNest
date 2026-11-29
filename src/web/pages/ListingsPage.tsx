@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   Copy,
@@ -68,9 +68,19 @@ export function ListingsPage() {
 
   // Create Listing Modal
   const [createOpen, setCreateOpen] = useState(false);
-  const [newProductId, setNewProductId] = useState("");
+  const [newProduct, setNewProduct] = useState<ProductSummary | null>(null);
+  const [createProductQuery, setCreateProductQuery] = useState("");
+  const [createProductSearch, setCreateProductSearch] = useState<
+    { status: "loading" | "error" } | { status: "success"; items: ProductSummary[] }
+  >({ status: "loading" });
+  const [createProductSearchAttempt, setCreateProductSearchAttempt] = useState(0);
+  const [createProductLookupStatus, setCreateProductLookupStatus] = useState<"idle" | "loading" | "error">("idle");
+  const [createProductSearchRequest] = useState(() => new LatestRequestController());
+  const [createProductLookupRequest] = useState(() => new LatestRequestController());
   const [newStoreId, setNewStoreId] = useState("");
-  const [newDisplayName, setNewDisplayName] = useState("");
+  const [customDisplayName, setCustomDisplayName] = useState<string | null>(null);
+  const newStore = stores.find((store) => store.id === newStoreId);
+  const newDisplayName = customDisplayName ?? (newProduct && newStore ? `${newProduct.nameZh} · ${newStore.name}` : "");
   const [newLanguage, setNewLanguage] = useState("");
   const [newExternalId, setNewExternalId] = useState("");
   const [newExternalUrl, setNewExternalUrl] = useState("");
@@ -181,27 +191,68 @@ export function ListingsPage() {
         ? `请先创建${missingCreateOptions}`
         : "";
 
+  const closeCreateModal = useCallback(() => {
+    createProductSearchRequest.abort();
+    createProductLookupRequest.abort();
+    setCreateOpen(false);
+  }, [createProductSearchRequest, createProductLookupRequest]);
+
+  useLayoutEffect(() => () => {
+    createProductSearchRequest.abort();
+    createProductLookupRequest.abort();
+  }, [createProductSearchRequest, createProductLookupRequest]);
+
   const openCreateModal = useCallback((preferredProductId: string, preferredStoreId: string) => {
+    setCreateProductQuery("");
+    setCreateProductSearch({ status: "loading" });
+    setCreateProductLookupStatus("idle");
+
     const selectedProduct = preferredProductId
       ? products.find((p) => p.id === preferredProductId)
       : products[0];
     const selectedStore = preferredStoreId
       ? stores.find((s) => s.id === preferredStoreId)
       : stores.find((s) => s.status === "active") ?? stores[0];
-    setNewProductId(selectedProduct?.id ?? "");
+    setNewProduct(selectedProduct ?? null);
     setNewStoreId(selectedStore?.id ?? "");
-    setNewDisplayName(
-      selectedProduct && selectedStore
-        ? `${selectedProduct.nameZh} · ${selectedStore.name}`
-        : ""
-    );
+    setCustomDisplayName(null);
     setNewLanguage(selectedStore?.defaultLanguage ?? "en");
     setNewExternalId("");
     setNewExternalUrl("");
     setNewStatus("draft");
     setNewNotes("");
     setCreateOpen(true);
-  }, [products, stores]);
+
+    if (!preferredProductId || selectedProduct) return;
+    const { id, signal } = createProductLookupRequest.next();
+    setCreateProductLookupStatus("loading");
+    void api.getProduct(encodeURIComponent(preferredProductId), { signal }).then((product) => {
+      if (!createProductLookupRequest.isCurrent(id)) return;
+      setNewProduct(product);
+      setCustomDisplayName((name) => name?.trim() ? name : null);
+      setCreateProductLookupStatus("idle");
+    }).catch(() => {
+      if (createProductLookupRequest.isCurrent(id)) setCreateProductLookupStatus("error");
+    }).finally(() => createProductLookupRequest.finish(id));
+  }, [products, stores, createProductLookupRequest]);
+
+  useEffect(() => {
+    const query = createProductQuery.trim();
+    if (!createOpen || !query) return;
+    const { id, signal } = createProductSearchRequest.next();
+    const timer = window.setTimeout(() => {
+      if (!createProductSearchRequest.isCurrent(id)) return;
+      void api.listProducts({ q: query, page: 1, pageSize: 100 }, { signal }).then(({ items }) => {
+        if (createProductSearchRequest.isCurrent(id)) setCreateProductSearch({ status: "success", items });
+      }).catch(() => {
+        if (createProductSearchRequest.isCurrent(id)) setCreateProductSearch({ status: "error" });
+      }).finally(() => createProductSearchRequest.finish(id));
+    }, 300);
+    return () => {
+      window.clearTimeout(timer);
+      createProductSearchRequest.abort();
+    };
+  }, [createOpen, createProductQuery, createProductSearchAttempt, createProductSearchRequest]);
 
   const autoCreateRequested = searchParams.get("action") === "new";
   const hasFilterParams =
@@ -229,8 +280,9 @@ export function ListingsPage() {
   }, [searchParams, location.key, autoCreateRequested, hasFilterParams]);
 
   useEffect(() => {
-    if (!autoCreateRequested || createBlockedReason || dupTarget || confirmDialog) return;
+    if (!autoCreateRequested) return;
     if (!createOpen) {
+      if (createBlockedReason || dupTarget || confirmDialog) return;
       openCreateModal(
         hasFilterParams ? searchParams.get("productId") ?? "" : productIdFilter,
         hasFilterParams ? searchParams.get("storeId") ?? "" : storeIdFilter
@@ -252,22 +304,40 @@ export function ListingsPage() {
       if (dupTarget && !duplicating) {
         setDupTarget(null);
       } else if (createOpen && !creating) {
-        setCreateOpen(false);
+        closeCreateModal();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [createOpen, creating, dupTarget, duplicating]);
+  }, [closeCreateModal, createOpen, creating, dupTarget, duplicating]);
+
+  const isSearchingCreateProducts = Boolean(createProductQuery.trim());
+  const createProductMatches = createProductSearch.status === "success" ? createProductSearch.items : [];
+  const createProductCandidates = isSearchingCreateProducts ? createProductMatches : products;
+  const createProductOptions = newProduct && !createProductCandidates.some((product) => product.id === newProduct.id)
+    ? [newProduct, ...createProductCandidates]
+    : createProductCandidates;
+  const newProductId = newProduct?.id ?? "";
+
+  const handleCreateProductQueryChange = (query: string) => {
+    createProductSearchRequest.abort();
+    setCreateProductQuery(query);
+    setCreateProductSearch({ status: "loading" });
+  };
+
+  const handleCreateProductChange = (productId: string) => {
+    createProductLookupRequest.abort();
+    setCreateProductLookupStatus("idle");
+    setNewProduct(createProductOptions.find((product) => product.id === productId) ?? null);
+    if (!customDisplayName?.trim()) setCustomDisplayName(null);
+  };
 
   const handleStoreChangeInCreate = (storeId: string) => {
     setNewStoreId(storeId);
-    const st = stores.find((s) => s.id === storeId);
-    if (st) {
-      setNewLanguage(st.defaultLanguage);
-      const prod = products.find((p) => p.id === newProductId);
-      if (prod && !newDisplayName.trim()) {
-        setNewDisplayName(`${prod.nameZh} · ${st.name}`);
-      }
+    const store = stores.find((item) => item.id === storeId);
+    if (store) {
+      setNewLanguage(store.defaultLanguage);
+      if (!customDisplayName?.trim()) setCustomDisplayName(null);
     }
   };
 
@@ -290,7 +360,7 @@ export function ListingsPage() {
         status: newStatus,
         notes: newNotes.trim()
       });
-      setCreateOpen(false);
+      closeCreateModal();
       navigate(`/listings/${created.id}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "创建上架链接失败");
@@ -701,13 +771,13 @@ export function ListingsPage() {
             role="dialog"
             aria-modal="true"
             aria-label="新建上架链接"
-            className="w-full max-w-lg rounded-xl border border-gray-200 bg-white p-5 shadow-xl"
+            className="max-h-full w-full max-w-lg overflow-y-auto overscroll-contain rounded-xl border border-gray-200 bg-white p-5 shadow-xl"
           >
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-base font-semibold text-gray-900">新建上架链接</h2>
               <button
                 type="button"
-                onClick={() => setCreateOpen(false)}
+                onClick={closeCreateModal}
                 className="rounded-md p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600"
               >
                 <X className="h-4 w-4" />
@@ -715,27 +785,61 @@ export function ListingsPage() {
             </div>
             <form onSubmit={(e) => void handleCreateListing(e)} className="space-y-3.5 text-xs">
               <div>
-                <label className="mb-1 block font-medium text-gray-700">关联商品 (SPU) *</label>
+                <label htmlFor="listing-create-product-search" className="mb-1 block font-medium text-gray-700">搜索商品</label>
+                <input
+                  id="listing-create-product-search"
+                  type="search"
+                  maxLength={200}
+                  value={createProductQuery}
+                  onChange={(e) => handleCreateProductQueryChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) e.preventDefault();
+                  }}
+                  placeholder="输入 SPU 或商品名称"
+                  className="w-full rounded-lg border border-gray-200 px-3 py-2 focus:border-blue-500 focus:outline-none"
+                />
+                <label htmlFor="listing-create-product" className="mt-2 mb-1 block font-medium text-gray-700">关联商品 (SPU) *</label>
                 <select
+                  id="listing-create-product"
                   required
                   value={newProductId}
-                  onChange={(e) => {
-                    setNewProductId(e.target.value);
-                    const prod = products.find((p) => p.id === e.target.value);
-                    const st = stores.find((s) => s.id === newStoreId);
-                    if (prod && st) {
-                      setNewDisplayName(`${prod.nameZh} · ${st.name}`);
-                    }
-                  }}
+                  onChange={(e) => handleCreateProductChange(e.target.value)}
                   className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2"
                 >
                   <option value="">请选择商品</option>
-                  {products.map((prod) => (
+                  {createProductOptions.map((prod) => (
                     <option key={prod.id} value={prod.id}>
                       {prod.spu} · {prod.nameZh}
                     </option>
                   ))}
                 </select>
+                {createProductLookupStatus === "loading" && (
+                  <p role="status" className="mt-1 text-gray-600">正在加载链接指定的商品…</p>
+                )}
+                {createProductLookupStatus === "error" && (
+                  <p role="alert" className="mt-1 text-rose-700">无法加载链接指定的商品，请搜索或手动选择商品。</p>
+                )}
+                {isSearchingCreateProducts && createProductSearch.status === "loading" && (
+                  <p role="status" className="mt-1 text-gray-600">正在搜索商品…</p>
+                )}
+                {isSearchingCreateProducts && createProductSearch.status === "error" && (
+                  <div className="mt-1 flex items-center gap-2 text-rose-700">
+                    <span role="alert">商品搜索失败。</span>
+                    <button
+                      type="button"
+                      className="font-medium underline"
+                      onClick={() => {
+                        setCreateProductSearch({ status: "loading" });
+                        setCreateProductSearchAttempt((attempt) => attempt + 1);
+                      }}
+                    >
+                      重试搜索
+                    </button>
+                  </div>
+                )}
+                {isSearchingCreateProducts && createProductSearch.status === "success" && createProductMatches.length === 0 && (
+                  <p role="status" className="mt-1 text-gray-600">没有匹配的商品</p>
+                )}
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
@@ -775,7 +879,7 @@ export function ListingsPage() {
                   type="text"
                   required
                   value={newDisplayName}
-                  onChange={(e) => setNewDisplayName(e.target.value)}
+                  onChange={(e) => setCustomDisplayName(e.target.value)}
                   placeholder="例如：猫眼太阳镜 · PH Shopee 主链"
                   className="w-full rounded-lg border border-gray-200 px-3 py-2 focus:border-blue-500 focus:outline-none"
                 />
@@ -827,7 +931,7 @@ export function ListingsPage() {
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setCreateOpen(false)}
+                  onClick={closeCreateModal}
                   className="rounded-lg border border-gray-200 px-3.5 py-2 font-medium text-gray-700 hover:bg-gray-50"
                 >
                   取消
