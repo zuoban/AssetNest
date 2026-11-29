@@ -31,6 +31,8 @@ interface SettingsPageProps {
 
 export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [settingsLoading, setSettingsLoading] = useState(true);
+  const [settingsLoadError, setSettingsLoadError] = useState<string | null>(null);
   const [backupPage, setBackupPage] = useState(1);
   const [backupResult, setBackupResult] = useState<PaginatedResponse<BackupRecord> | null>(null);
   const [backupsLoading, setBackupsLoading] = useState(true);
@@ -41,9 +43,6 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
   const backupLastPage = backupResult
     ? Math.max(1, Math.ceil(backupResult.total / backupResult.pageSize))
     : null;
-  const [trashRetentionDays, setTrashRetentionDays] = useState(30);
-  const [exportTtlHours, setExportTtlHours] = useState(72);
-  const [appTimezone, setAppTimezone] = useState("Asia/Shanghai");
   const [saving, setSaving] = useState(false);
   const [creatingBackup, setCreatingBackup] = useState<BackupKind | null>(null);
   const [restoringBackup, setRestoringBackup] = useState(false);
@@ -53,25 +52,25 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
   const restoreFileInputRef = useRef<HTMLInputElement | null>(null);
+  const settingsMutationInFlight = useRef(false);
 
   const [loadReq] = useState(() => new LatestRequestController());
   const [backupsReq] = useState(() => new LatestRequestController());
 
   const loadSettings = useCallback(async () => {
     const req = loadReq.next();
-    setError(null);
+    setSettingsLoading(true);
+    setSettingsLoadError(null);
     try {
       const res = await api.getSettings({ signal: req.signal });
       if (!loadReq.isCurrent(req.id)) return;
       setSettings(res);
-      setTrashRetentionDays(res.trashRetentionDays);
-      setExportTtlHours(res.exportTtlHours);
-      setAppTimezone(res.appTimezone);
     } catch (err) {
       if (!loadReq.isCurrent(req.id) || isAbortError(err)) return;
-      setError(err instanceof ApiClientError ? err.message : "加载设置失败");
+      setSettingsLoadError(err instanceof ApiClientError ? err.message : "加载设置失败");
     } finally {
       loadReq.finish(req.id);
+      if (loadReq.isCurrent(req.id)) setSettingsLoading(false);
     }
   }, [loadReq]);
 
@@ -120,6 +119,12 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
 
   const refreshBackups = () => setBackupRefreshVersion((version) => version + 1);
 
+  const refreshAfterRestore = () => {
+    refreshBackups();
+    void loadSettings();
+    void onTimezoneChanged?.().catch(() => setError("备份已恢复，但刷新显示时区失败"));
+  };
+
   const handleCreateBackup = async (kind: BackupKind) => {
     setCreatingBackup(kind);
     setError(null);
@@ -139,6 +144,7 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
   };
 
   const handleRestoreById = (backup: BackupRecord) => {
+    if (settingsMutationInFlight.current) return;
     setConfirmDialog({
       title: "从历史备份恢复数据",
       description:
@@ -147,6 +153,8 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
       confirmLabel: "进入维护模式并恢复",
       tone: "danger",
       onConfirm: async () => {
+        if (settingsMutationInFlight.current) return;
+        settingsMutationInFlight.current = true;
         setRestoringBackup(true);
         setError(null);
         setSavedMsg(null);
@@ -160,15 +168,12 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
           setSavedMsg(
             `备份恢复成功：已校验并切换数据库（Schema v${res.schemaVersion}），恢复 ${res.restoredFileCount} 个物理文件，重建 ${totalIndexed} 条 FTS 索引。`
           );
-          refreshBackups();
-          await loadSettings();
-          if (onTimezoneChanged) {
-            await onTimezoneChanged();
-          }
+          refreshAfterRestore();
         } catch (err) {
           setConfirmDialog(null);
           setError(err instanceof ApiClientError ? err.message : "从备份恢复失败");
         } finally {
+          settingsMutationInFlight.current = false;
           setRestoringBackup(false);
         }
       }
@@ -178,7 +183,7 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
   const handleRestoreFileChange = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (!file) return;
+    if (!file || settingsMutationInFlight.current) return;
     setConfirmDialog({
       title: "上传备份包并恢复",
       description:
@@ -187,6 +192,8 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
       confirmLabel: "上传并恢复",
       tone: "danger",
       onConfirm: async () => {
+        if (settingsMutationInFlight.current) return;
+        settingsMutationInFlight.current = true;
         setRestoringBackup(true);
         setError(null);
         setSavedMsg(null);
@@ -200,15 +207,12 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
           setSavedMsg(
             `上传备份恢复成功：已切换数据库（Schema v${res.schemaVersion}），恢复 ${res.restoredFileCount} 个物理文件，重建 ${totalIndexed} 条 FTS 索引。`
           );
-          refreshBackups();
-          await loadSettings();
-          if (onTimezoneChanged) {
-            await onTimezoneChanged();
-          }
+          refreshAfterRestore();
         } catch (err) {
           setConfirmDialog(null);
           setError(err instanceof ApiClientError ? err.message : "上传备份包恢复失败");
         } finally {
+          settingsMutationInFlight.current = false;
           setRestoringBackup(false);
         }
       }
@@ -231,16 +235,20 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
     }
   };
 
+  const canEditSettings = settings !== null && !settingsLoading && settingsLoadError === null;
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
+    if (!canEditSettings || confirmDialog || loadReq.isInFlight() || settingsMutationInFlight.current) return;
+    settingsMutationInFlight.current = true;
     setSaving(true);
     setError(null);
     setSavedMsg(null);
     try {
       const updated = await api.updateSettings({
-        trashRetentionDays,
-        exportTtlHours,
-        appTimezone
+        trashRetentionDays: settings.trashRetentionDays,
+        exportTtlHours: settings.exportTtlHours,
+        appTimezone: settings.appTimezone
       });
       setSettings(updated);
       setSavedMsg("设置已持久化保存到 SQLite");
@@ -250,6 +258,7 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "保存设置失败");
     } finally {
+      settingsMutationInFlight.current = false;
       setSaving(false);
     }
   };
@@ -281,77 +290,95 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
         onSubmit={(e) => void handleSubmit(e)}
         className="space-y-4 rounded-xl border border-gray-200 bg-white p-5"
       >
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-xs font-medium text-gray-700" htmlFor="trash-days">
-              回收站安全保留天数（1–365 天）
-            </label>
-            <input
-              id="trash-days"
-              type="number"
-              min={1}
-              max={365}
-              required
-              value={trashRetentionDays}
-              onChange={(e) => setTrashRetentionDays(Number(e.target.value))}
-              className="font-mono-tabular w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
-            />
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs font-medium text-gray-700" htmlFor="export-ttl">
-              上架导出包有效期（1–720 小时）
-            </label>
-            <input
-              id="export-ttl"
-              type="number"
-              min={1}
-              max={720}
-              required
-              value={exportTtlHours}
-              onChange={(e) => setExportTtlHours(Number(e.target.value))}
-              className="font-mono-tabular w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
-            />
-          </div>
-        </div>
-
-        <div>
-          <label className="mb-1 block text-xs font-medium text-gray-700" htmlFor="app-tz">
-            显示时区（IANA 时区，数据库内部统一存储 UTC）
-          </label>
-          <input
-            id="app-tz"
-            type="text"
-            required
-            value={appTimezone}
-            onChange={(e) => setAppTimezone(e.target.value)}
-            className="font-mono-tabular w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
-          />
-        </div>
-
-        {settings && (
-          <div className="rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-600">
-            当前默认存储 ID：
-            <span className="font-mono-tabular font-medium text-gray-900">
-              {settings.defaultStorageId}
-            </span>
-            {settings.initializedAt && (
-              <span className="ml-4">
-                初始化时间：{new Date(settings.initializedAt).toLocaleString("zh-CN")}
-              </span>
-            )}
+        {settingsLoading && (
+          <div className="flex items-center justify-between gap-2 text-xs text-gray-500">
+            <p role="status">正在加载设置…</p>
+            <button type="button" onClick={() => void loadSettings()} className="shrink-0 font-medium underline">
+              重新加载设置
+            </button>
           </div>
         )}
+        {settingsLoadError !== null && (
+          <div role="alert" className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{settingsLoadError}</span>
+            <button type="button" onClick={() => void loadSettings()} className="ml-auto shrink-0 font-medium underline">
+              重试加载设置
+            </button>
+          </div>
+        )}
+        {canEditSettings && (
+          <fieldset disabled={saving || restoringBackup || Boolean(confirmDialog)} className="min-w-0 space-y-4 disabled:opacity-60">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-gray-700" htmlFor="trash-days">
+                  回收站安全保留天数（1–365 天）
+                </label>
+                <input
+                  id="trash-days"
+                  type="number"
+                  min={1}
+                  max={365}
+                  required
+                  value={settings.trashRetentionDays}
+                  onChange={(e) => setSettings({ ...settings, trashRetentionDays: Number(e.target.value) })}
+                  className="font-mono-tabular w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                />
+              </div>
 
-        <div className="pt-1">
-          <button
-            type="submit"
-            disabled={saving}
-            className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
-          >
-            {saving ? "正在保存..." : "保存设置"}
-          </button>
-        </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-gray-700" htmlFor="export-ttl">
+                  上架导出包有效期（1–720 小时）
+                </label>
+                <input
+                  id="export-ttl"
+                  type="number"
+                  min={1}
+                  max={720}
+                  required
+                  value={settings.exportTtlHours}
+                  onChange={(e) => setSettings({ ...settings, exportTtlHours: Number(e.target.value) })}
+                  className="font-mono-tabular w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium text-gray-700" htmlFor="app-tz">
+                显示时区（IANA 时区，数据库内部统一存储 UTC）
+              </label>
+              <input
+                id="app-tz"
+                type="text"
+                required
+                value={settings.appTimezone}
+                onChange={(e) => setSettings({ ...settings, appTimezone: e.target.value })}
+                className="font-mono-tabular w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 focus:outline-none"
+              />
+            </div>
+
+            <div className="rounded-lg bg-gray-50 px-3 py-2 text-xs text-gray-600">
+              当前默认存储 ID：
+              <span className="font-mono-tabular font-medium text-gray-900">
+                {settings.defaultStorageId}
+              </span>
+              {settings.initializedAt && (
+                <span className="ml-4">
+                  初始化时间：{new Date(settings.initializedAt).toLocaleString("zh-CN")}
+                </span>
+              )}
+            </div>
+
+            <div className="pt-1">
+              <button
+                type="submit"
+                className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-50"
+              >
+                {saving ? "正在保存..." : "保存设置"}
+              </button>
+            </div>
+          </fieldset>
+        )}
       </form>
 
       <section className="space-y-4 rounded-xl border border-gray-200 bg-white p-5">
@@ -394,8 +421,10 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
             />
             <button
               type="button"
-              disabled={restoringBackup}
-              onClick={() => restoreFileInputRef.current?.click()}
+              disabled={saving || restoringBackup}
+              onClick={() => {
+                if (!settingsMutationInFlight.current) restoreFileInputRef.current?.click();
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
             >
               <Upload className="h-3.5 w-3.5" />
@@ -519,7 +548,7 @@ export function SettingsPage({ onTimezoneChanged }: SettingsPageProps) {
                           </a>
                           <button
                             type="button"
-                            disabled={restoringBackup}
+                            disabled={saving || restoringBackup}
                             onClick={() => void handleRestoreById(item)}
                             className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
                           >

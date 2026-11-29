@@ -4,6 +4,7 @@ import type { AuthMeResponse } from "../shared/types";
 import { api, ApiClientError } from "./api/client";
 import { Layout } from "./components/Layout";
 import { RouteErrorBoundary } from "./components/RouteErrorBoundary";
+import { LatestRequestController } from "./utils/asyncControl";
 
 const AssetsPage = lazy(() =>
   import("./pages/AssetsPage").then((m) => ({ default: m.AssetsPage }))
@@ -85,19 +86,24 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [auth, setAuth] = useState<AuthMeResponse | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [authReq] = useState(() => new LatestRequestController());
 
   const refreshAuthState = useCallback(async () => {
+    const req = authReq.next();
+    const options = { signal: req.signal };
     setBootError(null);
     try {
-      const status = await api.getAuthStatus();
+      const status = await api.getAuthStatus(options);
+      if (!authReq.isCurrent(req.id)) return;
       if (status.authEnabled && !status.authenticated) {
         setAuth(null);
         return;
       }
       try {
-        const me = await api.getMe();
-        setAuth(me);
+        const me = await api.getMe(options);
+        if (authReq.isCurrent(req.id)) setAuth(me);
       } catch (err) {
+        if (!authReq.isCurrent(req.id)) return;
         if (err instanceof ApiClientError && err.status === 401) {
           setAuth(null);
         } else {
@@ -105,18 +111,24 @@ export function App() {
         }
       }
     } catch (err) {
-      setBootError(err instanceof Error ? err.message : "无法连接到 AssetNest 服务");
+      if (authReq.isCurrent(req.id)) {
+        setBootError(err instanceof Error ? err.message : "无法连接到 AssetNest 服务");
+      }
     } finally {
-      setLoading(false);
+      authReq.finish(req.id);
+      if (authReq.isCurrent(req.id)) setLoading(false);
     }
-  }, []);
+  }, [authReq]);
 
   useEffect(() => {
     void refreshAuthState();
-  }, [refreshAuthState]);
+    return () => authReq.abort();
+  }, [authReq, refreshAuthState]);
 
   const handleLogout = async () => {
     await api.logout();
+    authReq.abort();
+    setBootError(null);
     setAuth(null);
   };
 
