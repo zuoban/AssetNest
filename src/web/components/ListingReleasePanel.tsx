@@ -26,6 +26,7 @@ import type {
 } from "../../shared/types";
 import { api, ApiClientError, isAbortError } from "../api/client";
 import { LatestRequestController, startSafePolling } from "../utils/asyncControl";
+import { getEffectiveExportStatus, useExportExpiryClock } from "../utils/exportExpiry";
 import { formatBytes, formatDateTime } from "../utils/format";
 import { formatValidationCode, VALIDATION_TARGET_LABELS } from "../utils/labels";
 import { ReleaseExportHistory } from "./ReleaseExportHistory";
@@ -216,6 +217,7 @@ function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanel
     return () => validationReq.abort();
   }, [runValidation, validationReq]);
 
+  const exportNow = useExportExpiryClock(releases.map((rel) => rel.latestExport));
   const hasRunningExport = releases.some(
     (rel) => rel.latestExport?.status === "queued" || rel.latestExport?.status === "running"
   );
@@ -583,6 +585,7 @@ function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanel
               const expanded = expandedReleaseId === rel.id;
               const detail = releaseDetailsMap[rel.id];
               const latestExp = rel.latestExport;
+              const exportStatus = latestExp && getEffectiveExportStatus(latestExp, exportNow);
               const exporting = exportingReleaseIds.has(rel.id);
 
               return (
@@ -621,7 +624,7 @@ function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanel
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
-                      {latestExp?.status === "ready" && (
+                      {latestExp && exportStatus === "ready" && (
                         <a
                           href={api.exportDownloadUrl(latestExp.id)}
                           className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700"
@@ -631,18 +634,18 @@ function ListingReleasePanelContent({ listing, onFixAsset }: ListingReleasePanel
                           {latestExp.sizeBytes ? ` (${formatBytes(latestExp.sizeBytes)})` : ""}
                         </a>
                       )}
-                      {(latestExp?.status === "queued" || latestExp?.status === "running") && (
+                      {(exportStatus === "queued" || exportStatus === "running") && (
                         <span className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-medium text-blue-700">
                           <RefreshCw className="h-3 w-3 animate-spin" />
                           ZIP 打包中...
                         </span>
                       )}
-                      {latestExp?.status === "expired" && (
+                      {exportStatus === "expired" && (
                         <span className="rounded border border-gray-200 bg-gray-100 px-2 py-1 text-[11px] text-gray-600">
                           上次 ZIP 已过期
                         </span>
                       )}
-                      {latestExp?.status === "failed" && (
+                      {latestExp && exportStatus === "failed" && (
                         <span
                           className="rounded border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] text-rose-700"
                           title={latestExp.lastError ?? ""}

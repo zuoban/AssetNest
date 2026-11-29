@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { ExportRecord, PaginatedResponse } from "../../shared/types";
 import { api, ApiClientError, isAbortError } from "../api/client";
 import { LatestRequestController, startSafePolling } from "../utils/asyncControl";
+import { getEffectiveExportStatus, useExportExpiryClock } from "../utils/exportExpiry";
 import { formatDateTime } from "../utils/format";
 
 const PAGE_SIZE = 20;
@@ -20,7 +21,7 @@ export function ReleaseExportHistory({ releaseId, latestExport }: {
   const [page, setPage] = useState(1);
   const [result, setResult] = useState<PaginatedResponse<ExportRecord> | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [now, setNow] = useState(Date.now);
+  const now = useExportExpiryClock(result?.items);
   const [request] = useState(() => new LatestRequestController());
   const latestId = latestExport?.id;
   const latestStatus = latestExport?.status;
@@ -31,7 +32,6 @@ export function ReleaseExportHistory({ releaseId, latestExport }: {
     try {
       const data = await api.listReleaseExports(releaseId, page, PAGE_SIZE, { signal: req.signal });
       if (!request.isCurrent(req.id)) return;
-      setNow(Date.now());
       setResult(data);
       setError(null);
     } catch (err) {
@@ -54,19 +54,6 @@ export function ReleaseExportHistory({ releaseId, latestExport }: {
       if (!request.isInFlight()) return load(signal);
     }, 1500);
   }, [hasRunningExport, load, request]);
-
-  useEffect(() => {
-    const nextExpiry = result?.items.reduce((earliest, item) => {
-      if (item.status !== "ready" || !item.expiresAt) return earliest;
-      const expiresAt = Date.parse(item.expiresAt);
-      return expiresAt > now ? Math.min(earliest, expiresAt) : earliest;
-    }, Infinity);
-    if (nextExpiry === undefined || !Number.isFinite(nextExpiry)) return;
-
-    // Browser timers clamp delays above the signed 32-bit limit.
-    const timer = window.setTimeout(() => setNow(Date.now()), Math.min(nextExpiry - Date.now(), 2_147_483_647));
-    return () => window.clearTimeout(timer);
-  }, [now, result]);
 
   function changePage(nextPage: number) {
     request.abort();
@@ -92,9 +79,7 @@ export function ReleaseExportHistory({ releaseId, latestExport }: {
       {!result && !error && <div role="status">正在加载 ZIP 导出记录…</div>}
       {result?.items.length === 0 && <div>{result.total === 0 ? "暂无 ZIP 导出记录" : "本页没有导出记录"}</div>}
       {result?.items.map((exp) => {
-        const status = exp.status === "ready" && exp.expiresAt && Date.parse(exp.expiresAt) <= now
-          ? "expired"
-          : exp.status;
+        const status = getEffectiveExportStatus(exp, now);
         return (
           <div key={exp.id} className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 py-0.5">
             <span className="min-w-0 truncate" title={exp.fileName}>{exp.fileName}</span>
