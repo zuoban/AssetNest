@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   AlertCircle,
@@ -38,7 +38,7 @@ import { AssetLightbox } from "../components/AssetLightbox";
 import { BatchAssetUpload, type PreparedUploadOptions } from "../components/BatchAssetUpload";
 import { ConfirmDialog, type ConfirmDialogState } from "../components/ConfirmDialog";
 import { ProductCostFields } from "../components/ProductCostFields";
-import { parseProductCostDraft, productCostKeys, toProductCostDraft } from "../utils/productCosts";
+import { parseProductCostDraft, toProductCostDraft } from "../utils/productCosts";
 import { recordRecentVisit } from "../utils/commandPalette";
 import {
   formatAspectRatio,
@@ -54,6 +54,43 @@ interface SpecRow {
   specKey: string;
   specValue: string;
   unit: string;
+}
+
+type OverviewDraft = Required<Omit<Parameters<typeof api.updateProduct>[1], "coverVersionId" | "specs">> & {
+  specs: SpecRow[];
+};
+
+function normalizeOverview(draft: OverviewDraft) {
+  return {
+    spu: draft.spu.trim(),
+    nameZh: draft.nameZh.trim(),
+    nameEn: draft.nameEn.trim(),
+    category: draft.category.trim(),
+    brandModel: draft.brandModel.trim(),
+    supplierName: draft.supplierName.trim(),
+    supplierUrl: draft.supplierUrl.trim(),
+    status: draft.status,
+    notes: draft.notes.trim(),
+    purchasePrice: draft.purchasePrice,
+    seaFreightRate: draft.seaFreightRate,
+    unitsPerCarton: draft.unitsPerCarton,
+    cartonLengthCm: draft.cartonLengthCm,
+    cartonWidthCm: draft.cartonWidthCm,
+    cartonHeightCm: draft.cartonHeightCm,
+    appearanceConstraints: Object.fromEntries(
+      Object.entries(draft.appearanceConstraints ?? {})
+        .filter(([, value]) => value !== "")
+        .sort(([a], [b]) => a.localeCompare(b))
+    ),
+    specs: draft.specs
+      .map((row) => ({
+        specKey: row.specKey.trim(),
+        specValue: row.specValue.trim(),
+        unit: row.unit.trim()
+      }))
+      .filter((row) => row.specKey && row.specValue)
+      .map((row, position) => ({ ...row, position }))
+  };
 }
 
 interface AttrRow {
@@ -72,6 +109,10 @@ function parseProductTab(raw: string | null): ProductDetailTab {
 
 export function ProductDetailPage() {
   const { id } = useParams<{ id: string }>();
+  return <ProductDetailContent key={id} id={id} />;
+}
+
+function ProductDetailContent({ id }: { id: string | undefined }) {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -101,6 +142,13 @@ export function ProductDetailPage() {
   const [specs, setSpecs] = useState<SpecRow[]>([]);
   const [constraints, setConstraints] = useState<AppearanceConstraints>({});
   const [saving, setSaving] = useState(false);
+  const overviewEditVersion = useRef(0);
+  const savedOverviewVersion = useRef(0);
+  const overviewBaseline = useRef<ReturnType<typeof normalizeOverview> | null>(null);
+
+  const markOverviewEdited = () => {
+    overviewEditVersion.current += 1;
+  };
 
   // Delete confirmation
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -158,6 +206,7 @@ export function ProductDetailPage() {
   );
 
   const syncFormFromProduct = (detail: ProductDetail) => {
+    overviewBaseline.current = normalizeOverview(detail);
     setSpu(detail.spu);
     setNameZh(detail.nameZh);
     setNameEn(detail.nameEn);
@@ -177,8 +226,10 @@ export function ProductDetailPage() {
   };
 
   const [loadAllReq] = useState(() => new LatestRequestController());
+  const pageActive = useRef(false);
 
   const loadAll = useCallback(async () => {
+    if (!pageActive.current) return;
     if (!id) {
       loadAllReq.abort();
       setLoading(false);
@@ -197,7 +248,9 @@ export function ProductDetailPage() {
       ]);
       if (!loadAllReq.isCurrent(req.id)) return;
       setProduct(detail);
-      syncFormFromProduct(detail);
+      if (overviewEditVersion.current === savedOverviewVersion.current) {
+        syncFormFromProduct(detail);
+      }
       recordRecentVisit({
         kind: "product",
         title: detail.nameZh,
@@ -229,8 +282,10 @@ export function ProductDetailPage() {
   }, [id, loadAllReq]);
 
   useEffect(() => {
+    pageActive.current = true;
     void loadAll();
     return () => {
+      pageActive.current = false;
       loadAllReq.abort();
     };
   }, [loadAll, loadAllReq]);
@@ -285,43 +340,50 @@ export function ProductDetailPage() {
 
   const handleSaveOverview = async (event: FormEvent) => {
     event.preventDefault();
-    if (!id || !product) return;
+    const baseline = overviewBaseline.current;
+    if (!id || !product || !baseline || saving) return;
     const { values: costs, errors: costErrors } = parseProductCostDraft(costDraft);
     if (Object.keys(costErrors).length > 0) return;
 
-    const changedCosts = Object.fromEntries(
-      productCostKeys.filter((key) => costs[key] !== product[key]).map((key) => [key, costs[key]])
-    );
-    setSaving(true);
+    const submitted = normalizeOverview({
+      ...costs, spu, nameZh, nameEn, category, brandModel, supplierName, supplierUrl,
+      status, notes, appearanceConstraints: constraints, specs
+    });
+    const submittedVersion = overviewEditVersion.current;
+    const changes = (Object.keys(submitted) as Array<keyof typeof submitted>)
+      .filter((key) => JSON.stringify(submitted[key]) !== JSON.stringify(baseline[key]));
     setError(null);
     setNotice(null);
-    try {
-      const cleanSpecs = specs
-        .map((row, idx) => ({
-          specKey: row.specKey.trim(),
-          specValue: row.specValue.trim(),
-          unit: row.unit.trim(),
-          position: idx
-        }))
-        .filter((row) => row.specKey && row.specValue);
+    if (changes.length === 0) {
+      savedOverviewVersion.current = submittedVersion;
+      syncFormFromProduct(product);
+      return;
+    }
 
-      const updated = await api.updateProduct(id, {
-        ...changedCosts,
-        spu: spu.trim(),
-        nameZh: nameZh.trim(),
-        nameEn: nameEn.trim(),
-        category: category.trim(),
-        brandModel: brandModel.trim(),
-        supplierName: supplierName.trim(),
-        supplierUrl: supplierUrl.trim(),
-        status,
-        notes: notes.trim(),
-        appearanceConstraints: constraints,
-        specs: cleanSpecs
+    const patch = Object.fromEntries(changes.map((key) => [key, submitted[key]]));
+    setSaving(true);
+    try {
+      const updated = await api.updateProduct(id, patch);
+      if (!pageActive.current) return;
+      // A child refresh may already have loaded newer SKU or image data.
+      setProduct((current) => current && {
+        ...updated,
+        skus: current.skus,
+        skuCount: current.skuCount,
+        assetCount: current.assetCount,
+        coverVersionId: current.coverVersionId,
+        coverAssetId: current.coverAssetId
       });
-      setProduct(updated);
-      syncFormFromProduct(updated);
+      savedOverviewVersion.current = submittedVersion;
+      if (overviewEditVersion.current === submittedVersion) {
+        syncFormFromProduct(updated);
+      } else {
+        // Compare further edits against what the user submitted, including deliberate reversions.
+        overviewBaseline.current = submitted;
+      }
       setNotice("商品信息与规格已保存");
+      // A read started before the save completed may still contain the old overview.
+      if (loadAllReq.isInFlight()) void loadAll();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "保存失败");
     } finally {
@@ -457,8 +519,13 @@ export function ProductDetailPage() {
     setError(null);
     try {
       const updated = await api.updateProduct(id, { coverVersionId: asset.currentVersionId });
-      setProduct(updated);
+      setProduct((current) => current && {
+        ...current,
+        coverVersionId: updated.coverVersionId,
+        coverAssetId: updated.coverAssetId
+      });
       setNotice(`已将「${asset.name}」设为商品封面图`);
+      if (loadAllReq.isInFlight()) void loadAll();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "设置封面失败");
     }
@@ -714,7 +781,7 @@ export function ProductDetailPage() {
       </div>
 
       {tab === "overview" && (
-        <form onSubmit={handleSaveOverview} className="space-y-4 text-xs">
+        <form onChangeCapture={markOverviewEdited} onSubmit={handleSaveOverview} className="space-y-4 text-xs">
           <section className="rounded-xl border border-gray-200 bg-white p-5">
             <div className="mb-3.5 flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-gray-900">商品主数据</h2>
@@ -828,9 +895,10 @@ export function ProductDetailPage() {
               <h2 className="text-sm font-semibold text-gray-900">公共规格参数</h2>
               <button
                 type="button"
-                onClick={() =>
-                  setSpecs((prev) => [...prev, { specKey: "", specValue: "", unit: "" }])
-                }
+                onClick={() => {
+                  markOverviewEdited();
+                  setSpecs((prev) => [...prev, { specKey: "", specValue: "", unit: "" }]);
+                }}
                 className="inline-flex items-center gap-1 font-medium text-blue-600 hover:text-blue-700"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -881,13 +949,14 @@ export function ProductDetailPage() {
                   />
                   <button
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
+                      markOverviewEdited();
                       setSpecs((prev) =>
                         prev.length > 1
                           ? prev.filter((_, i) => i !== idx)
                           : [{ specKey: "", specValue: "", unit: "" }]
-                      )
-                    }
+                      );
+                    }}
                     className="flex items-center justify-center rounded-lg border border-gray-200 text-gray-400 hover:border-rose-200 hover:text-rose-600"
                     title="删除行"
                   >
