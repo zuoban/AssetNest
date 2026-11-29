@@ -70,6 +70,15 @@ import {
 type QuickView = "all" | "favorite" | "unfiled";
 
 const ASSET_PAGE_SIZE = 200;
+const PRODUCT_PAGE_SIZE = 100;
+const PRODUCT_SEARCH_DEBOUNCE_MS = 300;
+const EMPTY_PRODUCTS: ProductSummary[] = [];
+
+type ProductSearchResult = { items: ProductSummary[] } | { error: true };
+
+function productOptionLabel(product: ProductSummary) {
+  return `${product.spu} · ${product.nameZh}`;
+}
 
 const ASSET_GROUP_LABELS: Record<AssetSetKind, string> = {
   carousel: "轮播图组",
@@ -96,7 +105,8 @@ export function AssetsPage() {
   // Taxonomy & reference lists
   const [folders, setFolders] = useState<FolderRecord[]>([]);
   const [tags, setTags] = useState<TagRecord[]>([]);
-  const [products, setProducts] = useState<ProductSummary[]>([]);
+  const [defaultProducts, setDefaultProducts] = useState<ProductSummary[] | null>(null);
+  const products = defaultProducts ?? EMPTY_PRODUCTS;
   const [storages, setStorages] = useState<StorageProviderSummary[]>([]);
   const [stores, setStores] = useState<StoreRecord[]>([]);
 
@@ -115,6 +125,10 @@ export function AssetsPage() {
   const [tagId, setTagId] = useState<string>(searchParams.get("tagId") || "");
   const [storageId, setStorageId] = useState<string>("");
   const [productId, setProductId] = useState<string>(searchParams.get("productId") || "");
+  const [productSearch, setProductSearch] = useState("");
+  const [productSearchAttempt, setProductSearchAttempt] = useState(0);
+  const [productSearchResult, setProductSearchResult] = useState<ProductSearchResult | null>(null);
+  const [resolvedProducts, setResolvedProducts] = useState(() => new Map<string, ProductSummary>());
   const [storeId, setStoreId] = useState<string>(searchParams.get("storeId") || "");
   const [assetType, setAssetType] = useState<AssetType | "">("");
   const [query, setQuery] = useState(searchParams.get("q") || "");
@@ -206,6 +220,7 @@ export function AssetsPage() {
     return () => observer.disconnect();
   }, []);
 
+  const [productSearchReq] = useState(() => new LatestRequestController());
   const [taxonomyReq] = useState(() => new LatestRequestController());
   const [assetsReq] = useState(() => new LatestRequestController());
   const [activeAssetReq] = useState(() => new LatestRequestController());
@@ -216,7 +231,7 @@ export function AssetsPage() {
       const [folderRes, tagRes, productRes, storageRes, storeRes] = await Promise.allSettled([
         api.listFolders({ signal: req.signal }),
         api.listTags(undefined, { signal: req.signal }),
-        api.listProducts({ page: 1, pageSize: 100 }, { signal: req.signal }),
+        api.listProducts({ page: 1, pageSize: PRODUCT_PAGE_SIZE }, { signal: req.signal }),
         api.getStorageProviders({ signal: req.signal }),
         api.listStores({}, { signal: req.signal })
       ]);
@@ -227,8 +242,11 @@ export function AssetsPage() {
       else if (!isAbortError(folderRes.reason)) failures.push("文件夹");
       if (tagRes.status === "fulfilled") setTags(tagRes.value.items);
       else if (!isAbortError(tagRes.reason)) failures.push("标签");
-      if (productRes.status === "fulfilled") setProducts(productRes.value.items);
-      else if (!isAbortError(productRes.reason)) failures.push("商品");
+      if (productRes.status === "fulfilled") setDefaultProducts(productRes.value.items);
+      else if (!isAbortError(productRes.reason)) {
+        setDefaultProducts((prev) => prev ?? EMPTY_PRODUCTS);
+        failures.push("商品");
+      }
       if (storageRes.status === "fulfilled") setStorages(storageRes.value.items);
       else if (!isAbortError(storageRes.reason)) failures.push("存储位置");
       if (storeRes.status === "fulfilled") setStores(storeRes.value.items);
@@ -248,6 +266,84 @@ export function AssetsPage() {
       taxonomyReq.abort();
     };
   }, [loadTaxonomy, taxonomyReq]);
+
+  const productSearchQuery = productSearch.trim();
+
+  const changeProductSearch = (value: string) => {
+    if (value.trim() !== productSearchQuery) {
+      productSearchReq.abort();
+      setProductSearchResult(null);
+    }
+    setProductSearch(value);
+  };
+
+  useEffect(() => {
+    if (!productSearchQuery) return;
+    const req = productSearchReq.next();
+    const timer = window.setTimeout(async () => {
+      try {
+        const { items } = await api.listProducts(
+          { q: productSearchQuery, page: 1, pageSize: PRODUCT_PAGE_SIZE },
+          { signal: req.signal }
+        );
+        if (productSearchReq.isCurrent(req.id)) setProductSearchResult({ items });
+      } catch (err) {
+        if (productSearchReq.isCurrent(req.id) && !isAbortError(err)) {
+          setProductSearchResult({ error: true });
+        }
+      } finally {
+        productSearchReq.finish(req.id);
+      }
+    }, PRODUCT_SEARCH_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      productSearchReq.abort();
+    };
+  }, [productSearchAttempt, productSearchQuery, productSearchReq]);
+
+  const productSearchItems = productSearchResult && "items" in productSearchResult
+    ? productSearchResult.items
+    : undefined;
+  const productOptions = productSearchQuery ? productSearchItems ?? EMPTY_PRODUCTS : products;
+  const defaultSelectedProduct = products.find((product) => product.id === productId);
+  const defaultUploadProduct = products.find((product) => product.id === uploadTargetProductId);
+  const selectedProduct = defaultSelectedProduct ?? resolvedProducts.get(productId);
+  const uploadProduct = defaultUploadProduct ?? resolvedProducts.get(uploadTargetProductId);
+  const extraUploadProductIds = [...new Set([
+    !defaultSelectedProduct ? productId : "",
+    !defaultUploadProduct ? uploadTargetProductId : ""
+  ].filter(Boolean))];
+  const missingProductId = defaultProducts && !selectedProduct ? productId : "";
+  const missingUploadProductId = defaultProducts && uploadModalOpen && !uploadProduct ? uploadTargetProductId : "";
+
+  useEffect(() => {
+    const ids = [...new Set([missingProductId, missingUploadProductId].filter(Boolean))];
+    if (ids.length === 0) return;
+    const controller = new AbortController();
+    void Promise.allSettled(ids.map((id) => api.getProduct(encodeURIComponent(id), { signal: controller.signal })))
+      .then((results) => {
+        if (controller.signal.aborted) return;
+        const found = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+        if (found.length === 0) return;
+        setResolvedProducts((prev) => {
+          const next = new Map(prev);
+          for (const product of found) next.set(product.id, product);
+          return next;
+        });
+      });
+    return () => controller.abort();
+  }, [missingProductId, missingUploadProductId]);
+
+  const selectProductFilter = (id: string) => {
+    const product = productOptions.find((option) => option.id === id);
+    if (product) setResolvedProducts((prev) => new Map(prev).set(id, product));
+    setProductId(id);
+    const nextParams = new URLSearchParams(searchParams);
+    if (id) nextParams.set("productId", id);
+    else nextParams.delete("productId");
+    skipNextUrlSyncRef.current = true;
+    setSearchParams(nextParams, { replace: true });
+  };
 
   const filters = useMemo(() => ({
     q: query.trim() || undefined,
@@ -419,7 +515,8 @@ export function AssetsPage() {
       productId ||
       storeId ||
       assetType ||
-      query.trim()
+      query.trim() ||
+      productSearch
   );
 
   useEffect(() => {
@@ -488,6 +585,7 @@ export function AssetsPage() {
     setTagId("");
     setStorageId("");
     setProductId("");
+    changeProductSearch("");
     setStoreId("");
     setAssetType("");
     setQuery("");
@@ -1245,26 +1343,54 @@ export function AssetsPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              <input
+                type="search"
+                aria-label="搜索商品筛选项"
+                placeholder="搜索 SPU / 商品名"
+                maxLength={200}
+                value={productSearch}
+                onChange={(e) => changeProductSearch(e.target.value)}
+                className="w-36 rounded-lg border border-gray-200 bg-white px-2 py-1 text-xs text-gray-700 focus:border-blue-500 focus:outline-none"
+              />
               <select
+                aria-label="商品筛选"
                 value={productId}
-                onChange={(e) => {
-                  const nextVal = e.target.value;
-                  setProductId(nextVal);
-                  const nextParams = new URLSearchParams(searchParams);
-                  if (nextVal) nextParams.set("productId", nextVal);
-                  else nextParams.delete("productId");
-                  skipNextUrlSyncRef.current = true;
-                  setSearchParams(nextParams, { replace: true });
-                }}
+                onChange={(e) => selectProductFilter(e.target.value)}
+                title={selectedProduct ? productOptionLabel(selectedProduct) : undefined}
                 className="max-w-[132px] rounded-lg border border-gray-200 bg-white px-2 py-1 text-xs text-gray-700 focus:border-blue-500 focus:outline-none"
               >
                 <option value="">全部商品</option>
-                {products.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.spu} · {p.nameZh}
+                {productId && !productOptions.some((product) => product.id === productId) && (
+                  <option value={productId}>
+                    {selectedProduct ? productOptionLabel(selectedProduct) : `商品 ID：${productId}`}
+                  </option>
+                )}
+                {productOptions.map((product) => (
+                  <option key={product.id} value={product.id}>
+                    {productOptionLabel(product)}
                   </option>
                 ))}
               </select>
+              <span role="status" className="text-gray-600 empty:hidden">
+                {productSearchQuery && (
+                  !productSearchResult ? "正在搜索商品…"
+                    : "error" in productSearchResult ? "商品搜索失败"
+                    : productSearchResult.items.length === 0 ? "未找到匹配商品"
+                    : null
+                )}
+              </span>
+              {productSearchQuery && productSearchResult && "error" in productSearchResult && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProductSearchResult(null);
+                    setProductSearchAttempt((attempt) => attempt + 1);
+                  }}
+                  className="rounded px-1 py-0.5 text-blue-700 underline hover:text-blue-900"
+                >
+                  重试商品搜索
+                </button>
+              )}
 
               {stores.length > 0 && (
                 <select
@@ -2233,17 +2359,22 @@ export function AssetsPage() {
           fields={(busy) => (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block font-medium text-gray-700">关联商品（选填）</label>
+                <label htmlFor="upload-target-product" className="mb-1 block font-medium text-gray-700">关联商品（选填）</label>
                 <select
+                  id="upload-target-product"
                   disabled={busy}
                   value={uploadTargetProductId}
                   onChange={(e) => setUploadTargetProductId(e.target.value)}
                   className="w-full rounded-lg border border-gray-200 bg-white px-2.5 py-2 focus:border-blue-500 focus:outline-none"
                 >
                   <option value="">暂不关联商品</option>
-                  {products.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.spu} · {p.nameZh}
+                  {extraUploadProductIds.map((id) => {
+                    const product = resolvedProducts.get(id);
+                    return <option key={id} value={id}>{product ? productOptionLabel(product) : `商品 ID：${id}`}</option>;
+                  })}
+                  {products.map((product) => (
+                    <option key={product.id} value={product.id}>
+                      {productOptionLabel(product)}
                     </option>
                   ))}
                 </select>
