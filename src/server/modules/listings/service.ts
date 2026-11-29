@@ -182,7 +182,7 @@ export function listListings(
     .prepare(
       `${LISTING_SUMMARY_SELECT}
        WHERE ${whereSql}
-       ORDER BY l.updated_at DESC, l.created_at DESC
+       ORDER BY l.updated_at DESC, l.created_at DESC, l.id DESC
        LIMIT ? OFFSET ?`
     )
     .all(...params, query.pageSize, offset) as unknown as ListingSummaryRow[];

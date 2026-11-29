@@ -100,6 +100,64 @@ interface AttrRow {
 
 type ProductDetailTab = "overview" | "skus" | "assets" | "listings";
 
+export const DETAIL_ASSETS_PAGE_SIZE = 60;
+export const DETAIL_LISTINGS_PAGE_SIZE = 24;
+
+export interface CompareAssetOption {
+  id: string;
+  name: string;
+  versionNo: number;
+}
+
+/** Computes total page count (at least 1) for a paginated detail section. */
+export function getDetailTotalPages(total: number, pageSize: number): number {
+  return Math.max(1, Math.ceil(total / Math.max(1, pageSize)));
+}
+
+/** Clamps a requested page number to the valid range [1, totalPages]. */
+export function clampDetailPage(page: number, total: number, pageSize: number): number {
+  const normalized = Number.isFinite(page) ? Math.floor(page) : 1;
+  return Math.min(Math.max(1, normalized), getDetailTotalPages(total, pageSize));
+}
+
+/** Fetches a paginated slice, re-fetching if concurrent deletions shrink total pages below the target. */
+export async function fetchClampedPage<T>(
+  requestedPage: number,
+  pageSize: number,
+  loadPage: (page: number) => Promise<{ items: T[]; total: number }>,
+  options?: {
+    onPageSelected?: (page: number) => void;
+    isCancelled?: () => boolean;
+  }
+): Promise<{ page: number; items: T[]; total: number } | null> {
+  let page = Math.max(1, Number.isFinite(requestedPage) ? Math.floor(requestedPage) : 1);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    options?.onPageSelected?.(page);
+    const res = await loadPage(page);
+    if (options?.isCancelled?.()) return null;
+    const clamped = clampDetailPage(page, res.total, pageSize);
+    if (clamped === page) {
+      return { page, items: res.items, total: res.total };
+    }
+    page = clamped;
+  }
+  options?.onPageSelected?.(1);
+  const fallback = await loadPage(1);
+  if (options?.isCancelled?.()) return null;
+  return { page: 1, items: fallback.items, total: fallback.total };
+}
+
+/** Keeps an active compared image available in the dropdown across asset page flips. */
+export function mergeCompareImageOptions<T extends CompareAssetOption>(
+  imageAssets: T[],
+  selected: CompareAssetOption | null
+): CompareAssetOption[] {
+  if (!selected || imageAssets.some((item) => item.id === selected.id)) {
+    return imageAssets;
+  }
+  return [selected, ...imageAssets];
+}
+
 function parseProductTab(raw: string | null): ProductDetailTab {
   if (raw === "skus" || raw === "assets" || raw === "listings") {
     return raw;
@@ -118,8 +176,20 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
 
   const [product, setProduct] = useState<ProductDetail | null>(null);
   const [assets, setAssets] = useState<AssetListItem[]>([]);
+  const [assetsTotal, setAssetsTotal] = useState<number | null>(null);
+  const [assetsPage, setAssetsPage] = useState(1);
+  const assetsTargetPageRef = useRef(1);
+  const [assetsLoading, setAssetsLoading] = useState(false);
+  const [assetsError, setAssetsError] = useState<{ page: number; message: string } | null>(null);
+  const [assetsReq] = useState(() => new LatestRequestController());
   const [masterImages, setMasterImages] = useState<ProductMasterImageRecord[]>([]);
   const [listings, setListings] = useState<ListingSummary[]>([]);
+  const [listingsTotal, setListingsTotal] = useState<number | null>(null);
+  const [listingsPage, setListingsPage] = useState(1);
+  const listingsTargetPageRef = useRef(1);
+  const [listingsLoading, setListingsLoading] = useState(false);
+  const [listingsError, setListingsError] = useState<{ page: number; message: string } | null>(null);
+  const [listingsReq] = useState(() => new LatestRequestController());
   const [stores, setStores] = useState<StoreRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -179,6 +249,12 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
   const [unlockTarget, setUnlockTarget] = useState<ProductMasterImageRecord | null>(null);
   const [unlockNote, setUnlockNote] = useState("");
   const [replacementVersionId, setReplacementVersionId] = useState("");
+  const [selectedReplacementOption, setSelectedReplacementOption] = useState<{
+    id: string;
+    currentVersionId: string;
+    name: string;
+    versionNo: number;
+  } | null>(null);
   const [replacementAngle, setReplacementAngle] = useState("");
   const [replacementLockNote, setReplacementLockNote] = useState("");
   const [unlockSubmitting, setUnlockSubmitting] = useState(false);
@@ -187,6 +263,7 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
   const [compareOpen, setCompareOpen] = useState(false);
   const [selectedMasterId, setSelectedMasterId] = useState<string>("");
   const [compareAssetId, setCompareAssetId] = useState<string>("");
+  const [selectedCompareOption, setSelectedCompareOption] = useState<CompareAssetOption | null>(null);
   const [compareAssetDetail, setCompareAssetDetail] = useState<AssetDetail | null>(null);
   const [compareVersionId, setCompareVersionId] = useState<string>("");
   const [compareLoading, setCompareLoading] = useState(false);
@@ -203,6 +280,10 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
   const imageAssets = useMemo(
     () => assets.filter((item) => item.assetType === "image"),
     [assets]
+  );
+  const compareAssetOptions = useMemo(
+    () => mergeCompareImageOptions(imageAssets, selectedCompareOption),
+    [imageAssets, selectedCompareOption]
   );
 
   const syncFormFromProduct = (detail: ProductDetail) => {
@@ -228,58 +309,167 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
   const [loadAllReq] = useState(() => new LatestRequestController());
   const pageActive = useRef(false);
 
-  const loadAll = useCallback(async () => {
-    if (!pageActive.current) return;
-    if (!id) {
-      loadAllReq.abort();
-      setLoading(false);
-      return;
-    }
-    const req = loadAllReq.next();
-    setLoading(true);
-    setError(null);
-    try {
-      const [detail, assetRes, masterRes, listingRes, storeRes] = await Promise.all([
-        api.getProduct(id, { signal: req.signal }),
-        api.listAssets({ productId: id, page: 1, pageSize: 100 }, { signal: req.signal }),
-        api.listProductMasterImages(id, false, { signal: req.signal }),
-        api.listListings({ productId: id, page: 1, pageSize: 100 }, { signal: req.signal }),
-        api.listStores({}, { signal: req.signal })
-      ]);
-      if (!loadAllReq.isCurrent(req.id)) return;
-      setProduct(detail);
-      if (overviewEditVersion.current === savedOverviewVersion.current) {
-        syncFormFromProduct(detail);
-      }
-      recordRecentVisit({
-        kind: "product",
-        title: detail.nameZh,
-        subtitle: detail.spu,
-        to: `/products/${detail.id}`
-      });
-      setAssets(assetRes.items);
-      setMasterImages(masterRes.items);
-      setListings(listingRes.items);
-      setStores(storeRes.items);
-
-      const primary = masterRes.items.find((m) => m.isPrimary) ?? masterRes.items[0];
-      if (primary) {
-        setSelectedMasterId((prev) =>
-          prev && masterRes.items.some((m) => m.id === prev) ? prev : primary.id
+  const fetchAssetsPage = useCallback(
+    async (requestedPage: number) => {
+      if (!pageActive.current || !id) return;
+      const req = assetsReq.next();
+      const targetPage = Math.max(1, Number.isFinite(requestedPage) ? Math.floor(requestedPage) : 1);
+      assetsTargetPageRef.current = targetPage;
+      setAssetsLoading(true);
+      setAssetsError(null);
+      setLightboxIndex(null);
+      try {
+        const settled = await fetchClampedPage(
+          targetPage,
+          DETAIL_ASSETS_PAGE_SIZE,
+          (page) =>
+            api.listAssets(
+              { productId: id, page, pageSize: DETAIL_ASSETS_PAGE_SIZE },
+              { signal: req.signal }
+            ),
+          {
+            onPageSelected: (page) => {
+              if (assetsReq.isCurrent(req.id)) {
+                assetsTargetPageRef.current = page;
+              }
+            },
+            isCancelled: () => !assetsReq.isCurrent(req.id)
+          }
         );
-      } else {
-        setSelectedMasterId("");
+        if (!settled || !assetsReq.isCurrent(req.id)) return;
+        setAssets(settled.items);
+        setAssetsTotal(settled.total);
+        setAssetsPage(settled.page);
+        assetsTargetPageRef.current = settled.page;
+      } catch (err) {
+        if (!assetsReq.isCurrent(req.id) || isAbortError(err)) return;
+        setAssetsError({
+          page: assetsTargetPageRef.current,
+          message: err instanceof ApiClientError ? err.message : "加载关联素材失败"
+        });
+      } finally {
+        assetsReq.finish(req.id);
+        if (assetsReq.isCurrent(req.id)) {
+          setAssetsLoading(false);
+        }
       }
-    } catch (err) {
-      if (!loadAllReq.isCurrent(req.id) || isAbortError(err)) return;
-      setError(err instanceof Error ? err.message : "加载商品详情失败");
-    } finally {
-      loadAllReq.finish(req.id);
-      if (loadAllReq.isCurrent(req.id)) {
+    },
+    [assetsReq, id]
+  );
+
+  const fetchListingsPage = useCallback(
+    async (requestedPage: number) => {
+      if (!pageActive.current || !id) return;
+      const req = listingsReq.next();
+      const targetPage = Math.max(1, Number.isFinite(requestedPage) ? Math.floor(requestedPage) : 1);
+      listingsTargetPageRef.current = targetPage;
+      setListingsLoading(true);
+      setListingsError(null);
+      try {
+        const settled = await fetchClampedPage(
+          targetPage,
+          DETAIL_LISTINGS_PAGE_SIZE,
+          (page) =>
+            api.listListings(
+              { productId: id, page, pageSize: DETAIL_LISTINGS_PAGE_SIZE },
+              { signal: req.signal }
+            ),
+          {
+            onPageSelected: (page) => {
+              if (listingsReq.isCurrent(req.id)) {
+                listingsTargetPageRef.current = page;
+              }
+            },
+            isCancelled: () => !listingsReq.isCurrent(req.id)
+          }
+        );
+        if (!settled || !listingsReq.isCurrent(req.id)) return;
+        setListings(settled.items);
+        setListingsTotal(settled.total);
+        setListingsPage(settled.page);
+        listingsTargetPageRef.current = settled.page;
+      } catch (err) {
+        if (!listingsReq.isCurrent(req.id) || isAbortError(err)) return;
+        setListingsError({
+          page: listingsTargetPageRef.current,
+          message: err instanceof ApiClientError ? err.message : "加载上架链接失败"
+        });
+      } finally {
+        listingsReq.finish(req.id);
+        if (listingsReq.isCurrent(req.id)) {
+          setListingsLoading(false);
+        }
+      }
+    },
+    [id, listingsReq]
+  );
+
+  const loadAll = useCallback(
+    async (options?: { assetsPage?: number; listingsPage?: number }) => {
+      if (!pageActive.current) return;
+      if (!id) {
+        loadAllReq.abort();
+        assetsReq.abort();
+        listingsReq.abort();
         setLoading(false);
+        return;
       }
-    }
-  }, [id, loadAllReq]);
+      const req = loadAllReq.next();
+      setLoading(true);
+      setError(null);
+      const targetAssetsPage = options?.assetsPage ?? assetsTargetPageRef.current;
+      const targetListingsPage = options?.listingsPage ?? listingsTargetPageRef.current;
+
+      const loadCore = async () => {
+        try {
+          const [detail, masterRes, storeRes] = await Promise.all([
+            api.getProduct(id, { signal: req.signal }),
+            api.listProductMasterImages(id, false, { signal: req.signal }),
+            api.listStores({}, { signal: req.signal })
+          ]);
+          if (!loadAllReq.isCurrent(req.id)) return;
+          setProduct(detail);
+          if (overviewEditVersion.current === savedOverviewVersion.current) {
+            syncFormFromProduct(detail);
+          }
+          recordRecentVisit({
+            kind: "product",
+            title: detail.nameZh,
+            subtitle: detail.spu,
+            to: `/products/${detail.id}`
+          });
+          setMasterImages(masterRes.items);
+          setStores(storeRes.items);
+
+          const primary = masterRes.items.find((m) => m.isPrimary) ?? masterRes.items[0];
+          if (primary) {
+            setSelectedMasterId((prev) =>
+              prev && masterRes.items.some((m) => m.id === prev) ? prev : primary.id
+            );
+          } else {
+            setSelectedMasterId("");
+          }
+        } catch (err) {
+          if (!loadAllReq.isCurrent(req.id) || isAbortError(err)) return;
+          setError(err instanceof Error ? err.message : "加载商品详情失败");
+        }
+      };
+
+      try {
+        await Promise.all([
+          loadCore(),
+          fetchAssetsPage(targetAssetsPage),
+          fetchListingsPage(targetListingsPage)
+        ]);
+      } finally {
+        loadAllReq.finish(req.id);
+        if (loadAllReq.isCurrent(req.id)) {
+          setLoading(false);
+        }
+      }
+    },
+    [assetsReq, fetchAssetsPage, fetchListingsPage, id, listingsReq, loadAllReq]
+  );
 
   useEffect(() => {
     pageActive.current = true;
@@ -287,8 +477,10 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
     return () => {
       pageActive.current = false;
       loadAllReq.abort();
+      assetsReq.abort();
+      listingsReq.abort();
     };
-  }, [loadAll, loadAllReq]);
+  }, [assetsReq, listingsReq, loadAll, loadAllReq]);
 
   useEffect(() => {
     setTab(parseProductTab(searchParams.get("tab")));
@@ -322,6 +514,15 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
       .then((detail) => {
         if (controller.signal.aborted) return;
         setCompareAssetDetail(detail);
+        const currentVer =
+          detail.versions.find((v) => v.id === detail.currentVersionId) ?? detail.versions[0];
+        if (detail.assetType === "image") {
+          setSelectedCompareOption({
+            id: detail.id,
+            name: detail.name,
+            versionNo: currentVer?.versionNo ?? 1
+          });
+        }
         setCompareVersionId((prev) =>
           prev && detail.versions.some((v) => v.id === prev) ? prev : detail.currentVersionId
         );
@@ -511,7 +712,8 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
       }${formatUploadCompression(res.compression)}`
     );
     setUploadProductId((current) => current === id ? null : current);
-    await loadAll();
+    setAssetsTotal(null);
+    await loadAll({ assetsPage: 1 });
   };
 
   const handleSetCover = async (asset: AssetListItem) => {
@@ -578,6 +780,7 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
     setUnlockTarget(master);
     setUnlockNote("");
     setReplacementVersionId("");
+    setSelectedReplacementOption(null);
     setReplacementAngle(master.angle);
     setReplacementLockNote("");
   };
@@ -611,6 +814,7 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
   const openCompareWithAsset = (asset: AssetListItem) => {
     setCompareOpen(true);
     setCompareAssetId(asset.id);
+    setSelectedCompareOption({ id: asset.id, name: asset.name, versionNo: asset.versionNo });
     const primary = masterImages.find((m) => m.isPrimary) ?? masterImages[0];
     if (primary && !selectedMasterId) {
       setSelectedMasterId(primary.id);
@@ -655,7 +859,8 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
       });
       setCreateListingOpen(false);
       setNotice(`已创建上架链接「${created.displayName}」`);
-      await loadAll();
+      setListingsTotal(null);
+      await loadAll({ listingsPage: 1 });
     } catch (err) {
       setListingFormError(err instanceof ApiClientError ? err.message : "创建上架链接失败");
     } finally {
@@ -670,7 +875,8 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
         displayName: `${listing.displayName} (副本)`
       });
       setNotice(`已复制为独立草稿「${copy.displayName}」`);
-      await loadAll();
+      setListingsTotal(null);
+      await loadAll({ listingsPage: 1 });
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : "复制上架链接失败");
     }
@@ -762,8 +968,14 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
         {[
           { key: "overview" as const, label: "基础信息与规格" },
           { key: "skus" as const, label: `SKU 变体 (${product.skus.length})` },
-          { key: "assets" as const, label: `素材与母图 (${assets.length} / 母图 ${masterImages.length})` },
-          { key: "listings" as const, label: `上架链接 (${listings.length})` }
+          {
+            key: "assets" as const,
+            label: `素材与母图 (${assetsError ? product.assetCount : (assetsTotal ?? product.assetCount)} / 母图 ${masterImages.length})`
+          },
+          {
+            key: "listings" as const,
+            label: listingsTotal !== null ? `上架链接 (${listingsTotal})` : "上架链接"
+          }
         ].map((item) => (
           <button
             key={item.key}
@@ -1168,6 +1380,11 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
                   const firstImg = imageAssets[0];
                   if (!compareOpen && !compareAssetId && firstImg) {
                     setCompareAssetId(firstImg.id);
+                    setSelectedCompareOption({
+                      id: firstImg.id,
+                      name: firstImg.name,
+                      versionNo: firstImg.versionNo
+                    });
                   }
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium ${
@@ -1385,11 +1602,17 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
                           <div className="flex items-center gap-1.5">
                             <select
                               value={compareAssetId}
-                              onChange={(e) => setCompareAssetId(e.target.value)}
+                              onChange={(e) => {
+                                const nextId = e.target.value;
+                                setCompareAssetId(nextId);
+                                const found =
+                                  compareAssetOptions.find((item) => item.id === nextId) ?? null;
+                                setSelectedCompareOption(found);
+                              }}
                               className="max-w-[180px] rounded-lg border border-gray-200 bg-white px-2 py-1 text-[11px] focus:border-blue-500 focus:outline-none"
                             >
                               <option value="">选择商品图片素材</option>
-                              {imageAssets.map((a) => (
+                              {compareAssetOptions.map((a) => (
                                 <option key={a.id} value={a.id}>
                                   {a.name} (V{a.versionNo})
                                 </option>
@@ -1452,13 +1675,37 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
             </section>
           )}
 
-          {assets.length === 0 ? (
+          {assetsError && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+              <span>
+                第 {assetsError.page} 页素材加载失败：{assetsError.message}
+              </span>
+              <button
+                type="button"
+                disabled={assetsLoading}
+                onClick={() => void fetchAssetsPage(assetsError.page)}
+                className="rounded border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+              >
+                重试
+              </button>
+            </div>
+          )}
+
+          {assets.length === 0 && !assetsLoading && !assetsError ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-gray-300 bg-white py-14 text-center">
               <ImageIcon className="h-8 w-8 text-gray-300" />
               <p className="mt-2 text-xs text-gray-500">该商品暂未关联任何素材</p>
             </div>
-          ) : (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
+          ) : assets.length === 0 && assetsLoading ? (
+            <div className="rounded-xl border border-gray-200 bg-white py-12 text-center text-xs text-gray-400">
+              正在加载关联素材...
+            </div>
+          ) : assets.length > 0 ? (
+            <div
+              className={`grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 ${
+                assetsLoading ? "pointer-events-none opacity-60" : ""
+              }`}
+            >
               {assets.map((asset, idx) => {
                 const isCover = product.coverVersionId === asset.currentVersionId;
                 const lockedEntry = masterImages.find(
@@ -1473,7 +1720,9 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
                   >
                     <div
                       className="relative aspect-square cursor-pointer overflow-hidden bg-gray-100"
-                      onClick={() => setLightboxIndex(idx)}
+                      onClick={() => {
+                        if (!assetsLoading) setLightboxIndex(idx);
+                      }}
                     >
                       {asset.thumbStatus === "ready" || asset.assetType === "image" ? (
                         <img
@@ -1573,7 +1822,45 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
                 );
               })}
             </div>
-          )}
+          ) : null}
+
+          {assetsTotal !== null && (assetsTotal > DETAIL_ASSETS_PAGE_SIZE || assetsPage > 1) && (() => {
+            const assetsTotalPages = getDetailTotalPages(assetsTotal, DETAIL_ASSETS_PAGE_SIZE);
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-3.5 py-2 text-xs text-gray-600">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span aria-live="polite" className="font-mono-tabular">
+                    第 {assetsPage} / {assetsTotalPages} 页 · 共 {assetsTotal} 个素材
+                    {assetsLoading ? "（加载中...）" : ""}
+                  </span>
+                  <Link
+                    to={`/assets?productId=${encodeURIComponent(product.id)}`}
+                    className="font-medium text-blue-600 hover:text-blue-700 hover:underline"
+                  >
+                    在素材库查看全部
+                  </Link>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={assetsLoading || assetsPage <= 1}
+                    onClick={() => void fetchAssetsPage(assetsPage - 1)}
+                    className="rounded-md border border-gray-200 px-2.5 py-1 hover:bg-gray-50 disabled:opacity-50"
+                  >
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={assetsLoading || assetsPage >= assetsTotalPages}
+                    onClick={() => void fetchAssetsPage(assetsPage + 1)}
+                    className="rounded-md border border-gray-200 px-2.5 py-1 hover:bg-gray-50 disabled:opacity-50"
+                  >
+                    下一页
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 
@@ -1603,7 +1890,23 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
             </button>
           </div>
 
-          {listings.length === 0 ? (
+          {listingsError && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+              <span>
+                第 {listingsError.page} 页上架链接加载失败：{listingsError.message}
+              </span>
+              <button
+                type="button"
+                disabled={listingsLoading}
+                onClick={() => void fetchListingsPage(listingsError.page)}
+                className="rounded border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+              >
+                重试
+              </button>
+            </div>
+          )}
+
+          {listings.length === 0 && !listingsLoading && !listingsError ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-gray-300 bg-white py-14 text-center">
               <Layers className="h-8 w-8 text-gray-300" />
               <p className="mt-2 text-xs text-gray-500">该商品暂未创建任何店铺上架链接</p>
@@ -1615,8 +1918,16 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
                 创建首个上架链接
               </button>
             </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+          ) : listings.length === 0 && listingsLoading ? (
+            <div className="rounded-xl border border-gray-200 bg-white py-12 text-center text-xs text-gray-400">
+              正在加载上架链接...
+            </div>
+          ) : listings.length > 0 ? (
+            <div
+              className={`grid grid-cols-1 gap-3 md:grid-cols-2 ${
+                listingsLoading ? "pointer-events-none opacity-60" : ""
+              }`}
+            >
               {listings.map((item) => {
                 const badge = LISTING_STATUS_META[item.status];
                 return (
@@ -1668,7 +1979,45 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
                 );
               })}
             </div>
-          )}
+          ) : null}
+
+          {listingsTotal !== null && (listingsTotal > DETAIL_LISTINGS_PAGE_SIZE || listingsPage > 1) && (() => {
+            const listingsTotalPages = getDetailTotalPages(listingsTotal, DETAIL_LISTINGS_PAGE_SIZE);
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-3.5 py-2 text-xs text-gray-600">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span aria-live="polite" className="font-mono-tabular">
+                    第 {listingsPage} / {listingsTotalPages} 页 · 共 {listingsTotal} 条链接
+                    {listingsLoading ? "（加载中...）" : ""}
+                  </span>
+                  <Link
+                    to={`/listings?productId=${encodeURIComponent(product.id)}`}
+                    className="font-medium text-blue-600 hover:text-blue-700 hover:underline"
+                  >
+                    在上架列表查看全部
+                  </Link>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={listingsLoading || listingsPage <= 1}
+                    onClick={() => void fetchListingsPage(listingsPage - 1)}
+                    className="rounded-md border border-gray-200 px-2.5 py-1 hover:bg-gray-50 disabled:opacity-50"
+                  >
+                    上一页
+                  </button>
+                  <button
+                    type="button"
+                    disabled={listingsLoading || listingsPage >= listingsTotalPages}
+                    onClick={() => void fetchListingsPage(listingsPage + 1)}
+                    className="rounded-md border border-gray-200 px-2.5 py-1 hover:bg-gray-50 disabled:opacity-50"
+                  >
+                    下一页
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 
@@ -1679,7 +2028,11 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
             <p className="mt-2 text-xs leading-relaxed text-gray-600">
               商品 <span className="font-mono-tabular font-semibold">{product.spu}</span> 当前包含{" "}
               <span className="font-mono-tabular font-semibold">{product.skus.length}</span> 个 SKU
-              与 <span className="font-mono-tabular font-semibold">{assets.length}</span> 个关联素材。
+              与{" "}
+              <span className="font-mono-tabular font-semibold">
+                {assetsError ? product.assetCount : (assetsTotal ?? product.assetCount)}
+              </span>{" "}
+              个关联素材。
               软删除后底层文件不会被删除，随时可在回收站一键恢复并保留全部关联关系。
             </p>
             <div className="mt-4 flex justify-end gap-2">
@@ -1969,20 +2322,49 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
                 <label className="mb-1 block font-medium text-gray-700">
                   原子替换为新母图（可选）
                 </label>
-                <select
-                  value={replacementVersionId}
-                  onChange={(e) => setReplacementVersionId(e.target.value)}
-                  className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 focus:border-blue-500 focus:outline-none"
-                >
-                  <option value="">仅解锁，不立即替换</option>
-                  {imageAssets
-                    .filter((a) => a.currentVersionId !== unlockTarget.assetVersionId)
-                    .map((a) => (
-                      <option key={a.id} value={a.currentVersionId}>
-                        {a.name} (当前版本 V{a.versionNo})
-                      </option>
-                    ))}
-                </select>
+                {(() => {
+                  const candidateAssets = imageAssets.filter(
+                    (a) => a.currentVersionId !== unlockTarget.assetVersionId
+                  );
+                  const replacementOptions =
+                    selectedReplacementOption &&
+                    selectedReplacementOption.currentVersionId !== unlockTarget.assetVersionId &&
+                    !candidateAssets.some(
+                      (a) => a.currentVersionId === selectedReplacementOption.currentVersionId
+                    )
+                      ? [selectedReplacementOption, ...candidateAssets]
+                      : candidateAssets;
+                  return (
+                    <select
+                      value={replacementVersionId}
+                      onChange={(e) => {
+                        const nextVersionId = e.target.value;
+                        setReplacementVersionId(nextVersionId);
+                        const chosen =
+                          replacementOptions.find((a) => a.currentVersionId === nextVersionId) ??
+                          null;
+                        setSelectedReplacementOption(
+                          chosen
+                            ? {
+                                id: chosen.id,
+                                currentVersionId: chosen.currentVersionId,
+                                name: chosen.name,
+                                versionNo: chosen.versionNo
+                              }
+                            : null
+                        );
+                      }}
+                      className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 focus:border-blue-500 focus:outline-none"
+                    >
+                      <option value="">仅解锁，不立即替换</option>
+                      {replacementOptions.map((a) => (
+                        <option key={a.id} value={a.currentVersionId}>
+                          {a.name} (当前版本 V{a.versionNo})
+                        </option>
+                      ))}
+                    </select>
+                  );
+                })()}
               </div>
               {replacementVersionId && (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
