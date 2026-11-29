@@ -29,6 +29,45 @@ function createTempDb() {
 }
 
 describe("Persistent JobWorker", () => {
+  it.each(["wake", "poll"])("continues after a claim failure on background %s", async (entry) => {
+    const db = createTempDb();
+    vi.useFakeTimers();
+    const onError = vi.fn();
+    const worker = new JobWorker(db, { pollIntervalMs: 1000, onError });
+    const handler = vi.fn(async () => ({ completed: true }));
+    worker.registerHandler("search_reindex", handler);
+    const claimError = new Error("Simulated SQLite claim failure");
+    const originalPrepare = db.raw.prepare.bind(db.raw);
+    let failClaim = true;
+
+    try {
+      worker.start();
+      await vi.advanceTimersByTimeAsync(0);
+      const job = enqueueJob(db, { type: "search_reindex", payload: {} });
+      vi.spyOn(db.raw, "prepare").mockImplementation((sql) => {
+        if (failClaim && sql.includes("WHERE status = 'queued' AND run_after <=")) {
+          failClaim = false;
+          throw claimError;
+        }
+        return originalPrepare(sql);
+      });
+
+      if (entry === "wake") worker.wake();
+      await vi.advanceTimersByTimeAsync(entry === "wake" ? 0 : 1000);
+      expect(onError).toHaveBeenCalledExactlyOnceWith(claimError, undefined);
+      expect(handler).not.toHaveBeenCalled();
+      expect(getJobById(db, job.id)).toMatchObject({ status: "queued", attempts: 0 });
+
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(handler).toHaveBeenCalledOnce();
+      expect(getJobById(db, job.id)).toMatchObject({ status: "succeeded", attempts: 1 });
+    } finally {
+      await worker.stop();
+      vi.useRealTimers();
+      db.close();
+    }
+  });
+
   it("times out while a manually claimed handler is still running", async () => {
     const db = createTempDb();
     vi.useFakeTimers();

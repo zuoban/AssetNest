@@ -159,9 +159,7 @@ export class JobWorker {
     this.started = true;
     this.stopping = false;
     this.recoverStaleJobs(true);
-    this.pollTimer = setInterval(() => {
-      void this.tick();
-    }, this.pollIntervalMs);
+    this.pollTimer = setInterval(() => this.runBackgroundTick(), this.pollIntervalMs);
     this.pollTimer.unref?.();
     this.wake();
   }
@@ -174,9 +172,11 @@ export class JobWorker {
     if (this.stopping) {
       return;
     }
-    queueMicrotask(() => {
-      void this.tick();
-    });
+    queueMicrotask(() => this.runBackgroundTick());
+  }
+
+  private runBackgroundTick(): void {
+    void this.tick().catch((error) => this.reportError(error));
   }
 
   public async stop(): Promise<void> {
