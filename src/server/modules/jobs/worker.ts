@@ -328,7 +328,7 @@ export class JobWorker {
                   cancel_requested, last_error, created_at, updated_at, started_at, finished_at
            FROM jobs
            WHERE status = 'queued' AND run_after <= ?
-           ORDER BY priority ASC, created_at ASC
+           ORDER BY priority ASC, created_at ASC, id ASC
            LIMIT 1`
         )
         .get(now) as JobRow | undefined;

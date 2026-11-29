@@ -29,6 +29,40 @@ function createTempDb() {
 }
 
 describe("Persistent JobWorker", () => {
+  it("claims runnable jobs by priority, creation time, and ID", async () => {
+    const db = createTempDb();
+    const worker = new JobWorker(db, { concurrency: 1 });
+    const handled: string[] = [];
+    worker.registerHandler("search_reindex", async (_payload, ctx) => {
+      handled.push(ctx.jobId);
+    });
+
+    try {
+      const enqueue = (priority: number) => enqueueJob(db, { type: "search_reindex", payload: {}, priority }).id;
+      const tied = [enqueue(100), enqueue(100)].sort();
+      const earlier = enqueue(100);
+      const urgent = enqueue(10);
+      const future = enqueue(1);
+      const past = "2025-01-01T00:00:00.000Z";
+      const sameTime = "2025-01-02T00:00:00.000Z";
+      const later = "2025-01-03T00:00:00.000Z";
+      const update = db.raw.prepare("UPDATE jobs SET rowid = ?, created_at = ?, run_after = ? WHERE id = ?");
+      // Put the greater ID first both in row order and in the runnable-time index.
+      update.run(101, sameTime, past, tied[1]);
+      update.run(102, sameTime, sameTime, tied[0]);
+      update.run(103, past, sameTime, earlier);
+      update.run(104, later, later, urgent);
+      update.run(105, past, "2099-01-01T00:00:00.000Z", future);
+
+      await worker.waitForIdle();
+      expect(handled).toEqual([urgent, earlier, ...tied]);
+      expect(getJobById(db, future)).toMatchObject({ status: "queued", attempts: 0 });
+    } finally {
+      await worker.stop();
+      db.close();
+    }
+  });
+
   it("shares the pending stop promise even when there are no active jobs", async () => {
     const db = createTempDb();
     const worker = new JobWorker(db);
