@@ -10,10 +10,12 @@ import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
 import { AppError } from "../../src/server/http/errors.js";
 import { ensureThumbnailReady, resolveAssetVersionFile } from "../../src/server/modules/assets/service.js";
+import { enqueueJob, getJobById } from "../../src/server/modules/jobs/service.js";
 import {
   buildThumbnailRelPath,
   resolveThumbnailAbsPath
 } from "../../src/server/modules/media/thumbnail.js";
+import { buildOriginalObjectKey } from "../../src/server/storage/types.js";
 
 const tempDirs: string[] = [];
 const runtimes: AppRuntime[] = [];
@@ -1211,6 +1213,250 @@ describe("M1 API integration (Products, SKUs, Assets, Deduplication, Search, Sec
       releaseCorrupt();
       corrupt.destroy();
       get.mockRestore();
+    }
+  });
+
+  it("aborts in-flight storage puts and cleans up staged uploads when HTTP upload or append-version clients disconnect", async () => {
+    const { config, runtime, cookie } = await bootAuthedApp();
+    config.uploads.maxConcurrency = 1;
+    const authHeaders = { cookie, "x-assetnest-request": "1" };
+    const address = await runtime.app.listen({ host: "127.0.0.1", port: 0 });
+    const provider = runtime.storageRegistry.require("local");
+    const realPut = provider.put.bind(provider);
+
+    let capturedStream: Readable | undefined;
+    let capturedSignal: AbortSignal | undefined;
+    let releasePut: (() => void) | undefined;
+    let stallPut = true;
+    const putSpy = vi.spyOn(provider, "put").mockImplementation(async (key, body, opts) => {
+      if (!stallPut) return realPut(key, body, opts);
+
+      capturedStream = body;
+      capturedSignal = opts?.signal;
+      return new Promise<void>((_resolve, reject) => {
+        const abortPut = () => {
+          capturedSignal?.removeEventListener("abort", abortPut);
+          reject(Object.assign(new Error("put aborted"), { name: "AbortError" }));
+        };
+        releasePut = abortPut;
+        capturedSignal?.addEventListener("abort", abortPut, { once: true });
+        if (capturedSignal?.aborted) abortPut();
+      });
+    });
+
+    const clientA = new AbortController();
+    const clientB = new AbortController();
+    try {
+      // 1. Disconnect during POST /api/v1/assets/upload
+      const mpA = buildMultipartPayload([
+        { name: "files", filename: "cancel-upload.txt", contentType: "text/plain", data: Buffer.from("abort-me-a") }
+      ]);
+      const reqA = fetch(`${address}/api/v1/assets/upload`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": mpA.contentType },
+        body: new Uint8Array(mpA.body),
+        signal: clientA.signal
+      }).catch(() => {});
+
+      await vi.waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1), { timeout: 2500 });
+      expect(capturedSignal?.aborted).toBe(false);
+      clientA.abort();
+      await reqA;
+
+      await vi.waitFor(() => {
+        expect(capturedSignal?.aborted).toBe(true);
+        expect(capturedStream?.destroyed).toBe(true);
+        expect(fs.readdirSync(config.uploads.tempDir)).toEqual([]);
+      }, { timeout: 5000 });
+      const assetCountAfterAbort = (
+        runtime.db.raw.prepare("SELECT COUNT(*) AS count FROM assets").get() as { count: number }
+      ).count;
+      expect(assetCountAfterAbort).toBe(0);
+
+      // 2. Subsequent normal upload still succeeds (activeUploads counter was properly decremented)
+      stallPut = false;
+      const mpNormal = buildMultipartPayload([
+        { name: "files", filename: "seed-normal.txt", contentType: "text/plain", data: Buffer.from("seed-ok") }
+      ]);
+      const normalRes = await runtime.app.inject({
+        method: "POST",
+        url: "/api/v1/assets/upload",
+        headers: { ...authHeaders, "content-type": mpNormal.contentType },
+        payload: mpNormal.body
+      });
+      expect(normalRes.statusCode).toBe(201);
+      const seededAssetId = (normalRes.json().items as Array<{ id: string }>)[0]!.id;
+
+      // 3. Disconnect during POST /api/v1/assets/:id/versions
+      stallPut = true;
+      const putCallsBeforeVersion = putSpy.mock.calls.length;
+      const mpB = buildMultipartPayload([
+        { name: "files", filename: "cancel-v2.txt", contentType: "text/plain", data: Buffer.from("abort-me-b") }
+      ]);
+      const reqB = fetch(`${address}/api/v1/assets/${seededAssetId}/versions`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": mpB.contentType },
+        body: new Uint8Array(mpB.body),
+        signal: clientB.signal
+      }).catch(() => {});
+
+      await vi.waitFor(() => expect(putSpy).toHaveBeenCalledTimes(putCallsBeforeVersion + 1), { timeout: 2500 });
+      expect(capturedSignal?.aborted).toBe(false);
+      clientB.abort();
+      await reqB;
+
+      await vi.waitFor(() => {
+        expect(capturedSignal?.aborted).toBe(true);
+        expect(capturedStream?.destroyed).toBe(true);
+        expect(fs.readdirSync(config.uploads.tempDir)).toEqual([]);
+      }, { timeout: 5000 });
+
+      const versionCount = (
+        runtime.db.raw
+          .prepare("SELECT COUNT(*) AS count FROM asset_versions WHERE asset_id = ?")
+          .get(seededAssetId) as { count: number }
+      ).count;
+      expect(versionCount).toBe(1);
+      stallPut = false;
+      const retry = await runtime.app.inject({
+        method: "POST",
+        url: `/api/v1/assets/${seededAssetId}/versions`,
+        headers: { ...authHeaders, "content-type": mpB.contentType },
+        payload: mpB.body
+      });
+      expect(retry.statusCode).toBe(201);
+    } finally {
+      clientA.abort();
+      clientB.abort();
+      releasePut?.();
+      putSpy.mockRestore();
+      runtime.app.server.closeAllConnections();
+    }
+  });
+
+  it("records the published original when its upload client disconnects and skips the rest of the batch", async () => {
+    const { config, runtime, cookie } = await bootAuthedApp();
+    const address = await runtime.app.listen({ host: "127.0.0.1", port: 0 });
+    const provider = runtime.storageRegistry.require("local");
+    const realPut = provider.put.bind(provider);
+    const client = new AbortController();
+    const first = Buffer.from("published before disconnect");
+    const second = Buffer.from("should never be put");
+    const firstSha = crypto.createHash("sha256").update(first).digest("hex");
+    const secondSha = crypto.createHash("sha256").update(second).digest("hex");
+    const payload = buildMultipartPayload([
+      { name: "files", filename: "published.txt", contentType: "text/plain", data: first },
+      { name: "files", filename: "skipped.txt", contentType: "text/plain", data: second }
+    ]);
+    let published: { key: string; signal: AbortSignal | undefined } | undefined;
+    let releasePut!: () => void;
+    const putCanReturn = new Promise<void>((resolve) => { releasePut = resolve; });
+    const putSpy = vi.spyOn(provider, "put").mockImplementationOnce(async (key, body, opts) => {
+      await realPut(key, body, opts);
+      published = { key, signal: opts?.signal };
+      await putCanReturn;
+    });
+
+    try {
+      const request = fetch(`${address}/api/v1/assets/upload`, {
+        method: "POST",
+        headers: { cookie, "x-assetnest-request": "1", "content-type": payload.contentType },
+        body: new Uint8Array(payload.body),
+        signal: client.signal
+      }).catch(() => {});
+      await vi.waitFor(() => expect(published).toBeDefined(), { timeout: 2500 });
+      expect(published!.signal?.aborted).toBe(false);
+      expect(await provider.exists(published!.key)).toBe(true);
+
+      client.abort();
+      await request;
+      await vi.waitFor(() => expect(published!.signal?.aborted).toBe(true), { timeout: 2500 });
+      releasePut();
+
+      await vi.waitFor(() => {
+        expect(fs.readdirSync(config.uploads.tempDir)).toEqual([]);
+        expect(runtime.db.raw.prepare(`
+          SELECT a.original_filename, f.sha256, f.object_key, f.state
+          FROM assets a
+          JOIN asset_versions av ON av.id = a.current_version_id AND av.asset_id = a.id
+          JOIN files f ON f.id = av.file_id
+        `).all()).toEqual([
+          { original_filename: "published.txt", sha256: firstSha, object_key: published!.key, state: "ready" }
+        ]);
+      }, { timeout: 2500 });
+      expect(putSpy).toHaveBeenCalledTimes(1);
+      expect(await provider.exists(buildOriginalObjectKey(secondSha))).toBe(false);
+    } finally {
+      client.abort();
+      releasePut();
+      putSpy.mockRestore();
+      runtime.app.server.closeAllConnections();
+    }
+  });
+
+  it("honors persisted thumbnail job cancellation before the heartbeat and keeps the published cache", async () => {
+    const { config, runtime } = await bootAuthedApp();
+    const { png, thumbKey, versions, states } = await seedThumbnailVersions(runtime);
+    const targetVersion = versions[0]!;
+    const job = enqueueJob(runtime.db, {
+      type: "thumbnail",
+      payload: { assetId: targetVersion.assetId, versionId: targetVersion.versionId }
+    });
+    const provider = runtime.storageRegistry.require("local");
+    const getSpy = vi.spyOn(provider, "get").mockImplementationOnce(async () => {
+      runtime.db.raw.prepare("UPDATE jobs SET cancel_requested = 1 WHERE id = ?").run(job.id);
+      return { stream: Readable.from([png]) };
+    });
+
+    try {
+      await runtime.worker.tick();
+      await vi.waitFor(() => expect(getJobById(runtime.db, job.id)?.status).toBe("cancelled"), { timeout: 2500 });
+      expect(getSpy).toHaveBeenCalledTimes(1);
+      expect(states()[0]).toEqual({ thumb_status: "ready", thumb_key: thumbKey });
+      expect(fs.existsSync(resolveThumbnailAbsPath(config.cache.path, thumbKey))).toBe(true);
+    } finally {
+      getSpy.mockRestore();
+    }
+  });
+
+  it("propagates worker cancellation signal into background thumbnail jobs without poisoning DB status", async () => {
+    const { runtime } = await bootAuthedApp();
+    const { versions, states } = await seedThumbnailVersions(runtime);
+    const targetVersion = versions[0]!;
+    const provider = runtime.storageRegistry.require("local");
+
+    const stalledStream = new PassThrough();
+    let capturedSignal: AbortSignal | undefined;
+    const getSpy = vi.spyOn(provider, "get").mockImplementationOnce(async (_key, opts) => {
+      capturedSignal = opts?.signal;
+      return { stream: stalledStream };
+    });
+
+    try {
+      const job = enqueueJob(runtime.db, {
+        type: "thumbnail",
+        payload: { assetId: targetVersion.assetId, versionId: targetVersion.versionId }
+      });
+      await runtime.worker.tick();
+      await vi.waitFor(() => expect(getSpy).toHaveBeenCalledTimes(1), { timeout: 2500 });
+      expect(capturedSignal).toBeDefined();
+      expect(capturedSignal?.aborted).toBe(false);
+
+      // Use a bounded wait before awaiting stop so a missed abort still reaches stream cleanup.
+      const stopping = runtime.worker.stop();
+      try {
+        await vi.waitFor(() => expect(stalledStream.destroyed).toBe(true), { timeout: 2500 });
+      } finally {
+        stalledStream.destroy();
+        await stopping;
+      }
+
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(states()[0]).toEqual({ thumb_status: "pending", thumb_key: null });
+      expect(getJobById(runtime.db, job.id)?.status).toBe("queued");
+    } finally {
+      stalledStream.destroy();
+      getSpy.mockRestore();
     }
   });
 });

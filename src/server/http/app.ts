@@ -141,15 +141,24 @@ export async function createApp(options: CreateAppOptions): Promise<AppRuntime> 
     worker.registerHandler("export_zip", (payload, ctx) =>
       executeReleaseExportJob(db, config, storageRegistry, payload, ctx)
     );
-    worker.registerHandler("thumbnail", async (payload) => {
+    worker.registerHandler("thumbnail", async (payload, ctx) => {
       const assetId = String(payload.assetId ?? "");
       const versionId = String(payload.versionId ?? "");
+      ctx.throwIfCancelled();
       if (!assetId || !versionId) {
         return { skipped: true };
       }
       const versionInfo = resolveAssetVersionFile(db, assetId, versionId);
-      const res = await ensureThumbnailReady(db, config, storageRegistry, versionInfo, false);
-      return { thumbStatus: res.thumbStatus, regenerated: res.regenerated };
+      try {
+        const res = await ensureThumbnailReady(db, config, storageRegistry, versionInfo, false, {
+          signal: ctx.signal
+        });
+        ctx.throwIfCancelled();
+        return { thumbStatus: res.thumbStatus, regenerated: res.regenerated };
+      } catch (err) {
+        ctx.throwIfCancelled();
+        throw err;
+      }
     });
     worker.registerHandler("search_reindex", async (payload) => {
       const entityType = payload.entityType;

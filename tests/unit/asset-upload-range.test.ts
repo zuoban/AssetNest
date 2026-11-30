@@ -2,8 +2,8 @@ import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Readable, Writable } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
+import { PassThrough, Readable, Writable } from "node:stream";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppError } from "../../src/server/http/errors.js";
 import {
   parseHttpRange,
@@ -114,6 +114,113 @@ describe("stageMultipartFileToTemp", () => {
     expect(await fsp.readdir(tempDir)).toEqual([]);
   });
 
+  it("preserves an existing temp file when exclusive open fails", async () => {
+    const tempDir = await makeTempDir();
+    const uuid = crypto.randomUUID();
+    const filename = `${uuid}.upload`;
+    const tempPath = path.join(tempDir, filename);
+    await fsp.writeFile(tempPath, "owned by another upload");
+    const stream = Readable.from([Buffer.from("replacement")]);
+    const randomUUID = vi.spyOn(crypto, "randomUUID").mockReturnValueOnce(uuid);
+
+    try {
+      await expect(stageMultipartFileToTemp(stream, {
+        tempDir,
+        originalFilename: "collision.bin",
+        declaredMime: "application/octet-stream",
+        maxFileBytes: 1024,
+        maxFileSizeMB: 1
+      })).rejects.toMatchObject({ code: "EEXIST" });
+    } finally {
+      randomUUID.mockRestore();
+    }
+
+    expect(stream.destroyed).toBe(true);
+    expect(await fsp.readFile(tempPath, "utf8")).toBe("owned by another upload");
+    expect(await fsp.readdir(tempDir)).toEqual([filename]);
+  });
+
+  it("catches a source error while the exclusive open is pending", async () => {
+    const tempDir = await makeTempDir();
+    const stream = new PassThrough();
+    const failure = new Error("source failed before open completed");
+    const open = fsp.open.bind(fsp);
+    const openSpy = vi.spyOn(fsp, "open").mockImplementationOnce(async (...args) => {
+      stream.destroy(failure);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return open(...args);
+    });
+    const createWriteStream = vi.fn<() => Writable>();
+
+    try {
+      await expect(stageMultipartFileToTemp(stream, {
+        tempDir,
+        originalFilename: "source-error.bin",
+        declaredMime: "application/octet-stream",
+        maxFileBytes: 1024,
+        maxFileSizeMB: 1,
+        createWriteStream
+      })).rejects.toBe(failure);
+    } finally {
+      openSpy.mockRestore();
+    }
+
+    expect(createWriteStream).not.toHaveBeenCalled();
+    expect(await fsp.readdir(tempDir)).toEqual([]);
+  });
+
+  it("destroys the source and removes the owned temp file when the stream factory throws", async () => {
+    const tempDir = await makeTempDir();
+    const stream = new PassThrough();
+    const failure = new Error("stream factory failed");
+
+    await expect(stageMultipartFileToTemp(stream, {
+      tempDir,
+      originalFilename: "factory-error.bin",
+      declaredMime: "application/octet-stream",
+      maxFileBytes: 1024,
+      maxFileSizeMB: 1,
+      createWriteStream() {
+        throw failure;
+      }
+    })).rejects.toBe(failure);
+
+    expect(stream.destroyed).toBe(true);
+    expect(await fsp.readdir(tempDir)).toEqual([]);
+  });
+
+  it("destroys the source and removes the partial upload when staging is cancelled", async () => {
+    const tempDir = await makeTempDir();
+    await fsp.writeFile(path.join(tempDir, "other.upload"), "other upload");
+    const stream = new PassThrough();
+    const controller = new AbortController();
+    const staged = stageMultipartFileToTemp(stream, {
+      tempDir,
+      originalFilename: "cancelled.bin",
+      declaredMime: "application/octet-stream",
+      maxFileBytes: 1024,
+      maxFileSizeMB: 1,
+      signal: controller.signal
+    });
+    const cancelled = expect(staged).rejects.toMatchObject({ name: "AbortError" });
+
+    try {
+      stream.write("partial upload");
+      await vi.waitFor(async () => {
+        const partialFiles = (await fsp.readdir(tempDir)).filter((name) => name !== "other.upload");
+        expect(partialFiles).toHaveLength(1);
+        expect(await fsp.readFile(path.join(tempDir, partialFiles[0]), "utf8")).toBe("partial upload");
+      });
+    } finally {
+      controller.abort();
+      await cancelled;
+    }
+
+    expect(stream.destroyed).toBe(true);
+    expect(await fsp.readdir(tempDir)).toEqual(["other.upload"]);
+    expect(await fsp.readFile(path.join(tempDir, "other.upload"), "utf8")).toBe("other upload");
+  });
+
   it("rejects cleanly when destination write stream fails under backpressure and cleans up temp file", async () => {
     const tempDir = await makeTempDir();
     const chunks = [Buffer.alloc(32), Buffer.alloc(32), Buffer.alloc(32)];
@@ -126,14 +233,14 @@ describe("stageMultipartFileToTemp", () => {
         declaredMime: "application/octet-stream",
         maxFileBytes: 1024,
         maxFileSizeMB: 1,
-        createWriteStream: (tempPath) => {
+        createWriteStream: (tempFile) => {
           let writes = 0;
           return new Writable({
             highWaterMark: 16,
             async write(_chunk, _encoding, callback) {
               writes += 1;
               if (writes === 1) {
-                await fsp.writeFile(tempPath, Buffer.from("partial"));
+                await tempFile.writeFile(Buffer.from("partial"));
                 callback();
                 return;
               }

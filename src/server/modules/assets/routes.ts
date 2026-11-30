@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import fsp from "node:fs/promises";
+import fsp, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { Transform, type Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -203,9 +203,28 @@ export async function stageMultipartFileToTemp(
     declaredMime: string;
     maxFileBytes: number;
     maxFileSizeMB: number;
-    createWriteStream?: (tempPath: string) => Writable;
+    signal?: AbortSignal;
+    createWriteStream?: (tempFile: FileHandle) => Writable;
   }
 ): Promise<StagedUploadFile> {
+  // The source can fail while the exclusive open is pending, before pipeline owns it.
+  let sourceError: Error | undefined;
+  const captureSourceError = (error: Error) => { sourceError ??= error; };
+  const detachSourceError = () => { fileStream.off("error", captureSourceError); };
+  fileStream.on("error", captureSourceError);
+  if (fileStream.closed) {
+    setImmediate(detachSourceError);
+  } else {
+    fileStream.once("close", detachSourceError);
+  }
+
+  if (options.signal?.aborted) {
+    fileStream.destroy();
+    const err = new Error("上传已取消", { cause: options.signal.reason });
+    err.name = "AbortError";
+    throw err;
+  }
+
   const tempPath = path.join(options.tempDir, `${crypto.randomUUID()}.upload`);
   const hash = crypto.createHash("sha256");
   const headerChunks: Buffer[] = [];
@@ -236,12 +255,20 @@ export async function stageMultipartFileToTemp(
     }
   });
 
-  const writeStream = options.createWriteStream
-    ? options.createWriteStream(tempPath)
-    : fs.createWriteStream(tempPath, { flags: "wx", mode: 0o640 });
-
+  let tempFile: FileHandle | undefined;
   try {
-    await pipeline(fileStream, inspectStream, writeStream);
+    tempFile = await fsp.open(tempPath, "wx", 0o640);
+    const openSourceError = sourceError ?? fileStream.errored;
+    if (openSourceError) throw openSourceError;
+
+    const writeStream = options.createWriteStream?.(tempFile) ?? tempFile.createWriteStream();
+    await pipeline(
+      fileStream,
+      inspectStream,
+      writeStream,
+      options.signal ? { signal: options.signal } : {}
+    );
+    await tempFile.close();
 
     if (fileStream.truncated) {
       throw new AppError(
@@ -260,7 +287,11 @@ export async function stageMultipartFileToTemp(
       header: Buffer.concat(headerChunks)
     };
   } catch (err) {
-    await fsp.rm(tempPath, { force: true }).catch(() => {});
+    fileStream.destroy();
+    if (tempFile) {
+      await tempFile.close().catch(() => {});
+      await fsp.rm(tempPath, { force: true }).catch(() => {});
+    }
     throw err;
   }
 }
@@ -282,6 +313,8 @@ export function registerAssetRoutes(
   let activeUploads = 0;
 
   app.post("/api/v1/assets/upload", { preHandler: requireAuth }, async (request, reply) => {
+    const signal = getResponseAbortSignal(reply);
+    if (signal.aborted) return reply;
     if (activeUploads >= config.uploads.maxConcurrency) {
       throw new AppError(429, "RATE_LIMITED", "当前并发上传数量已达上限，请稍后重试");
     }
@@ -292,10 +325,12 @@ export function registerAssetRoutes(
     try {
       const tempDir = config.uploads.tempDir;
       await fsp.mkdir(tempDir, { recursive: true });
+      if (signal.aborted) return reply;
 
       const maxFileBytes = config.uploads.maxFileSizeMB * 1024 * 1024;
       const maxTempBytes = Math.max(config.uploads.maxFileSizeMB * 2, 512) * 1024 * 1024;
       const currentTempBytes = await measureDirectoryBytes(tempDir);
+      if (signal.aborted) return reply;
       if (currentTempBytes >= maxTempBytes) {
         throw new AppError(503, "STORAGE_OFFLINE", "临时上传暂存区空间不足，请稍后重试");
       }
@@ -304,6 +339,10 @@ export function registerAssetRoutes(
       const parts = request.parts();
 
       for await (const part of parts) {
+        if (signal.aborted) {
+          if (part.type === "file") part.file.destroy();
+          return reply;
+        }
         if (part.type === "field") {
           const list = fieldValues.get(part.fieldname) ?? [];
           list.push(typeof part.value === "string" ? part.value : String(part.value ?? ""));
@@ -316,11 +355,13 @@ export function registerAssetRoutes(
           originalFilename: part.filename || "unnamed",
           declaredMime: part.mimetype || "application/octet-stream",
           maxFileBytes,
-          maxFileSizeMB: config.uploads.maxFileSizeMB
+          maxFileSizeMB: config.uploads.maxFileSizeMB,
+          signal
         });
         stagedFiles.push(staged);
       }
 
+      if (signal.aborted) return reply;
       if (stagedFiles.length === 0) {
         throw new AppError(400, "VALIDATION_ERROR", "未检测到上传文件");
       }
@@ -340,6 +381,7 @@ export function registerAssetRoutes(
 
       const results = [];
       for (const staged of stagedFiles) {
+        if (signal.aborted) return reply;
         const ingested = await ingestStagedFile(
           db,
           config,
@@ -355,17 +397,22 @@ export function registerAssetRoutes(
             source: sourceRaw,
             sourceUrl: sourceUrlRaw || null,
             notes: notesRaw,
-            promptText: promptTextRaw
+            promptText: promptTextRaw,
+            signal
           }
         );
         results.push(ingested);
       }
 
+      if (signal.aborted) return reply;
       return reply.status(201).send({
         items: results.map((entry) => entry.asset),
         uploadedCount: results.length,
         deduplicatedCount: results.filter((entry) => entry.deduplicated).length
       });
+    } catch (err) {
+      if (signal.aborted) return reply;
+      throw err;
     } finally {
       activeUploads = Math.max(0, activeUploads - 1);
       for (const staged of stagedFiles) {
@@ -396,6 +443,8 @@ export function registerAssetRoutes(
   });
 
   app.post("/api/v1/assets/:id/versions", { preHandler: requireAuth }, async (request, reply) => {
+    const signal = getResponseAbortSignal(reply);
+    if (signal.aborted) return reply;
     if (activeUploads >= config.uploads.maxConcurrency) {
       throw new AppError(429, "RATE_LIMITED", "当前并发上传数量已达上限，请稍后重试");
     }
@@ -407,10 +456,12 @@ export function registerAssetRoutes(
     try {
       const tempDir = config.uploads.tempDir;
       await fsp.mkdir(tempDir, { recursive: true });
+      if (signal.aborted) return reply;
 
       const maxFileBytes = config.uploads.maxFileSizeMB * 1024 * 1024;
       const maxTempBytes = Math.max(config.uploads.maxFileSizeMB * 2, 512) * 1024 * 1024;
       const currentTempBytes = await measureDirectoryBytes(tempDir);
+      if (signal.aborted) return reply;
       if (currentTempBytes >= maxTempBytes) {
         throw new AppError(503, "STORAGE_OFFLINE", "临时上传暂存区空间不足，请稍后重试");
       }
@@ -419,6 +470,10 @@ export function registerAssetRoutes(
       const parts = request.parts();
 
       for await (const part of parts) {
+        if (signal.aborted) {
+          if (part.type === "file") part.file.destroy();
+          return reply;
+        }
         if (part.type === "field") {
           fieldValues.set(
             part.fieldname,
@@ -430,7 +485,10 @@ export function registerAssetRoutes(
         if (stagedFile) {
           // Drain extra files if any
           for await (const _chunk of part.file) {
-            // discard
+            if (signal.aborted) {
+              part.file.destroy();
+              return reply;
+            }
           }
           continue;
         }
@@ -440,10 +498,12 @@ export function registerAssetRoutes(
           originalFilename: part.filename || "unnamed",
           declaredMime: part.mimetype || "application/octet-stream",
           maxFileBytes,
-          maxFileSizeMB: config.uploads.maxFileSizeMB
+          maxFileSizeMB: config.uploads.maxFileSizeMB,
+          signal
         });
       }
 
+      if (signal.aborted) return reply;
       if (!stagedFile) {
         throw new AppError(400, "VALIDATION_ERROR", "请上传新版本文件");
       }
@@ -465,11 +525,16 @@ export function registerAssetRoutes(
           changeNote: fieldValues.get("changeNote") ?? "",
           promptText: fieldValues.get("promptText") ?? "",
           referenceAssetVersionId: referenceRaw || null,
-          setAsCurrent
+          setAsCurrent,
+          signal
         }
       );
 
+      if (signal.aborted) return reply;
       return reply.status(201).send(created);
+    } catch (err) {
+      if (signal.aborted) return reply;
+      throw err;
     } finally {
       activeUploads = Math.max(0, activeUploads - 1);
       if (stagedFile) {

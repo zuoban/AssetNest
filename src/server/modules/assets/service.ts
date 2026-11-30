@@ -56,6 +56,7 @@ export interface UploadAssetOptions {
   sourceUrl: string | null;
   notes: string;
   promptText: string;
+  signal?: AbortSignal;
 }
 
 export interface AssetListQuery {
@@ -114,6 +115,7 @@ export interface AppendAssetVersionOptions {
   promptText: string;
   referenceAssetVersionId: string | null;
   setAsCurrent?: boolean;
+  signal?: AbortSignal;
 }
 
 interface AssetJoinedRow {
@@ -298,8 +300,12 @@ async function prepareStorageFileAndThumbnail(
   targetStorageId: string,
   objectKey: string,
   staged: StagedUploadFile,
-  detected: ReturnType<typeof detectFileType>
+  detected: ReturnType<typeof detectFileType>,
+  signal?: AbortSignal
 ): Promise<PreparedStorageFile> {
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
   // Content-addressed deduplication check (caller holds per-(storageId, objectKey) lock)
   const existingFile = db.raw
     .prepare(
@@ -323,13 +329,31 @@ async function prepareStorageFileAndThumbnail(
     deduplicated = true;
     fileId = existingFile.id;
   } else {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
     // Stream to storage outside SQLite transaction
-    await storageProvider.put(objectKey, fs.createReadStream(staged.tempPath), {
-      contentType: detected.mimeType,
-      contentLength: staged.sizeBytes,
-      sha256: staged.sha256
-    });
+    const uploadStream = fs.createReadStream(staged.tempPath);
+    // The provider can reject before it consumes the stream or attaches an error listener.
+    function ignoreStreamError() {}
+    uploadStream.on("error", ignoreStreamError);
+    uploadStream.once("close", () => uploadStream.off("error", ignoreStreamError));
+    try {
+      await storageProvider.put(objectKey, uploadStream, {
+        contentType: detected.mimeType,
+        contentLength: staged.sizeBytes,
+        sha256: staged.sha256,
+        signal
+      });
+    } finally {
+      uploadStream.destroy();
+    }
     fileId = existingFile?.id ?? crypto.randomUUID();
+  }
+
+  // Once put succeeds, finish recording the published object even if the client disconnects.
+  if (deduplicated && signal?.aborted) {
+    throw createAbortError(signal.reason);
   }
 
   // Generate thumbnail outside SQLite transaction
@@ -474,6 +498,11 @@ export async function ingestStagedFile(
   staged: StagedUploadFile,
   options: UploadAssetOptions
 ): Promise<{ asset: AssetDetail; deduplicated: boolean }> {
+  const signal = options.signal;
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
+
   const safeFilename = sanitizeFilename(staged.originalFilename);
   const detected = detectFileType(staged.header, safeFilename, staged.declaredMime);
   const targetStorageId = options.storageId || getDefaultStorageId(db, config);
@@ -497,6 +526,10 @@ export async function ingestStagedFile(
   });
 
   const dimensions = await inspectImageDimensions(staged.tempPath, detected.mimeType);
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
+
   const assetId = crypto.randomUUID();
   const versionId = crypto.randomUUID();
   const baseDisplayName = path.parse(safeFilename).name || safeFilename;
@@ -512,8 +545,12 @@ export async function ingestStagedFile(
         targetStorageId,
         objectKey,
         staged,
-        detected
+        detected,
+        signal
       );
+      if (prepared.deduplicated && signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
       const now = new Date().toISOString();
 
       db.transaction(() => {
@@ -618,7 +655,8 @@ export async function ingestStagedFile(
       });
 
       return prepared.deduplicated;
-    }
+    },
+    signal ? { signal } : undefined
   );
 
   return {
@@ -1530,6 +1568,11 @@ export async function appendAssetVersion(
   staged: StagedUploadFile,
   options: AppendAssetVersionOptions
 ): Promise<{ asset: AssetDetail; version: AssetVersionRecord; deduplicated: boolean }> {
+  const signal = options.signal;
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
+
   const existingAsset = db.raw
     .prepare("SELECT id, name FROM assets WHERE id = ? AND deleted_at IS NULL")
     .get(assetId) as { id: string; name: string } | undefined;
@@ -1561,6 +1604,9 @@ export async function appendAssetVersion(
   const storageProvider = storageRegistry.require(targetStorageId);
   const objectKey = buildOriginalObjectKey(staged.sha256);
   const dimensions = await inspectImageDimensions(staged.tempPath, detected.mimeType);
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
 
   const versionId = crypto.randomUUID();
   const setAsCurrent = options.setAsCurrent !== false;
@@ -1576,8 +1622,12 @@ export async function appendAssetVersion(
         targetStorageId,
         objectKey,
         staged,
-        detected
+        detected,
+        signal
       );
+      if (prepared.deduplicated && signal?.aborted) {
+        throw createAbortError(signal.reason);
+      }
       const now = new Date().toISOString();
 
       db.transaction(() => {
@@ -1661,7 +1711,8 @@ export async function appendAssetVersion(
       });
 
       return prepared.deduplicated;
-    }
+    },
+    signal ? { signal } : undefined
   );
 
   const detail = getAssetDetail(db, assetId);
