@@ -932,6 +932,9 @@ export function ListingsPage() {
                     onChange={(e) => setNewLanguage(e.target.value)}
                     className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2"
                   >
+                    {newLanguage && !dictionaries?.languages.some((lang) => lang.code === newLanguage) && (
+                      <option value={newLanguage}>{newLanguage}</option>
+                    )}
                     {dictionaries?.languages.map((lang) => (
                       <option key={lang.code} value={lang.code}>
                         {lang.label}

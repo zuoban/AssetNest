@@ -19,6 +19,7 @@ import type {
   StoreRecord,
   StoreStatus
 } from "../../shared/types";
+import { resolveDefaultLanguageForMarket } from "../../shared/marketLanguage";
 import { api, ApiClientError, isAbortError } from "../api/client";
 import { ConfirmDialog, type ConfirmDialogState } from "../components/ConfirmDialog";
 import { LatestRequestController } from "../utils/asyncControl";
@@ -188,9 +189,11 @@ export function StoresPage() {
     setPendingAutoCreate(false);
     setEditingStore(null);
     setStoreName("");
-    setStorePlatform(dictionaries?.platforms.find((d) => d.isActive)?.code ?? "shopee");
-    setStoreMarket(dictionaries?.markets.find((d) => d.isActive)?.code ?? "PH");
-    setStoreLanguage(dictionaries?.languages.find((d) => d.isActive)?.code ?? "en");
+    const defaultPlatform = dictionaries?.platforms.find((d) => d.isActive)?.code ?? "shopee";
+    const defaultMarket = dictionaries?.markets.find((d) => d.isActive)?.code ?? "PH";
+    setStorePlatform(defaultPlatform);
+    setStoreMarket(defaultMarket);
+    setStoreLanguage(resolveDefaultLanguageForMarket(defaultMarket));
     setStoreStatus("active");
     setStoreNotes("");
     setModalOpen(true);
@@ -293,7 +296,6 @@ export function StoresPage() {
           name: storeName.trim(),
           platform: storePlatform,
           market: storeMarket,
-          defaultLanguage: storeLanguage,
           status: storeStatus,
           notes: storeNotes.trim()
         });
@@ -766,49 +768,65 @@ export function StoresPage() {
                   className="w-full rounded-lg border border-gray-200 px-3 py-2 focus:border-blue-500 focus:outline-none"
                 />
               </div>
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="mb-1 block font-medium text-gray-700">平台 *</label>
-                  <select
-                    value={storePlatform}
-                    onChange={(e) => setStorePlatform(e.target.value)}
-                    className="w-full rounded-lg border border-gray-200 bg-white px-2.5 py-2"
-                  >
-                    {dictionaries?.platforms.map((item) => (
-                      <option key={item.code} value={item.code}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
+              <div className="space-y-2">
+                <div className={`grid gap-2.5 ${editingStore ? "grid-cols-3" : "grid-cols-2"}`}>
+                  <div>
+                    <label className="mb-1 block font-medium text-gray-700">平台 *</label>
+                    <select
+                      value={storePlatform}
+                      onChange={(e) => setStorePlatform(e.target.value)}
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2.5 py-2"
+                    >
+                      {dictionaries?.platforms.map((item) => (
+                        <option key={item.code} value={item.code}>
+                          {item.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block font-medium text-gray-700">市场 *</label>
+                    <select
+                      value={storeMarket}
+                      onChange={(e) => setStoreMarket(e.target.value)}
+                      className="w-full rounded-lg border border-gray-200 bg-white px-2.5 py-2"
+                    >
+                      {dictionaries?.markets.map((item) => (
+                        <option key={item.code} value={item.code}>
+                          {item.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {editingStore && (
+                    <div>
+                      <label className="mb-1 block font-medium text-gray-700">默认语言 *</label>
+                      <select
+                        value={storeLanguage}
+                        onChange={(e) => setStoreLanguage(e.target.value)}
+                        className="w-full rounded-lg border border-gray-200 bg-white px-2.5 py-2"
+                      >
+                        {storeLanguage &&
+                          !dictionaries?.languages.some((item) => item.code === storeLanguage) && (
+                            <option value={storeLanguage}>{storeLanguage}</option>
+                          )}
+                        {dictionaries?.languages.map((item) => (
+                          <option key={item.code} value={item.code}>
+                            {item.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                 </div>
-                <div>
-                  <label className="mb-1 block font-medium text-gray-700">市场 *</label>
-                  <select
-                    value={storeMarket}
-                    onChange={(e) => setStoreMarket(e.target.value)}
-                    className="w-full rounded-lg border border-gray-200 bg-white px-2.5 py-2"
-                  >
-                    {dictionaries?.markets.map((item) => (
-                      <option key={item.code} value={item.code}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block font-medium text-gray-700">默认语言 *</label>
-                  <select
-                    value={storeLanguage}
-                    onChange={(e) => setStoreLanguage(e.target.value)}
-                    className="w-full rounded-lg border border-gray-200 bg-white px-2.5 py-2"
-                  >
-                    {dictionaries?.languages.map((item) => (
-                      <option key={item.code} value={item.code}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {!editingStore && (
+                  <p className="text-[11px] text-gray-500">
+                    默认语言将根据所选市场自动设置为：
+                    <span className="font-medium text-gray-700">
+                      {labelOf("language", resolveDefaultLanguageForMarket(storeMarket))}
+                    </span>
+                  </p>
+                )}
               </div>
               <div>
                 <label className="mb-1 block font-medium text-gray-700">状态</label>

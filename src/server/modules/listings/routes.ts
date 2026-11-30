@@ -56,7 +56,7 @@ const createStoreSchema = z.object({
   name: z.string().trim().min(1, "店铺名称不能为空").max(120),
   platform: z.string().trim().min(1, "请选择平台").max(40),
   market: z.string().trim().min(1, "请选择市场").max(40),
-  defaultLanguage: z.string().trim().min(1, "请选择默认语言").max(40),
+  defaultLanguage: z.string().trim().min(1, "默认语言不能为空").max(40).optional(),
   status: z.enum(["active", "archived"]).optional(),
   notes: z.string().max(1000).optional()
 });

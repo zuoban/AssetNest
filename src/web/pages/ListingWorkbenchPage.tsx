@@ -2275,6 +2275,9 @@ function ListingWorkbench({ id }: { id?: string }) {
                   onChange={(e) => setDupLanguage(e.target.value)}
                   className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2"
                 >
+                  {dupLanguage && !dictionaries?.languages.some((lang) => lang.code === dupLanguage) && (
+                    <option value={dupLanguage}>{dupLanguage}</option>
+                  )}
                   {dictionaries?.languages.map((lang) => (
                     <option key={lang.code} value={lang.code}>
                       {lang.label}

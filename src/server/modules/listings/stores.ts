@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { resolveDefaultLanguageForMarket } from "../../../shared/marketLanguage.js";
 import type { StoreRecord, StoreStatus } from "../../../shared/types.js";
 import type { AppDatabase } from "../../db/database.js";
 import { AppError } from "../../http/errors.js";
@@ -99,7 +100,7 @@ export interface CreateStoreInput {
   name: string;
   platform: string;
   market: string;
-  defaultLanguage: string;
+  defaultLanguage?: string;
   status?: StoreStatus;
   notes?: string;
 }
@@ -114,10 +115,16 @@ export function createStore(
   const name = input.name.trim();
   const platform = input.platform.trim();
   const market = input.market.trim();
-  const defaultLanguage = input.defaultLanguage.trim();
-  if (!name || !platform || !market || !defaultLanguage) {
-    throw new AppError(400, "VALIDATION_ERROR", "店铺名称、平台、市场与默认语言不能为空");
+  if (!name || !platform || !market) {
+    throw new AppError(400, "VALIDATION_ERROR", "店铺名称、平台与市场不能为空");
   }
+  if (input.defaultLanguage !== undefined && !input.defaultLanguage.trim()) {
+    throw new AppError(400, "VALIDATION_ERROR", "默认语言不能为空");
+  }
+  const defaultLanguage =
+    input.defaultLanguage !== undefined
+      ? input.defaultLanguage.trim()
+      : resolveDefaultLanguageForMarket(market);
 
   db.transaction(() => {
     db.raw

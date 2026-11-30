@@ -897,7 +897,7 @@ export const api = {
     name: string;
     platform: string;
     market: string;
-    defaultLanguage: string;
+    defaultLanguage?: string;
     status?: StoreStatus;
     notes?: string;
   }): Promise<StoreRecord> {

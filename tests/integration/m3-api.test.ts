@@ -476,20 +476,28 @@ describe("M3 API integration (Master Images, Versions, Multi-Store Listings, Ass
     const skuBlk = await createSku("M3-BLK-500", "曜石黑 500ml", "曜石黑");
     const skuPnk = await createSku("M3-PNK-500", "樱花粉 500ml", "樱花粉");
 
-    // Create 3 Stores: PH Shopee, PH TikTok, TH Shopee
-    const createStore = async (name: string, platform: string, market: string, defaultLanguage: string) => {
+    // Create 3 Stores: PH Shopee, PH TikTok, TH Shopee (defaultLanguage auto-derived from market when omitted)
+    const createStore = async (
+      name: string,
+      platform: string,
+      market: string,
+      defaultLanguage?: string
+    ) => {
       const res = await runtime.app.inject({
         method: "POST",
         url: "/api/v1/stores",
         headers: authHeaders,
-        payload: { name, platform, market, defaultLanguage }
+        payload: defaultLanguage !== undefined ? { name, platform, market, defaultLanguage } : { name, platform, market }
       });
       expect(res.statusCode).toBe(201);
       return res.json();
     };
-    const storePhShopee = await createStore("PH Shopee 旗舰店", "shopee", "PH", "en");
+    const storePhShopee = await createStore("PH Shopee 旗舰店", "shopee", "PH");
+    expect(storePhShopee.defaultLanguage).toBe("en");
     const storePhTiktok = await createStore("PH TikTok 自营店", "tiktok_shop", "PH", "en");
-    const storeThShopee = await createStore("TH Shopee 泰国店", "shopee", "TH", "th");
+    expect(storePhTiktok.defaultLanguage).toBe("en");
+    const storeThShopee = await createStore("TH Shopee 泰国店", "shopee", "TH");
+    expect(storeThShopee.defaultLanguage).toBe("th");
 
     // Create 3 Listings for the same SPU
     const createListing = async (storeId: string, displayName: string, language: string, skuIds: string[]) => {
