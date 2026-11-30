@@ -370,6 +370,94 @@ describe("Listing search index synchronization & app lifecycle", () => {
     );
   });
 
+  it("rebuilds only restored asset indexes with one FTS delete and rolls back if auditing fails", async () => {
+    const { runtime: { db } } = await bootApp();
+    const { id: actorId } = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
+    const addAsset = db.raw.prepare(`INSERT INTO assets
+      (id, name, original_filename, asset_type, deleted_at, created_at, updated_at)
+      VALUES (?, 'RestoreScopeAsset', 'scope.png', 'image', ?, 'fixture', 'fixture')`);
+    for (const id of ["first", "second", "outside"]) addAsset.run(id, "fixture");
+    addAsset.run("active", null);
+    rebuildAssetSearchDocument(db, "active");
+
+    const addFts = db.raw.prepare("INSERT INTO search_fts (entity_type, entity_id, search_text) VALUES (?, ?, ?)");
+    for (const id of ["first", "second"]) {
+      addFts.run("asset", id, "StaleRestoreIndex");
+      addFts.run("asset", id, "StaleRestoreIndex");
+    }
+    addFts.run("asset", "outside", "OutsideRestoreIndex");
+    addFts.run("asset", "missing", "OutsideRestoreIndex");
+    addFts.run("product", "first", "OutsideRestoreIndex");
+
+    const assets = db.raw.prepare("SELECT id, deleted_at, updated_at FROM assets ORDER BY id");
+    const docs = db.raw.prepare("SELECT * FROM search_documents ORDER BY entity_type, entity_id");
+    const fts = db.raw.prepare("SELECT rowid, * FROM search_fts ORDER BY rowid");
+    const activity = db.raw.prepare(`SELECT actor_user_id, object_type, object_id, details_json FROM activity_events
+      WHERE action = 'trash.restore.asset' ORDER BY rowid`);
+    const state = () => ({ assets: assets.all(), docs: docs.all(), fts: fts.all() });
+    const before = state();
+    const isOutside = (row: Record<string, unknown>) =>
+      row.entity_type !== "asset" || (row.entity_id !== "first" && row.entity_id !== "second");
+    const restore = (ids: string[]) => restoreFromTrash(db, actorId, { type: "asset", ids });
+    const mixedIds = ["first", "active", "first", "missing", "second"];
+    const deletedRows: number[] = [];
+    const prepare = db.raw.prepare.bind(db.raw);
+    const spy = vi.spyOn(db.raw, "prepare").mockImplementation((sql) => {
+      const stmt = prepare(sql);
+      if (/^\s*DELETE\s+FROM\s+search_fts\b/i.test(sql)) {
+        const run = stmt.run.bind(stmt);
+        vi.spyOn(stmt, "run").mockImplementation((...args) => {
+          const result = run(...args);
+          deletedRows.push(Number(result.changes));
+          return result;
+        });
+      }
+      return stmt;
+    });
+    try {
+      db.raw.exec(`CREATE TEMP TRIGGER fail_asset_restore_audit AFTER INSERT ON activity_events
+        WHEN NEW.action = 'trash.restore.asset'
+        BEGIN SELECT RAISE(ABORT, 'asset restore audit failed'); END;`);
+      try {
+        expect(() => restore(mixedIds)).toThrow("asset restore audit failed");
+        expect(deletedRows).toEqual([4]);
+        expect(state()).toEqual(before);
+        expect(activity.all()).toEqual([]);
+      } finally {
+        db.raw.exec("DROP TRIGGER fail_asset_restore_audit");
+      }
+
+      deletedRows.length = 0;
+      expect(restore(mixedIds)).toEqual({ restoredCount: 2 });
+      expect(deletedRows).toEqual([4]);
+      const restored = state();
+      expect(restored.assets).toEqual(before.assets.map((row) => row.id === "first" || row.id === "second"
+        ? { ...row, deleted_at: null, updated_at: expect.not.stringMatching(/^fixture$/) }
+        : row));
+      expect(restored.docs.filter(isOutside)).toEqual(before.docs.filter(isOutside));
+      expect(restored.fts.filter(isOutside)).toEqual(before.fts.filter(isOutside));
+      const restoredDocs = restored.docs.filter((row) => !isOutside(row));
+      expect(restoredDocs.map((row) => row.entity_id)).toEqual(["first", "second"]);
+      expect(restored.fts.filter((row) => !isOutside(row)).map(({ rowid, ...row }) => row)).toEqual(
+        restoredDocs.map(({ updated_at, ...row }) => row)
+      );
+      const match = db.raw.prepare("SELECT entity_id FROM search_fts WHERE entity_type = 'asset' AND search_fts MATCH ? ORDER BY entity_id");
+      expect(match.all("RestoreScopeAsset").map((row) => row.entity_id)).toEqual(["active", "first", "second"]);
+      expect(match.all("StaleRestoreIndex")).toEqual([]);
+
+      deletedRows.length = 0;
+      expect(restore(["active", "missing"])).toEqual({ restoredCount: 0 });
+      expect(restore([])).toEqual({ restoredCount: 0 });
+      expect(deletedRows).toEqual([]);
+      expect(state()).toEqual(restored);
+      expect(activity.all()).toEqual([2, 0].map((count) => ({
+        actor_user_id: actorId, object_type: "asset", object_id: null, details_json: JSON.stringify({ count })
+      })));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("batches linked listing FTS updates and preserves listings outside each live scope", async () => {
     const { runtime: { db } } = await bootApp();
     const { id: actorId } = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };

@@ -11,7 +11,7 @@ import type {
 } from "../../../shared/types.js";
 import type { AppDatabase } from "../../db/database.js";
 import {
-  rebuildAssetSearchDocument,
+  rebuildActiveAssetSearchDocuments,
   rebuildListingSearchDocument,
   rebuildProductLinkedAssetSearchDocuments,
   rebuildProductSearchDocument
@@ -202,13 +202,15 @@ export function restoreFromTrash(
       const stmt = db.raw.prepare(
         "UPDATE assets SET deleted_at = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NOT NULL"
       );
+      const restoredIds: string[] = [];
       for (const id of uniqueIds) {
         const res = stmt.run(now, id);
         if (res.changes > 0) {
-          restoredCount += 1;
-          rebuildAssetSearchDocument(db, id);
+          restoredIds.push(id);
         }
       }
+      restoredCount = restoredIds.length;
+      rebuildActiveAssetSearchDocuments(db, restoredIds);
     } else if (input.type === "product") {
       const stmt = db.raw.prepare(
         "UPDATE products SET deleted_at = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NOT NULL"
