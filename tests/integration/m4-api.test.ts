@@ -873,7 +873,7 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     }
   });
 
-  it("guards Release creation against PDP, asset set, template, and listing changes during storage validation", async () => {
+  it("guards Release creation against PDP, asset set, SKU mapping, template, and listing changes during storage validation", async () => {
     const { runtime, authHeaders } = await bootApp({ startWorker: false });
     await runtime.worker.stop();
     async function request<T>(
@@ -902,9 +902,11 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     await request("PUT", `${listingPath}/asset-sets/carousel`, 200, {
       items: [{ assetVersionId: asset.currentVersionId }]
     });
-    const sku = await request<{ id: string }>("POST", `/api/v1/products/${product.id}/skus`, 201, {
+    const skusPath = `/api/v1/products/${product.id}/skus`;
+    const sku = await request<{ id: string }>("POST", skusPath, 201, {
       code: "RELEASE-SKU", name: "Release SKU"
     });
+    const patchSku = (payload: object) => request("PATCH", `${skusPath}/${sku.id}`, 200, payload);
     const mapped = await request<ListingDetail>("PUT", `${listingPath}/skus`, 200, {
       items: [{ skuId: sku.id, channelCode: "RELEASE-SKU" }]
     });
@@ -963,24 +965,23 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     });
 
     const readAssetSets = () => request<ListingAssetSetsResponse>("GET", `${listingPath}/asset-sets`, 200);
-    async function expectAssetConflict(changeAssets: () => Promise<unknown>) {
-      const rejected = await createWhileStatPaused(changeAssets);
+    async function expectReleaseConflict(message: string, change: () => Promise<unknown>) {
+      const rejected = await createWhileStatPaused(change);
       expect(rejected.statusCode, rejected.body).toBe(409);
-      expect(rejected.json().error).toEqual({
-        code: "CONFLICT", message: "素材组在发布检查期间发生变化，请检查素材组后再创建 Release"
-      });
+      expect(rejected.json().error).toEqual({ code: "CONFLICT", message });
       expect(await request("GET", releasePath, 200)).toEqual({ items: [] });
       expect(await request<ListingPdpResponse>("GET", `${listingPath}/pdp`, 200)).toEqual(currentPdp);
     }
 
+    const assetConflict = "素材组在发布检查期间发生变化，请检查素材组后再创建 Release";
     const reorderedSkuItems = [...skuItems].reverse();
-    await expectAssetConflict(async () => {
+    await expectReleaseConflict(assetConflict, async () => {
       const reordered = (await saveSkuImages(reorderedSkuItems)).sets.sku.items;
       expect(reordered.map(({ id }) => id)).toEqual(originalSkuImages.map(({ id }) => id).reverse());
     });
 
     const beforeDelete = await readAssetSets();
-    await expectAssetConflict(async () => {
+    await expectReleaseConflict(assetConflict, async () => {
       await request("POST", "/api/v1/assets/batch", 200, { assetIds: [secondAsset.id], action: "soft_delete" });
       expect((await readAssetSets()).sets.sku.items).toEqual(
         beforeDelete.sets.sku.items.map((item) =>
@@ -989,14 +990,38 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       );
     });
 
+    const skuConflict = "SKU 映射在发布检查期间发生变化，请检查 SKU 映射后再创建 Release";
+    const mapping = { skuId: sku.id, channelCode: "CHANNEL-REVISED", displayName: "Channel SKU" };
+    const productSku = { code: "PRODUCT-REVISED", name: "Product SKU" };
+    const readSkuImageRefs = async () => (await readAssetSets()).sets.sku.items.map(
+      ({ id, assetVersionId, listingSkuId }) => ({ id, assetVersionId, listingSkuId })
+    );
+    const skuImageRefs = await readSkuImageRefs();
+    for (const change of [
+      () => request("PUT", `${listingPath}/skus`, 200, { items: [mapping] }),
+      () => patchSku(productSku)
+    ]) {
+      await expectReleaseConflict(skuConflict, async () => {
+        await change();
+        expect(await readSkuImageRefs()).toEqual(skuImageRefs);
+      });
+    }
+
     const retryResponse = await createWhileStatPaused(async () => {
+      await patchSku({ attributes: { color: "blue" }, status: "inactive" });
       const refresh = runtime.db.raw.prepare("UPDATE asset_sets SET updated_at = ? WHERE id = ?");
       expect(refresh.run("2000-01-01T00:00:00.000Z", beforeDelete.sets.detail.id).changes).toBe(1);
     });
     expect(retryResponse.statusCode, retryResponse.body).toBe(201);
     const retried = retryResponse.json<ReleaseDetail>();
-    expect(retried.assets.filter(({ kind }) => kind === "sku").map(({ assetVersionId }) => assetVersionId))
+    expect(retried.snapshot.skus).toEqual([{
+      listingSkuId: mapped.skus[0]!.id, ...mapping, skuCode: productSku.code, skuName: productSku.name, position: 0
+    }]);
+    const frozenSkuImages = retried.assets.filter(({ kind }) => kind === "sku");
+    expect(frozenSkuImages.map(({ assetVersionId }) => assetVersionId))
       .toEqual(reorderedSkuItems.map(({ assetVersionId }) => assetVersionId));
+    expect(frozenSkuImages.map(({ exportRelativePath }) => exportRelativePath))
+      .toEqual(["02_SKU/CHANNEL-REVISED.png", "02_SKU/CHANNEL-REVISED_2.png"]);
     expect(retried.validationSummary.blockers).toContainEqual(expect.objectContaining({
       code: "ASSET_DELETED", targetId: secondAsset.currentVersionId
     }));

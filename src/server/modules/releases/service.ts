@@ -381,6 +381,15 @@ export async function createRelease(
     });
   });
 
+  const checkedSkus: ReleaseSnapshotData["skus"] = listing.skus.map((sku) => ({
+    listingSkuId: sku.id,
+    skuId: sku.skuId,
+    skuCode: sku.skuCode,
+    skuName: sku.skuName,
+    channelCode: sku.channelCode,
+    displayName: sku.displayName,
+    position: sku.position
+  }));
   const releaseId = crypto.randomUUID();
   const now = new Date().toISOString();
 
@@ -448,6 +457,35 @@ export async function createRelease(
     }
     if (currentTemplate.id !== template.id || currentTemplate.version !== template.version) {
       throw new AppError(409, "CONFLICT", templateConflictMessage);
+    }
+
+    // Match the SKU order in getListingDetail and compare only the frozen fields.
+    const currentSkus = db.raw
+      .prepare(
+        `SELECT ls.id AS listingSkuId, ls.sku_id AS skuId, sk.code AS skuCode, sk.name AS skuName,
+                ls.channel_code AS channelCode, ls.display_name AS displayName, ls.position
+         FROM listing_skus ls
+         JOIN skus sk ON sk.id = ls.sku_id
+         WHERE ls.listing_id = ?
+         ORDER BY ls.position ASC, sk.code ASC`
+      )
+      .all(listingId) as ReleaseSnapshotData["skus"];
+    if (
+      currentSkus.length !== checkedSkus.length ||
+      checkedSkus.some((sku, index) => {
+        const row = currentSkus[index]!;
+        return (
+          row.listingSkuId !== sku.listingSkuId ||
+          row.skuId !== sku.skuId ||
+          row.skuCode !== sku.skuCode ||
+          row.skuName !== sku.skuName ||
+          row.channelCode !== sku.channelCode ||
+          row.displayName !== sku.displayName ||
+          row.position !== sku.position
+        );
+      })
+    ) {
+      throw new AppError(409, "CONFLICT", "SKU 映射在发布检查期间发生变化，请检查 SKU 映射后再创建 Release");
     }
 
     if (!isDraftPackage && !validation.canCreateFormalRelease) {
@@ -530,15 +568,7 @@ export async function createRelease(
         externalUrl: listing.externalUrl,
         notes: listing.notes
       },
-      skus: listing.skus.map((sku) => ({
-        listingSkuId: sku.id,
-        skuId: sku.skuId,
-        skuCode: sku.skuCode,
-        skuName: sku.skuName,
-        channelCode: sku.channelCode,
-        displayName: sku.displayName,
-        position: sku.position
-      })),
+      skus: checkedSkus,
       template: {
         id: template.id,
         name: template.name,
