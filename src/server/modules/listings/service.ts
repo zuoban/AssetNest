@@ -664,14 +664,14 @@ export function syncListingSkus(
 
   const now = new Date().toISOString();
   return db.transaction(() => {
-    const listing = getListingDetail(db, listingId);
+    const { productId } = getListingForWrite(db, listingId);
 
     if (items.length > 0) {
       const skuIds = items.map((item) => item.skuId);
       const placeholders = skuIds.map(() => "?").join(", ");
       const validSkus = db.raw
         .prepare(`SELECT id FROM skus WHERE product_id = ? AND id IN (${placeholders})`)
-        .all(listing.productId, ...skuIds) as Array<{ id: string }>;
+        .all(productId, ...skuIds) as Array<{ id: string }>;
       if (validSkus.length !== skuIds.length) {
         throw new AppError(400, "VALIDATION_ERROR", "所选 SKU 必须全部属于当前上架链接对应的商品");
       }

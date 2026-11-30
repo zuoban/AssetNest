@@ -1002,6 +1002,18 @@ describe("M3 API integration (Master Images, Versions, Multi-Store Listings, Ass
       headers: authHeaders,
       payload: { items: keptBindings, expectedRemovedSkuImageIds }
     });
+    const syncBindingsWithDetailReadCount = async (expectedImageIds: string[], expectedReads: number) => {
+      const prepare = vi.spyOn(runtime.db.raw, "prepare");
+      try {
+        const response = await syncBindings(expectedImageIds);
+        const queries = prepare.mock.calls.map(([sql]) => sql);
+        expect(queries.filter((sql) => sql.includes("AS pdp_content_json"))).toHaveLength(expectedReads);
+        expect(queries.filter((sql) => sql.includes("AS sku_attributes_json"))).toHaveLength(expectedReads);
+        return response;
+      } finally {
+        prepare.mockRestore();
+      }
+    };
     const wasRemovedSkuImage = (item: { listingSkuId: string }) => item.listingSkuId === phListingSku0.id;
     const staleImageId = skuSet1.json().sets.sku.items.find(wasRemovedSkuImage).id;
     const currentImageId = skuItems.find(wasRemovedSkuImage).id;
@@ -1012,7 +1024,7 @@ describe("M3 API integration (Master Images, Versions, Multi-Store Listings, Ass
     const eventsBeforeConflict = countSyncEvents();
 
     for (const expected of [[], [staleImageId], [currentImageId, staleImageId], [currentImageId, currentImageId]]) {
-      const conflict = await syncBindings(expected);
+      const conflict = await syncBindingsWithDetailReadCount(expected, 0);
       expect(conflict.statusCode).toBe(409);
       expect(conflict.json().error.code).toBe("CONFLICT");
     }
@@ -1050,7 +1062,7 @@ describe("M3 API integration (Master Images, Versions, Multi-Store Listings, Ass
     ], reorderedIds);
     expect(retainedImageEdit.statusCode).toBe(200);
     const [retainedImage] = retainedImageEdit.json().sets.sku.items;
-    const confirmedUnbind = await syncBindings([currentImageId]);
+    const confirmedUnbind = await syncBindingsWithDetailReadCount([currentImageId], 1);
     expect(confirmedUnbind.statusCode).toBe(200);
     expect(confirmedUnbind.json().skus.map(({ id }: typeof phListingSku1) => id)).toEqual(
       keptSkus.map(({ id }: typeof phListingSku1) => id)
