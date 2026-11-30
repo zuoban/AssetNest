@@ -267,15 +267,6 @@ export async function createRelease(
     input.templateId
   );
 
-  if (!isDraftPackage && !validation.canCreateFormalRelease) {
-    throw new AppError(
-      409,
-      "CONFLICT",
-      `当前上架草稿存在 ${validation.blockers.length} 个阻断问题，无法创建正式 Release；请修复阻断项或改用明确标注的「草稿导出包」`,
-      { blockers: validation.blockers }
-    );
-  }
-
   const skuByListingSkuId = new Map(listing.skus.map((sku) => [sku.id, sku]));
   const usedPaths = new Set<string>();
   const rules = template.rules;
@@ -393,6 +384,30 @@ export async function createRelease(
   const now = new Date().toISOString();
 
   db.transaction(() => {
+    const current = db.raw
+      .prepare(
+        `SELECT d.revision
+         FROM listings l
+         LEFT JOIN listing_pdp_drafts d ON d.listing_id = l.id
+         WHERE l.id = ? AND l.deleted_at IS NULL`
+      )
+      .get(listingId) as { revision: number | null } | undefined;
+    if (!current) {
+      throw new AppError(404, "NOT_FOUND", "上架链接不存在或已移入回收站");
+    }
+    if (current.revision !== pdp.draft.revision) {
+      throw new AppError(409, "CONFLICT", "PDP 草稿在发布检查期间发生变化，请重新检查后再创建 Release");
+    }
+
+    if (!isDraftPackage && !validation.canCreateFormalRelease) {
+      throw new AppError(
+        409,
+        "CONFLICT",
+        `当前上架草稿存在 ${validation.blockers.length} 个阻断问题，无法创建正式 Release；请修复阻断项或改用明确标注的「草稿导出包」`,
+        { blockers: validation.blockers }
+      );
+    }
+
     const nextNoRow = db.raw
       .prepare("SELECT COALESCE(MAX(release_no), 0) + 1 AS next_no FROM releases WHERE listing_id = ?")
       .get(listingId) as { next_no: number };

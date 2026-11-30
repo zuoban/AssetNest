@@ -16,11 +16,13 @@ import { getCurrentSchemaVersion, getDefaultMigrationsDir, runMigrations } from 
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
 import type { ReleaseSnapshotData } from "../../src/server/modules/releases/service.js";
 import * as activity from "../../src/server/modules/system/activity.js";
+import { buildOriginalObjectKey } from "../../src/server/storage/types.js";
 import type {
   BackupRecord,
   ExportRecord,
   JobRecord,
   ListingDetail,
+  ListingPdpResponse,
   PaginatedResponse,
   ProductDetail,
   ReleaseDetail,
@@ -866,6 +868,96 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       expect(f).not.toHaveProperty("reviewStatus");
       expect(sha256Hex(stdEntries.get(f.relativePath)!)).toBe(f.sha256);
     }
+  });
+
+  it("rejects a draft package when its PDP changes during storage validation", async () => {
+    const { runtime, authHeaders } = await bootApp({ startWorker: false });
+    await runtime.worker.stop();
+    async function request<T>(
+      method: "GET" | "POST" | "PUT" | "DELETE", url: string, status: number, payload?: object
+    ): Promise<T> {
+      const response = await runtime.app.inject({ method, url, headers: authHeaders, payload });
+      expect(response.statusCode, response.body).toBe(status);
+      return response.json<T>();
+    }
+
+    const store = await request<{ id: string }>("POST", "/api/v1/stores", 201, {
+      name: "PDP Release Store", platform: "amazon", market: "US", defaultLanguage: "en"
+    });
+    const product = await request<{ id: string }>("POST", "/api/v1/products", 201, {
+      spu: "PDP-RELEASE", nameZh: "PDP 发布", status: "active"
+    });
+    const listing = await request<{ id: string }>("POST", "/api/v1/listings", 201, {
+      productId: product.id, storeId: store.id, displayName: "PDP Release", language: "en"
+    });
+    const listingPath = `/api/v1/listings/${listing.id}`;
+    const releasePath = `${listingPath}/releases`;
+    const releasePayload = { isDraftPackage: true };
+    const asset = await uploadAsset(runtime, authHeaders, {
+      filename: "pdp-release.png", data: await makePng(12, 34, 56, 32, 32), productId: product.id
+    });
+    await request("PUT", `${listingPath}/asset-sets/carousel`, 200, {
+      items: [{ assetVersionId: asset.currentVersionId }]
+    });
+    const savePdp = (title: string) => request<ListingPdpResponse>(
+      "PUT", `${listingPath}/pdp/draft`, 200, { content: { title } }
+    );
+    const originalPdp = await savePdp("Original PDP");
+
+    const local = runtime.storageRegistry.require("local");
+    const originalStat = local.stat.bind(local);
+    const objectKey = buildOriginalObjectKey(asset.sha256);
+    async function createWhileStatPaused(changeListing: () => Promise<unknown>) {
+      let resumeStat!: () => void;
+      const paused = new Promise<void>((resolve) => { resumeStat = resolve; });
+      const stat = vi.spyOn(local, "stat").mockImplementation(async (key) => {
+        if (key === objectKey) await paused;
+        return originalStat(key);
+      });
+      const pending = runtime.app.inject({
+        method: "POST", url: releasePath, headers: authHeaders, payload: releasePayload
+      });
+      try {
+        await vi.waitFor(() => expect(stat).toHaveBeenCalledWith(objectKey), { timeout: 2000 });
+        await changeListing();
+      } finally {
+        resumeStat();
+        stat.mockRestore();
+        await pending;
+      }
+      return pending;
+    }
+
+    const conflict = await createWhileStatPaused(async () => {
+      const saved = await savePdp("Revised PDP");
+      expect(saved.draft.revision).toBe(originalPdp.draft.revision + 1);
+    });
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json().error).toMatchObject({ code: "CONFLICT", message: expect.stringContaining("重新检查") });
+    expect(await request("GET", releasePath, 200)).toEqual({ items: [] });
+    const currentPdp = await request<ListingPdpResponse>("GET", `${listingPath}/pdp`, 200);
+    expect(currentPdp.versions).toEqual([]);
+    expect(currentPdp.draft).toMatchObject({
+      revision: originalPdp.draft.revision + 1,
+      basedOnVersionId: originalPdp.draft.basedOnVersionId,
+      content: { title: "Revised PDP" }
+    });
+
+    const retried = await request<ReleaseDetail>("POST", releasePath, 201, releasePayload);
+    expect(retried.snapshot.pdp).toMatchObject({
+      versionId: retried.pdpVersionId, content: { title: "Revised PDP" }
+    });
+    const frozenPdp = await request<ListingPdpResponse>("GET", `${listingPath}/pdp`, 200);
+    expect(frozenPdp.versions).toHaveLength(1);
+    expect(frozenPdp.versions[0]).toMatchObject({ id: retried.pdpVersionId, content: { title: "Revised PDP" } });
+    expect(frozenPdp.draft.basedOnVersionId).toBe(retried.pdpVersionId);
+    expect(frozenPdp.draft.revision).toBe(currentPdp.draft.revision);
+
+    const deleted = await createWhileStatPaused(() => request("DELETE", listingPath, 200));
+    expect(deleted.statusCode).toBe(404);
+    expect(deleted.json().error).toEqual({ code: "NOT_FOUND", message: "上架链接不存在或已移入回收站" });
+    const releases = await request<{ items: Array<{ id: string }> }>("GET", releasePath, 200);
+    expect(releases.items.map(({ id }) => id)).toEqual([retried.id]);
   });
 
   it("restores SKU images by frozen identity and only falls back to unique historical codes", async () => {
