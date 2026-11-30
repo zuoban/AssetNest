@@ -9,7 +9,7 @@ import type {
 import type { AppDatabase } from "../../db/database.js";
 import type { StorageRegistry } from "../../storage/registry.js";
 import { getListingAssetSets } from "../listings/asset-sets.js";
-import { getListingPdp } from "../listings/pdp.js";
+import { getListingPdpForRelease } from "../listings/pdp.js";
 import { getListingDetail } from "../listings/service.js";
 import { resolveTemplateForListing } from "./templates.js";
 
@@ -73,7 +73,7 @@ export interface ValidatedListingContext {
   template: ExportTemplateRecord;
   listing: ReturnType<typeof getListingDetail>;
   assetSets: ReturnType<typeof getListingAssetSets>;
-  pdp: ReturnType<typeof getListingPdp>;
+  pdp: ReturnType<typeof getListingPdpForRelease>;
 }
 
 export async function validateListingForRelease(
@@ -85,7 +85,7 @@ export async function validateListingForRelease(
   const listing = getListingDetail(db, listingId);
   const template = resolveTemplateForListing(db, listing.platform, listing.market, templateId);
   const assetSets = getListingAssetSets(db, listingId);
-  const pdp = getListingPdp(db, listingId);
+  const pdp = getListingPdpForRelease(db, listingId);
   const rules = template.rules;
 
   const blockers: ValidationIssue[] = [];

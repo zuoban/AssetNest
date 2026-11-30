@@ -175,13 +175,9 @@ function computeSpecDiff(productSpecs: PdpSpecRow[], pdpSpecs: PdpSpecRow[]): Pd
   return diff;
 }
 
-function buildListingPdpResponse(
-  db: AppDatabase,
-  listing: ActiveListingPdpRow,
-  draftRow: PdpDraftDbRow
-): ListingPdpResponse {
+function mapPdpDraft(draftRow: PdpDraftDbRow): PdpDraftRecord {
   const draftContent = parsePdpContentJson(draftRow.content_json);
-  const draft: PdpDraftRecord = {
+  return {
     listingId: draftRow.listing_id,
     language: draftRow.language,
     content: draftContent,
@@ -191,7 +187,31 @@ function buildListingPdpResponse(
     titleUtf8Bytes: Buffer.byteLength(draftContent.title, "utf8"),
     updatedAt: draftRow.updated_at
   };
+}
 
+function getProductSpecs(db: AppDatabase, productId: string): PdpSpecRow[] {
+  const productSpecRows = db.raw
+    .prepare(
+      `SELECT spec_key, spec_value, unit
+       FROM product_specs
+       WHERE product_id = ?
+       ORDER BY position ASC, id ASC`
+    )
+    .all(productId) as Array<{ spec_key: string; spec_value: string; unit: string }>;
+
+  return productSpecRows.map((row) => ({
+    specKey: row.spec_key,
+    specValue: row.spec_value,
+    unit: row.unit
+  }));
+}
+
+function buildListingPdpResponse(
+  db: AppDatabase,
+  listing: ActiveListingPdpRow,
+  draftRow: PdpDraftDbRow
+): ListingPdpResponse {
+  const draft = mapPdpDraft(draftRow);
   const versionRows = db.raw
     .prepare(
       `SELECT id, listing_id, language, version_no, content_json, note, created_at
@@ -223,20 +243,7 @@ function buildListingPdpResponse(
     };
   });
 
-  const productSpecRows = db.raw
-    .prepare(
-      `SELECT spec_key, spec_value, unit
-       FROM product_specs
-       WHERE product_id = ?
-       ORDER BY position ASC, id ASC`
-    )
-    .all(listing.product_id) as Array<{ spec_key: string; spec_value: string; unit: string }>;
-
-  const productSpecs: PdpSpecRow[] = productSpecRows.map((row) => ({
-    specKey: row.spec_key,
-    specValue: row.spec_value,
-    unit: row.unit
-  }));
+  const productSpecs = getProductSpecs(db, listing.product_id);
 
   return {
     listingId: listing.id,
@@ -253,6 +260,19 @@ export function getListingPdp(db: AppDatabase, listingId: string): ListingPdpRes
     const listing = ensureActiveListing(db, listingId);
     const draftRow = ensurePdpDraftRowInTx(db, listing, new Date().toISOString());
     return buildListingPdpResponse(db, listing, draftRow);
+  });
+}
+
+export function getListingPdpForRelease(
+  db: AppDatabase,
+  listingId: string
+): Pick<ListingPdpResponse, "draft" | "specDiff"> {
+  return db.transaction(() => {
+    const listing = ensureActiveListing(db, listingId);
+    const draftRow = ensurePdpDraftRowInTx(db, listing, new Date().toISOString());
+    const draft = mapPdpDraft(draftRow);
+    const productSpecs = getProductSpecs(db, listing.product_id);
+    return { draft, specDiff: computeSpecDiff(productSpecs, draft.content.specs) };
   });
 }
 

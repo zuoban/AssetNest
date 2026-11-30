@@ -29,6 +29,7 @@ import type {
   ListingAssetSetsResponse,
   ListingDetail,
   ListingPdpResponse,
+  ListingValidationResult,
   PaginatedResponse,
   ProductDetail,
   ReleaseDetail,
@@ -497,7 +498,13 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       method: "POST",
       url: "/api/v1/products",
       headers: authHeaders,
-      payload: { spu: "SPU-M4-001", nameZh: "无线降噪耳机", category: "Audio", status: "active" }
+      payload: {
+        spu: "SPU-M4-001",
+        nameZh: "无线降噪耳机",
+        category: "Audio",
+        status: "active",
+        specs: [{ specKey: "Battery", specValue: "35", unit: "h" }]
+      }
     });
     expect(prodRes.statusCode).toBe(201);
     const product = prodRes.json();
@@ -555,6 +562,12 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     });
     expect(staleSetRes.statusCode).toBe(409);
 
+    const readStoredPdpDraft = () => runtime.db.raw
+      .prepare("SELECT * FROM listing_pdp_drafts WHERE listing_id = ?")
+      .get(listing.id);
+    runtime.db.raw.prepare("DELETE FROM listing_pdp_drafts WHERE listing_id = ?").run(listing.id);
+    expect(readStoredPdpDraft()).toBeUndefined();
+
     const valBlockedRes = await runtime.app.inject({
       method: "POST",
       url: `/api/v1/listings/${listing.id}/validate`,
@@ -562,6 +575,8 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       payload: { templateId: tpl.id }
     });
     expect(valBlockedRes.statusCode).toBe(200);
+    const initializedDraft = readStoredPdpDraft();
+    expect(initializedDraft).toMatchObject({ language: "th", revision: 1, based_on_version_id: null });
     const valBlocked = valBlockedRes.json();
     expect(valBlocked.canCreateFormalRelease).toBe(false);
     const blockerCodes = valBlocked.blockers.map((b: { code: string }) => b.code);
@@ -585,6 +600,7 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       payload: { templateId: tpl.id, isDraftPackage: false, note: "should fail" }
     });
     expect(blockedReleaseRes.statusCode).toBe(409);
+    expect(readStoredPdpDraft()).toEqual(initializedDraft);
 
     // Explicit draft package must succeed & export ZIP containing DRAFT_NOTICE.txt
     const draftReleaseRes = await runtime.app.inject({
@@ -710,31 +726,95 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     });
     expect(savePdpRes.statusCode).toBe(200);
 
-    const valCleanRes = await runtime.app.inject({
-      method: "POST",
-      url: `/api/v1/listings/${listing.id}/validate`,
-      headers: authHeaders,
-      payload: { templateId: tpl.id }
+    const getPdp = async () => {
+      const response = await runtime.app.inject({
+        method: "GET",
+        url: `/api/v1/listings/${listing.id}/pdp`,
+        headers: authHeaders
+      });
+      expect(response.statusCode).toBe(200);
+      return response.json<ListingPdpResponse>();
+    };
+    const currentPdp = await getPdp();
+    expect(currentPdp.draft.content.title).toBe(thaiTitle);
+    expect(currentPdp.versions).toHaveLength(1);
+    expect(currentPdp.versions[0]).toMatchObject({
+      id: draftRelease.pdpVersionId,
+      content: { title: "" }
     });
-    expect(valCleanRes.statusCode).toBe(200);
-    const valClean = valCleanRes.json();
+
+    expect(currentPdp.specDiff).toEqual([
+      {
+        specKey: "Battery",
+        kind: "changed_in_product",
+        productValue: "35",
+        productUnit: "h",
+        pdpValue: "40",
+        pdpUnit: "h"
+      },
+      { specKey: "WaterResistance", kind: "only_in_pdp", pdpValue: "IPX5", pdpUnit: "" }
+    ]);
+
+    const latestVersionRead = /\bFROM pdp_versions WHERE listing_id = \? ORDER BY version_no DESC LIMIT 1$/i;
+    const maxVersionRead = /\bMAX\(version_no\).*\bFROM pdp_versions WHERE listing_id = \?$/i;
+    const postWithPdpSql = async (endpoint: "validate" | "releases", payload: object) => {
+      const prepare = vi.spyOn(runtime.db.raw, "prepare");
+      try {
+        const response = await runtime.app.inject({
+          method: "POST",
+          url: `/api/v1/listings/${listing.id}/${endpoint}`,
+          headers: authHeaders,
+          payload
+        });
+        // Listing metadata includes a COUNT subquery over the same table.
+        const versionReads = prepare.mock.calls.map(([sql]) => sql.trim().replace(/\s+/g, " ").replace(
+          /\bCOUNT\s*\(\s*\*\s*\) FROM pdp_versions\b/gi, ""
+        )).filter((sql) => /\b(?:FROM|JOIN) pdp_versions\b/i.test(sql));
+        const historyReads = versionReads.filter((sql) => !latestVersionRead.test(sql) && !maxVersionRead.test(sql));
+        return { response, versionReads, historyReads };
+      } finally {
+        prepare.mockRestore();
+      }
+    };
+
+    const savedDraft = readStoredPdpDraft();
+    const preflight = await postWithPdpSql("validate", { templateId: tpl.id });
+    expect(preflight.response.statusCode).toBe(200);
+    expect(preflight.historyReads).toEqual([]);
+    expect(readStoredPdpDraft()).toEqual(savedDraft);
+    const valClean = preflight.response.json<ListingValidationResult>();
     expect(valClean.canCreateFormalRelease).toBe(true);
     expect(valClean.blockers).toHaveLength(0);
-    expect(valClean.warnings.map((w: { code: string }) => w.code)).toContain("PDP_TITLE_TOO_LONG");
+    expect(valClean.warnings.map(({ code }) => code)).toContain("PDP_TITLE_TOO_LONG");
+    expect(valClean.warnings.find(({ code }) => code === "PDP_SPEC_DIFF")?.message).toContain("存在 2 处差异");
 
     // 5. Create Formal Release & Export ZIP
-    const formalReleaseRes = await runtime.app.inject({
-      method: "POST",
-      url: `/api/v1/listings/${listing.id}/releases`,
-      headers: authHeaders,
-      payload: { templateId: tpl.id, isDraftPackage: false, note: "双11泰国正式发布版" }
+    const publication = await postWithPdpSql("releases", {
+      templateId: tpl.id, isDraftPackage: false, note: "双11泰国正式发布版"
     });
+    const formalReleaseRes = publication.response;
     expect(formalReleaseRes.statusCode).toBe(201);
+    expect(publication.historyReads).toEqual([]);
+    expect(publication.versionReads).toEqual(expect.arrayContaining([
+      expect.stringMatching(latestVersionRead),
+      expect.stringMatching(maxVersionRead)
+    ]));
     const formalRelease = formalReleaseRes.json();
     expect(formalRelease.isDraftPackage).toBe(false);
     expect(formalRelease.pdpVersionId).toBeTruthy();
+    expect(formalRelease.pdpVersionId).not.toBe(draftRelease.pdpVersionId);
+    expect(formalRelease.snapshot.pdp).toMatchObject({
+      versionId: formalRelease.pdpVersionId,
+      content: currentPdp.draft.content
+    });
     expect(formalRelease.snapshot.template.rules).not.toHaveProperty("review");
     expect(formalRelease.assets).toHaveLength(13); // 9 carousel + 3 SKU + 1 detail
+
+    const publishedPdp = await getPdp();
+    expect(publishedPdp.versions.map(({ id, versionNo }) => ({ id, versionNo }))).toEqual([
+      { id: formalRelease.pdpVersionId, versionNo: 2 },
+      { id: draftRelease.pdpVersionId, versionNo: 1 }
+    ]);
 
     const formalExportRes = await runtime.app.inject({
       method: "POST",
