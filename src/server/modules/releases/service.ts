@@ -125,7 +125,7 @@ export interface ReleaseSnapshotData {
   }>;
 }
 
-interface ReleaseRow {
+interface ReleaseSummaryRow {
   id: string;
   listing_id: string;
   release_no: number;
@@ -136,10 +136,13 @@ interface ReleaseRow {
   template_version: number;
   pdp_version_id: string | null;
   validation_summary_json: string;
-  immutable_snapshot_json: string;
   note: string;
   created_at: string;
   asset_count: number;
+}
+
+interface ReleaseDetailRow extends ReleaseSummaryRow {
+  immutable_snapshot_json: string;
 }
 
 interface ExportRow {
@@ -154,6 +157,11 @@ interface ExportRow {
   created_at: string;
   updated_at: string;
 }
+
+type ReleaseSummaryWithExportRow = ReleaseSummaryRow & (
+  | { export_id: null }
+  | (Omit<ExportRow, "id" | "created_at"> & { export_id: string; export_created_at: string })
+);
 
 export function mapExportRow(row: ExportRow): ExportRecord {
   let status = row.status;
@@ -216,7 +224,7 @@ export function listReleaseExports(
   return { items, total, page, pageSize };
 }
 
-function mapReleaseSummary(db: AppDatabase, row: ReleaseRow): ReleaseSummary {
+function mapReleaseSummary(row: ReleaseSummaryRow, latestExport: ExportRecord | null): ReleaseSummary {
   let blockerCount = 0;
   let warningCount = 0;
   try {
@@ -240,7 +248,7 @@ function mapReleaseSummary(db: AppDatabase, row: ReleaseRow): ReleaseSummary {
     assetCount: Number(row.asset_count),
     blockerCount,
     warningCount,
-    latestExport: loadExportsForRelease(db, row.id, 1)[0] ?? null,
+    latestExport,
     createdAt: row.created_at
   };
 }
@@ -662,17 +670,29 @@ export function listListingReleases(db: AppDatabase, listingId: string): Release
       `SELECT
          r.id, r.listing_id, r.release_no, r.release_code, r.is_draft_package,
          r.template_id, et.name AS template_name, r.template_version,
-         r.pdp_version_id, r.validation_summary_json, r.immutable_snapshot_json,
-         r.note, r.created_at,
-         (SELECT COUNT(*) FROM release_assets ra WHERE ra.release_id = r.id) AS asset_count
+         r.pdp_version_id, r.validation_summary_json, r.note, r.created_at,
+         (SELECT COUNT(*) FROM release_assets ra WHERE ra.release_id = r.id) AS asset_count,
+         e.id AS export_id, e.release_id, e.job_id, e.status, e.file_name, e.size_bytes,
+         e.expires_at, e.last_error, e.created_at AS export_created_at, e.updated_at
        FROM releases r
        JOIN export_templates et ON et.id = r.template_id
+       LEFT JOIN exports e ON e.id = (
+         SELECT e2.id FROM exports e2
+         WHERE e2.release_id = r.id
+         ORDER BY e2.created_at DESC, e2.id DESC
+         LIMIT 1
+       )
        WHERE r.listing_id = ?
        ORDER BY r.release_no DESC`
     )
-    .all(listingId) as unknown as ReleaseRow[];
+    .all(listingId) as unknown as ReleaseSummaryWithExportRow[];
 
-  return rows.map((row) => mapReleaseSummary(db, row));
+  return rows.map((row) => {
+    const latestExport = row.export_id === null
+      ? null
+      : mapExportRow({ ...row, id: row.export_id, created_at: row.export_created_at });
+    return mapReleaseSummary(row, latestExport);
+  });
 }
 
 export function getReleaseDetail(db: AppDatabase, releaseId: string): ReleaseDetail {
@@ -688,13 +708,12 @@ export function getReleaseDetail(db: AppDatabase, releaseId: string): ReleaseDet
        JOIN export_templates et ON et.id = r.template_id
        WHERE r.id = ?`
     )
-    .get(releaseId) as ReleaseRow | undefined;
+    .get(releaseId) as ReleaseDetailRow | undefined;
 
   if (!row) {
     throw new AppError(404, "NOT_FOUND", "指定的 Release 快照不存在");
   }
 
-  const summary = mapReleaseSummary(db, row);
   const assetRows = db.raw
     .prepare(
       `SELECT
@@ -745,12 +764,13 @@ export function getReleaseDetail(db: AppDatabase, releaseId: string): ReleaseDet
     storageId: a.storage_id
   }));
 
+  const exports = loadExportsForRelease(db, releaseId, 20);
   return {
-    ...summary,
+    ...mapReleaseSummary(row, exports[0] ?? null),
     validationSummary: JSON.parse(row.validation_summary_json) as ListingValidationResult,
     snapshot: JSON.parse(row.immutable_snapshot_json) as Record<string, unknown>,
     assets,
-    exports: loadExportsForRelease(db, releaseId, 20)
+    exports
   };
 }
 

@@ -225,7 +225,7 @@ storage:
   }
 
   const config = loadConfig({ cwd: dir, configPath, env });
-  const runtime = await createApp({ config, logger: false });
+  const runtime = await createApp({ config, logger: false, startWorker: false });
   runtimes.push(runtime);
 
   if (options?.startWorker !== false) {
@@ -1223,13 +1223,33 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       productId: product.id, storeId: store.id, displayName: "ZIP History", language: "en"
     });
     const releasePath = `/api/v1/listings/${listing.id}/releases`;
+    const get = (url: string) => runtime.app.inject({ method: "GET", url, headers: authHeaders });
+    const readsExports = /\b(?:FROM|JOIN)\s+exports\b/i;
+    async function getWithSql(url: string) {
+      const prepare = vi.spyOn(runtime.db.raw, "prepare");
+      try {
+        const response = await get(url);
+        return { response, sql: prepare.mock.calls.map(([statement]) => statement) };
+      } finally {
+        prepare.mockRestore();
+      }
+    }
+
+    expect((await get(`/api/v1/listings/${crypto.randomUUID()}/releases`)).statusCode).toBe(404);
+    const emptyList = await get(releasePath);
+    expect(emptyList.statusCode).toBe(200);
+    expect(emptyList.json()).toEqual({ items: [] });
+
     const release = await create(releasePath, { isDraftPackage: true });
+    const single = await getWithSql(releasePath);
+    expect(single.response.statusCode).toBe(200);
+    expect(single.response.json().items).toHaveLength(1);
     const sibling = await create(releasePath, { isDraftPackage: true });
     const empty = await create(releasePath, { isDraftPackage: true });
 
     const insertExport = runtime.db.raw.prepare(
-      `INSERT INTO exports (id, release_id, status, file_name, expires_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO exports (id, release_id, status, file_name, size_bytes, expires_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     );
     const older = "2020-01-01T00:00:00.000Z";
     const newer = "2020-01-02T00:00:00.000Z";
@@ -1238,12 +1258,26 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       const id = exportId(index);
       const createdAt = index % 2 === 0 ? newer : older;
       insertExport.run(id, release.id, index === 22 ? "failed" : "ready", `${id}.zip`,
-        index === 20 ? older : null, createdAt, createdAt);
+        null, index === 20 ? older : null, createdAt, createdAt);
     }
-    insertExport.run("sibling-export", sibling.id, "ready", "sibling.zip", null, newer, newer);
+    insertExport.run("sibling-export", sibling.id, "ready", "sibling.zip", 0, newer, older, older);
+
+    const multiple = await getWithSql(releasePath);
+    expect(multiple.response.statusCode).toBe(200);
+    expect(multiple.response.json().items).toMatchObject([
+      { id: empty.id, latestExport: null },
+      { id: sibling.id, latestExport: { id: "sibling-export", releaseId: sibling.id, status: "expired", sizeBytes: 0 } },
+      { id: release.id, latestExport: { id: exportId(22), releaseId: release.id, status: "failed", sizeBytes: null } }
+    ]);
+    expect(multiple.sql).toHaveLength(single.sql.length);
+    expect([...single.sql, ...multiple.sql].join("\n")).not.toMatch(/immutable_snapshot_json/i);
+    const exportQueries = multiple.sql.filter((sql) => readsExports.test(sql));
+    expect(exportQueries).toHaveLength(1);
+    const plan = runtime.db.raw.prepare(`EXPLAIN QUERY PLAN ${exportQueries[0]}`).all(listing.id);
+    expect(plan.map((step) => step.detail).join("\n"))
+      .toMatch(/SEARCH .*USING (?:COVERING )?INDEX idx_exports_release \(release_id=\?\)/);
 
     const exportsPath = (id: string) => `/api/v1/releases/${id}/exports`;
-    const get = (url: string) => runtime.app.inject({ method: "GET", url, headers: authHeaders });
     const url = exportsPath(release.id);
     const first = await get(url);
     const second = await get(`${url}?page=2&pageSize=20`);
@@ -1261,10 +1295,18 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     expect(records[0].status).toBe("failed");
     expect(records[1].status).toBe("expired");
 
-    const detail = await get(`/api/v1/releases/${release.id}`);
-    expect(detail.statusCode).toBe(200);
-    expect(detail.json().exports).toEqual(first.json().items);
-    expect(detail.json().latestExport).toEqual(records[0]);
+    const detail = await getWithSql(`/api/v1/releases/${release.id}`);
+    expect(detail.response.statusCode).toBe(200);
+    expect(detail.sql.filter((sql) => readsExports.test(sql))).toHaveLength(1);
+    const { exports, latestExport } = detail.response.json();
+    expect(exports).toEqual(first.json().items);
+    expect(latestExport).toEqual(exports[0]);
+    expect(multiple.response.json().items[2].latestExport).toEqual(latestExport);
+
+    const emptyDetail = await getWithSql(`/api/v1/releases/${empty.id}`);
+    expect(emptyDetail.response.statusCode).toBe(200);
+    expect(emptyDetail.sql.filter((sql) => readsExports.test(sql))).toHaveLength(1);
+    expect(emptyDetail.response.json()).toMatchObject({ latestExport: null, exports: [] });
     expect((await get(exportsPath(sibling.id))).json()).toMatchObject({ total: 1, items: [{ id: "sibling-export" }] });
     expect((await get(exportsPath(empty.id))).json()).toEqual({ total: 0, items: [], page: 1, pageSize: 20 });
     expect((await get(`${url}?page=9007199254740991&pageSize=100`)).json()).toEqual({
