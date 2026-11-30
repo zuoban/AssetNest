@@ -1,9 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough, Readable } from "node:stream";
 import sharp from "sharp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   detectFileType,
   isActiveMimeOrExt,
@@ -11,7 +13,9 @@ import {
   sanitizeFilename
 } from "../../src/server/modules/media/detect.js";
 import {
+  buildThumbnailRelPath,
   generateThumbnailFromFile,
+  generateThumbnailFromStream,
   inspectImageDimensions,
   isValidThumbnailFile,
   resolveThumbnailAbsPath
@@ -91,5 +95,176 @@ describe("Media detection and thumbnail generation", () => {
     const recovered = await generateThumbnailFromFile(sourcePath, "image/png", sha, cacheDir, 50);
     expect(recovered.thumbStatus).toBe("ready");
     expect(await isValidThumbnailFile(absPath)).toBe(true);
+  });
+
+  it("writes a valid WebP from a PNG stream without leaving a temp file", async () => {
+    const cacheDir = makeTempDir();
+    const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: "blue" } })
+      .png()
+      .toBuffer();
+    const sha = crypto.createHash("sha256").update(png).digest("hex");
+    const thumbKey = buildThumbnailRelPath(sha);
+    const targetPath = resolveThumbnailAbsPath(cacheDir, thumbKey);
+
+    const result = await generateThumbnailFromStream(Readable.from([png]), "image/png", sha, cacheDir, 50);
+
+    expect(result).toEqual({ thumbStatus: "ready", thumbKey });
+    expect(await isValidThumbnailFile(targetPath)).toBe(true);
+    expect(fs.readdirSync(path.dirname(targetPath))).toEqual([path.basename(targetPath)]);
+  });
+
+  it("destroys and closes an unsupported stream without reading it to the end", async () => {
+    const input = new PassThrough();
+    const closed = new Promise<void>((resolve) => input.once("close", resolve));
+    const result = await generateThumbnailFromStream(input, "video/mp4", "a".repeat(64), makeTempDir(), 50);
+
+    expect(result).toEqual({ thumbStatus: "unsupported", thumbKey: null });
+    expect(input.destroyed).toBe(true);
+    await closed;
+    expect(input.closed).toBe(true);
+    expect(input.readableEnded).toBe(false);
+    expect(input.listenerCount("error")).toBe(0);
+  });
+
+  it.each(["corrupt image", "source error during piping"])("cleans up the failed stream for %s", async (failure) => {
+    const cacheDir = makeTempDir();
+    const sha = "a".repeat(64);
+    const targetPath = resolveThumbnailAbsPath(cacheDir, buildThumbnailRelPath(sha));
+    const input = new PassThrough({ autoDestroy: false });
+    if (failure === "corrupt image") {
+      input.end(Buffer.from("not an image"));
+    } else {
+      input.write(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      input.once("resume", () => setImmediate(() => input.destroy(new Error("source read failed"))));
+    }
+
+    const result = await generateThumbnailFromStream(input, "image/png", sha, cacheDir, 50);
+
+    expect(result).toEqual({ thumbStatus: "failed", thumbKey: null });
+    expect(input.destroyed).toBe(true);
+    expect(fs.readdirSync(path.dirname(targetPath))).toEqual([]);
+  });
+
+  it("destroys the source when creating the thumbnail directory fails", async () => {
+    const cacheDir = makeTempDir();
+    fs.writeFileSync(path.join(cacheDir, "thumbs"), "blocks directory creation");
+    const input = new PassThrough();
+    const result = await generateThumbnailFromStream(input, "image/png", "a".repeat(64), cacheDir, 50);
+
+    expect(result).toEqual({ thumbStatus: "failed", thumbKey: null });
+    expect(input.destroyed).toBe(true);
+    expect(input.closed).toBe(true);
+    expect(input.listenerCount("error")).toBe(0);
+  });
+
+  it("handles a source error before pipeline starts when close events are disabled", async () => {
+    const cacheDir = makeTempDir();
+    const sha = "a".repeat(64);
+    const input = new PassThrough({ emitClose: false });
+    const closing = vi.fn();
+    input.on("close", closing);
+    const generation = generateThumbnailFromStream(input, "image/png", sha, cacheDir, 50);
+    input.destroy(new Error("source failed during setup"));
+
+    expect(await generation).toEqual({ thumbStatus: "failed", thumbKey: null });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(closing).not.toHaveBeenCalled();
+    expect(input.listenerCount("error")).toBe(0);
+    const targetPath = resolveThumbnailAbsPath(cacheDir, buildThumbnailRelPath(sha));
+    expect(fs.readdirSync(path.dirname(targetPath))).toEqual([]);
+  });
+
+  it.each(["unsupported", "mkdir failure"])(
+    "absorbs delayed async _destroy errors when emitClose is false (%s)",
+    async (mode) => {
+      const cacheDir = makeTempDir();
+      if (mode === "mkdir failure") {
+        fs.writeFileSync(path.join(cacheDir, "thumbs"), "blocks directory creation");
+      }
+      let releaseDestroy!: (err?: Error | null) => void;
+      const destroyStarted = new Promise<void>((resolve) => {
+        releaseDestroy = () => resolve();
+      });
+      let finishDestroy!: (err: Error) => void;
+      const input = new Readable({
+        emitClose: false,
+        read() {},
+        destroy(_err, callback) {
+          releaseDestroy();
+          finishDestroy = callback;
+        }
+      });
+
+      const result = await generateThumbnailFromStream(
+        input,
+        mode === "unsupported" ? "video/mp4" : "image/png",
+        "a".repeat(64),
+        cacheDir,
+        50
+      );
+      expect(result).toEqual({
+        thumbStatus: mode === "unsupported" ? "unsupported" : "failed",
+        thumbKey: null
+      });
+      await destroyStarted;
+      // Wait beyond setImmediate so a premature detach would leave the error uncaught.
+      await new Promise<void>((resolve) => setTimeout(resolve, 15));
+      finishDestroy(new Error("async destroy failure"));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(input.listenerCount("error")).toBe(0);
+    }
+  );
+
+  it.each(["file", "stream"])("evicts older thumbnails and protects the newly generated %s thumbnail", async (source) => {
+    const dir = makeTempDir();
+    const sourcePath = path.join(dir, "sample.png");
+    const cacheDir = path.join(dir, "cache");
+    const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: "blue" } })
+      .png()
+      .toBuffer();
+    fs.writeFileSync(sourcePath, png);
+    const sha = "ab" + crypto.createHash("sha256").update(png).digest("hex").slice(2);
+    const thumbKey = buildThumbnailRelPath(sha);
+    const targetPath = resolveThumbnailAbsPath(cacheDir, thumbKey);
+    const parentDir = path.dirname(targetPath);
+    // Pre-create uppercase shard dir so case-insensitive filesystems return "AB" while targetPath uses "ab".
+    fs.mkdirSync(path.join(cacheDir, "thumbs", "AB"), { recursive: true });
+    fs.mkdirSync(parentDir, { recursive: true });
+
+    const firstTiePath = path.join(parentDir, "a.webp");
+    const secondTiePath = path.join(parentDir, "b.webp");
+    const oldestPath = path.join(parentDir, "z.webp");
+    for (const filePath of [firstTiePath, secondTiePath, oldestPath]) {
+      const mtime = filePath === oldestPath ? 1 : 2;
+      fs.writeFileSync(filePath, Buffer.alloc(1024));
+      fs.utimesSync(filePath, mtime, mtime);
+    }
+    expect(fs.statSync(firstTiePath).mtimeMs).toBe(fs.statSync(secondTiePath).mtimeMs);
+
+    const generate = (maxCacheSizeMB: number) =>
+      source === "file"
+        ? generateThumbnailFromFile(sourcePath, "image/png", sha, cacheDir, maxCacheSizeMB)
+        : generateThumbnailFromStream(Readable.from([png]), "image/png", sha, cacheDir, maxCacheSizeMB);
+
+    // Force the tied entries to be visited in reverse path order on any filesystem.
+    const cacheFs: { readdir(dir: string, options: { withFileTypes: true }): Promise<fs.Dirent[]> } = fsp;
+    const readdir = cacheFs.readdir;
+    const listing = vi.spyOn(cacheFs, "readdir").mockImplementation(async (dir, options) => {
+      const entries = await readdir(dir, options);
+      return entries.sort((left, right) => right.name.localeCompare(left.name));
+    });
+    try {
+      expect(await generate(1536 / 1024 ** 2)).toEqual({ thumbStatus: "ready", thumbKey });
+    } finally {
+      listing.mockRestore();
+    }
+    expect(fs.existsSync(oldestPath)).toBe(false);
+    expect(fs.existsSync(firstTiePath)).toBe(false);
+    expect(fs.existsSync(secondTiePath)).toBe(true);
+    expect(await isValidThumbnailFile(targetPath)).toBe(true);
+
+    expect(await generate(1 / 1024 ** 2)).toEqual({ thumbStatus: "ready", thumbKey });
+    expect(await isValidThumbnailFile(targetPath)).toBe(true);
+    expect(fs.readdirSync(parentDir)).toEqual([path.basename(targetPath)]);
   });
 });

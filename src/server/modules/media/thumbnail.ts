@@ -3,6 +3,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import type { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import sharp from "sharp";
 import type { ThumbStatus } from "../../../shared/types.js";
 import { isRasterImageMime } from "./detect.js";
@@ -128,8 +129,39 @@ export async function clearThumbnailCacheFiles(cacheDir: string, uploadsTempDir:
   return { clearedFiles, freedBytes };
 }
 
-async function enforceCacheLimit(cacheDir: string, maxSizeMB: number): Promise<void> {
+function destroyStreamSafely(stream: Readable): void {
+  function ignoreDestroyError() {}
+  function detachErrorListener() {
+    stream.off("error", ignoreDestroyError);
+    stream.off("close", detachErrorListener);
+  }
+
+  const emitsClose =
+    (stream as { _readableState?: { emitClose?: boolean } })._readableState?.emitClose !== false;
+  const alreadyClosed = stream.closed;
+  const alreadyDestroyed = stream.destroyed;
+
+  if (!alreadyClosed && emitsClose) {
+    stream.on("error", ignoreDestroyError);
+    stream.once("close", detachErrorListener);
+  } else {
+    stream.once("error", ignoreDestroyError);
+    if (alreadyClosed || alreadyDestroyed) {
+      setImmediate(detachErrorListener);
+    }
+  }
+
+  if (!alreadyDestroyed) {
+    stream.destroy();
+  }
+}
+
+async function enforceCacheLimit(cacheDir: string, maxSizeMB: number, protectedPath?: string): Promise<void> {
   const thumbsRoot = path.join(path.resolve(cacheDir), "thumbs");
+  const protectedAbsPath = protectedPath === undefined ? undefined : path.resolve(protectedPath);
+  const protectedStat = protectedAbsPath
+    ? await fsp.stat(protectedAbsPath, { bigint: true }).catch(() => null)
+    : null;
   if (!fs.existsSync(thumbsRoot)) {
     return;
   }
@@ -144,10 +176,17 @@ async function enforceCacheLimit(cacheDir: string, maxSizeMB: number): Promise<v
       if (item.isDirectory()) {
         await walk(fullPath);
       } else if (item.isFile() && item.name.endsWith(".webp")) {
-        const stat = await fsp.stat(fullPath).catch(() => null);
+        const stat = await fsp.stat(fullPath, { bigint: true }).catch(() => null);
         if (stat) {
-          totalBytes += stat.size;
-          entries.push({ filePath: fullPath, size: stat.size, mtimeMs: stat.mtimeMs });
+          const size = Number(stat.size);
+          totalBytes += size;
+          const isProtected =
+            protectedStat !== null
+              ? stat.dev === protectedStat.dev && stat.ino === protectedStat.ino
+              : fullPath === protectedAbsPath;
+          if (!isProtected) {
+            entries.push({ filePath: fullPath, size, mtimeMs: Number(stat.mtimeMs) });
+          }
         }
       }
     }
@@ -158,14 +197,23 @@ async function enforceCacheLimit(cacheDir: string, maxSizeMB: number): Promise<v
     return;
   }
 
-  entries.sort((left, right) => left.mtimeMs - right.mtimeMs);
+  entries.sort(
+    (left, right) =>
+      left.mtimeMs - right.mtimeMs ||
+      (left.filePath < right.filePath ? -1 : left.filePath > right.filePath ? 1 : 0)
+  );
   const targetBytes = Math.floor(maxBytes * 0.85);
   for (const entry of entries) {
     if (totalBytes <= targetBytes) {
       break;
     }
-    await fsp.rm(entry.filePath, { force: true }).catch(() => {});
-    totalBytes -= entry.size;
+    const removed = await fsp
+      .rm(entry.filePath, { force: true })
+      .then(() => true)
+      .catch(() => false);
+    if (removed) {
+      totalBytes -= entry.size;
+    }
   }
 }
 
@@ -199,7 +247,7 @@ export async function generateThumbnailFromFile(
       .toFile(tempPath);
 
     await fsp.rename(tempPath, targetPath);
-    await enforceCacheLimit(cacheDir, maxCacheSizeMB);
+    await enforceCacheLimit(cacheDir, maxCacheSizeMB, targetPath);
     return { thumbStatus: "ready", thumbKey };
   } catch {
     await fsp.rm(tempPath, { force: true }).catch(() => {});
@@ -215,16 +263,23 @@ export async function generateThumbnailFromStream(
   maxCacheSizeMB: number
 ): Promise<ThumbnailGenerationResult> {
   if (!isRasterImageMime(mimeType)) {
-    stream.resume();
+    destroyStreamSafely(stream);
     return { thumbStatus: "unsupported", thumbKey: null };
   }
-  const thumbKey = buildThumbnailRelPath(sha256);
-  const targetPath = resolveThumbnailAbsPath(cacheDir, thumbKey);
-  const parentDir = path.dirname(targetPath);
-  const tempPath = path.join(parentDir, `.${crypto.randomUUID()}.webp.tmp`);
 
+  let tempPath: string | undefined;
+  // Cover source errors during setup, before pipeline installs its listeners.
+  function ignoreSetupError() {}
+  stream.on("error", ignoreSetupError);
   try {
+    const thumbKey = buildThumbnailRelPath(sha256);
+    const targetPath = resolveThumbnailAbsPath(cacheDir, thumbKey);
+    const parentDir = path.dirname(targetPath);
+    tempPath = path.join(parentDir, `.${crypto.randomUUID()}.webp.tmp`);
     await fsp.mkdir(parentDir, { recursive: true });
+    if (stream.errored) {
+      throw stream.errored;
+    }
     const transformer = sharp({
       limitInputPixels: MAX_INPUT_PIXELS,
       animated: false
@@ -236,18 +291,18 @@ export async function generateThumbnailFromStream(
       })
       .webp({ quality: 82 });
 
-    await new Promise<void>((resolve, reject) => {
-      stream.on("error", reject);
-      transformer.on("error", reject);
-      stream.pipe(transformer);
-      transformer.toFile(tempPath).then(() => resolve(), reject);
-    });
+    await pipeline(stream, transformer, fs.createWriteStream(tempPath));
 
     await fsp.rename(tempPath, targetPath);
-    await enforceCacheLimit(cacheDir, maxCacheSizeMB);
+    await enforceCacheLimit(cacheDir, maxCacheSizeMB, targetPath);
     return { thumbStatus: "ready", thumbKey };
   } catch {
-    await fsp.rm(tempPath, { force: true }).catch(() => {});
+    destroyStreamSafely(stream);
+    if (tempPath !== undefined) {
+      await fsp.rm(tempPath, { force: true }).catch(() => {});
+    }
     return { thumbStatus: "failed", thumbKey: null };
+  } finally {
+    stream.off("error", ignoreSetupError);
   }
 }
