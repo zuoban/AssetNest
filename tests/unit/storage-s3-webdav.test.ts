@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
-import { once } from "node:events";
+import { getEventListeners, once } from "node:events";
 import http from "node:http";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { S3StorageProvider } from "../../src/server/storage/s3.js";
 import { buildOriginalObjectKey } from "../../src/server/storage/types.js";
@@ -16,6 +16,7 @@ import {
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (cleanups.length > 0) {
     const fn = cleanups.pop()!;
     await fn();
@@ -93,6 +94,260 @@ describe("S3StorageProvider (real HTTP S3-compatible server)", () => {
     const badProbe = await badAuth.testConnection();
     expect(badProbe.ok).toBe(false);
     expect(badProbe.code).toBe("AUTH_FAILED");
+  });
+
+  it("destroys put streams on invalid key, pre-abort, or mid-upload abort without misreporting timeout", async () => {
+    const s3Server: TestS3Server = await startTestS3Server();
+    cleanups.push(() => s3Server.close());
+
+    const provider = new S3StorageProvider({
+      id: "s3_put_abort",
+      name: "Test S3 Put Abort",
+      endpoint: s3Server.endpoint,
+      region: "auto",
+      bucket: s3Server.bucket,
+      accessKeyId: s3Server.accessKeyId,
+      secretAccessKey: s3Server.secretAccessKey,
+      forcePathStyle: true
+    });
+
+    // Invalid key destroys body
+    const invalidBody = Readable.from([Buffer.from("invalid-key")]);
+    await expect(provider.put("../escape.txt", invalidBody)).rejects.toMatchObject({
+      statusCode: 400,
+      code: "INVALID_OBJECT_KEY"
+    });
+    expect(invalidBody.destroyed).toBe(true);
+
+    // Pre-aborted signal destroys body and rejects as cancelled (not timeout)
+    const preAbort = new AbortController();
+    preAbort.abort("cancelled before start");
+    const preBody = Readable.from([Buffer.from("pre-aborted")]);
+    await expect(
+      provider.put("originals/aa/pre.bin", preBody, { signal: preAbort.signal })
+    ).rejects.toMatchObject({
+      statusCode: 503,
+      code: "STORAGE_OFFLINE",
+      message: "S3 上传已取消"
+    });
+    expect(preBody.destroyed).toBe(true);
+    expect(s3Server.objects.size).toBe(0);
+
+    // Mid-upload abort destroys body and rejects as cancelled (not timeout)
+    const midAbort = new AbortController();
+    const slowBody = new PassThrough();
+    const uploadPromise = provider.put("originals/aa/mid.bin", slowBody, {
+      signal: midAbort.signal,
+      contentType: "application/octet-stream"
+    });
+    slowBody.write(Buffer.from("part-1"));
+    midAbort.abort("cancelled mid-upload");
+    await expect(uploadPromise).rejects.toMatchObject({
+      statusCode: 503,
+      code: "STORAGE_OFFLINE",
+      message: "S3 上传已取消"
+    });
+    expect(slowBody.destroyed).toBe(true);
+    expect(getEventListeners(midAbort.signal, "abort")).toEqual([]);
+  });
+
+  it("clears header timeout once streaming starts, propagates mid-stream/in-flight aborts, and maps 416 InvalidRange", async () => {
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    let requestCount = 0;
+    let releaseSlowBody!: () => void;
+    const slowBodyGate = new Promise<void>((resolve) => { releaseSlowBody = resolve; });
+    let inFlightPutStarted!: () => void;
+    const inFlightPutArrived = new Promise<void>((resolve) => { inFlightPutStarted = resolve; });
+    let inFlightPutAborted!: () => void;
+    const inFlightPutClosed = new Promise<void>((resolve) => { inFlightPutAborted = resolve; });
+
+    const server = http.createServer((req, res) => {
+      requestCount += 1;
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      if (req.method === "PUT" && pathname === "/test-bucket/originals/aa/inflight-put.bin") {
+        req.resume();
+        req.once("end", () => {
+          inFlightPutStarted();
+        });
+        res.once("close", () => {
+          if (!res.writableEnded) {
+            inFlightPutAborted();
+          }
+        });
+        return;
+      }
+      if (pathname === "/test-bucket/originals/aa/range416.bin") {
+        res.statusCode = 416;
+        res.setHeader("Content-Type", "application/xml");
+        res.end("<Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>");
+        return;
+      }
+      if (pathname === "/test-bucket/originals/aa/slow-body.bin") {
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Length", "10");
+        res.write("hello");
+        void slowBodyGate.then(() => {
+          if (!res.destroyed) {
+            res.end("world");
+          }
+        });
+        return;
+      }
+      if (pathname === "/test-bucket/originals/aa/infinite.bin") {
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.write("chunk-1");
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    cleanups.push(async () => {
+      releaseSlowBody();
+      for (const t of timers) clearTimeout(t);
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+        server.closeAllConnections();
+      });
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+
+    const provider = new S3StorageProvider({
+      id: "s3_stream_test",
+      name: "Test S3 Stream",
+      endpoint: `http://127.0.0.1:${addr.port}`,
+      region: "auto",
+      bucket: "test-bucket",
+      accessKeyId: "ak",
+      secretAccessKey: "sk",
+      forcePathStyle: true,
+      requestTimeoutMs: 250
+    });
+
+    // 1. Pre-aborted get rejects cleanly as cancelled without hitting network
+    const preGetAbort = new AbortController();
+    preGetAbort.abort();
+    await expect(
+      provider.get("originals/aa/slow-body.bin", { signal: preGetAbort.signal })
+    ).rejects.toMatchObject({
+      statusCode: 503,
+      code: "STORAGE_OFFLINE",
+      message: "S3 读取已取消"
+    });
+    expect(requestCount).toBe(0);
+
+    // 2. In-flight PutObject request is aborted on the wire even if a listener calls stopImmediatePropagation()
+    const putAbort = new AbortController();
+    putAbort.signal.addEventListener("abort", (ev) => {
+      ev.stopImmediatePropagation();
+    });
+    const putBody = Readable.from([Buffer.from("inflight-payload")]);
+    const inFlightPut = provider.put("originals/aa/inflight-put.bin", putBody, {
+      signal: putAbort.signal,
+      contentType: "application/octet-stream"
+    });
+    await inFlightPutArrived;
+    putAbort.abort("cancel inflight put");
+    await expect(inFlightPut).rejects.toMatchObject({
+      statusCode: 503,
+      code: "STORAGE_OFFLINE",
+      message: "S3 上传已取消"
+    });
+    await inFlightPutClosed;
+    expect(putBody.destroyed).toBe(true);
+    expect(getEventListeners(putAbort.signal, "abort")).toHaveLength(1);
+
+    // 3. Slow body (> requestTimeoutMs after headers arrive) succeeds and cleans up abort listener
+    const okAbort = new AbortController();
+    const slowRes = await provider.get("originals/aa/slow-body.bin", { signal: okAbort.signal });
+    expect(getEventListeners(okAbort.signal, "abort")).toHaveLength(1);
+    const delayTimer = setTimeout(() => releaseSlowBody(), 320);
+    timers.push(delayTimer);
+    expect((await readStream(slowRes.stream)).toString("utf8")).toBe("helloworld");
+    expect(getEventListeners(okAbort.signal, "abort")).toEqual([]);
+
+    // 4. Mid-stream abort works even if an earlier listener calls stopImmediatePropagation()
+    const midAbort = new AbortController();
+    midAbort.signal.addEventListener("abort", (ev) => {
+      ev.stopImmediatePropagation();
+    });
+    const abortReason = Object.assign(new Error("client left"), { name: "AbortError" });
+    const infRes = await provider.get("originals/aa/infinite.bin", { signal: midAbort.signal });
+    const closed = new Promise<void>((resolve) => infRes.stream.once("close", resolve));
+    try {
+      const iter = infRes.stream[Symbol.asyncIterator]();
+      const first = await iter.next();
+      expect(first.done).toBe(false);
+      midAbort.abort(abortReason);
+      await expect(iter.next()).rejects.toBe(abortReason);
+      await closed;
+      expect(infRes.stream.destroyed).toBe(true);
+      expect(getEventListeners(midAbort.signal, "abort")).toHaveLength(1);
+    } finally {
+      infRes.stream.destroy();
+    }
+
+    // 5. Invalid range arguments and server 416 both map to 416 RANGE_NOT_SATISFIABLE
+    await expect(
+      provider.get("originals/aa/slow-body.bin", { range: { start: -1, end: 5 } })
+    ).rejects.toMatchObject({ statusCode: 416, code: "RANGE_NOT_SATISFIABLE" });
+    await expect(
+      provider.get("originals/aa/slow-body.bin", { range: { start: 5, end: 2 } })
+    ).rejects.toMatchObject({ statusCode: 416, code: "RANGE_NOT_SATISFIABLE" });
+    await expect(
+      provider.get("originals/aa/range416.bin", { range: { start: 999, end: 1000 } })
+    ).rejects.toMatchObject({ statusCode: 416, code: "RANGE_NOT_SATISFIABLE" });
+  });
+
+  it("destroys probe read stream, enforces probe readback timeout, and cleans up probe object", async () => {
+    const s3Server: TestS3Server = await startTestS3Server();
+    cleanups.push(() => s3Server.close());
+
+    const provider = new S3StorageProvider({
+      id: "s3_probe_err",
+      name: "Test S3 Probe Err",
+      endpoint: s3Server.endpoint,
+      region: "auto",
+      bucket: s3Server.bucket,
+      accessKeyId: s3Server.accessKeyId,
+      secretAccessKey: s3Server.secretAccessKey,
+      forcePathStyle: true,
+      requestTimeoutMs: 120
+    });
+
+    const failure = new Error("s3 probe stream failed");
+    const brokenStream = new Readable({
+      autoDestroy: false,
+      read() {
+        this.emit("error", failure);
+      }
+    });
+    vi.spyOn(provider, "get").mockResolvedValueOnce({ stream: brokenStream });
+
+    const probe = await provider.testConnection();
+    expect(probe.ok).toBe(false);
+    expect(probe.code).toBe("NETWORK_ERROR");
+    expect(brokenStream.destroyed).toBe(true);
+    expect(s3Server.objects.size).toBe(0);
+
+    // Probe readback timeout destroys stalled stream, returns TIMEOUT, and cleans up probe object
+    const stalledStream = new PassThrough();
+    vi.spyOn(provider, "get").mockImplementationOnce(async (_key, opts) => {
+      opts?.signal?.addEventListener("abort", () => {
+        stalledStream.destroy(new DOMException("Aborted", "AbortError"));
+      }, { once: true });
+      return { stream: stalledStream };
+    });
+
+    const timedOutProbe = await provider.testConnection();
+    expect(timedOutProbe.ok).toBe(false);
+    expect(timedOutProbe.code).toBe("TIMEOUT");
+    expect(stalledStream.destroyed).toBe(true);
+    expect(s3Server.objects.size).toBe(0);
   });
 });
 

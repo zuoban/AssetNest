@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
+import { addAbortListener } from "node:events";
 import { Readable } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import {
+  AbortMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
@@ -68,6 +70,41 @@ function parseContentRangeHeader(
   return { start, end, total };
 }
 
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error && reason.name === "AbortError") {
+    return reason;
+  }
+  const err = new Error("S3 存储操作已取消", reason !== undefined ? { cause: reason } : undefined);
+  err.name = "AbortError";
+  return err;
+}
+
+function destroyReadableSafely(stream: Readable): void {
+  function ignoreDestroyError() {}
+  function detach() {
+    stream.off("error", ignoreDestroyError);
+    stream.off("close", detach);
+  }
+
+  const alreadyClosed = stream.closed;
+  const emitsClose =
+    (stream as { _readableState?: { emitClose?: boolean } })._readableState?.emitClose !== false;
+  if (!alreadyClosed && emitsClose) {
+    stream.on("error", ignoreDestroyError);
+    stream.once("close", detach);
+  } else {
+    stream.once("error", ignoreDestroyError);
+  }
+
+  if (!stream.destroyed) {
+    stream.destroy();
+  }
+
+  if (stream.closed) {
+    setImmediate(detach);
+  }
+}
+
 function toNodeReadable(body: unknown): Readable {
   if (body instanceof Readable) {
     return body;
@@ -82,6 +119,16 @@ function toNodeReadable(body: unknown): Readable {
     return Readable.from([Buffer.from(body)]);
   }
   throw new AppError(503, "STORAGE_OFFLINE", "S3 响应流格式异常，无法读取对象内容");
+}
+
+function isInvalidRangeError(err: unknown): boolean {
+  const e = err as {
+    name?: string;
+    Code?: string;
+    $metadata?: { httpStatusCode?: number };
+  };
+  const name = e?.name ?? e?.Code ?? "";
+  return name === "InvalidRange" || e?.$metadata?.httpStatusCode === 416;
 }
 
 function classifyS3Error(err: unknown): { code: ConnectionErrorCode; status: number; message: string } {
@@ -190,16 +237,106 @@ export class S3StorageProvider implements StorageProvider {
     return `${this.prefix}${key}`;
   }
 
-  private buildSignal(signal?: AbortSignal): AbortSignal {
-    const timeoutSignal = AbortSignal.timeout(this.requestTimeoutMs);
-    return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  private createHeaderSignal(callerSignal?: AbortSignal): {
+    signal: AbortSignal;
+    isCallerAbort: () => boolean;
+    cleanup: () => void;
+  } {
+    const controller = new AbortController();
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let abortOrigin: "caller" | "timeout" | null = null;
+    let callerSub: Disposable | undefined;
+
+    const onCallerAbort = () => {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+        timeoutId = undefined;
+      }
+      if (!controller.signal.aborted) {
+        abortOrigin = "caller";
+        controller.abort(callerSignal?.reason);
+      }
+    };
+
+    if (callerSignal?.aborted) {
+      abortOrigin = "caller";
+      controller.abort(callerSignal.reason);
+      return { signal: controller.signal, isCallerAbort: () => true, cleanup: () => {} };
+    }
+
+    if (callerSignal) {
+      callerSub = addAbortListener(callerSignal, onCallerAbort);
+    }
+    timeoutId = setTimeout(() => {
+      timeoutId = undefined;
+      if (!controller.signal.aborted) {
+        abortOrigin = "timeout";
+        controller.abort(new DOMException("S3 request timed out", "TimeoutError"));
+      }
+    }, this.requestTimeoutMs);
+    timeoutId.unref?.();
+
+    const cleanup = () => {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+        timeoutId = undefined;
+      }
+      callerSub?.[Symbol.dispose]();
+      callerSub = undefined;
+    };
+
+    return {
+      signal: controller.signal,
+      isCallerAbort: () => abortOrigin === "caller",
+      cleanup
+    };
   }
 
   public async put(key: string, body: Readable, options?: PutOptions): Promise<void> {
-    const s3Key = this.resolveKey(key);
+    const callerSignal = options?.signal;
+    let setupError: unknown = null;
+    function onSetupError(err: unknown) {
+      setupError ??= err;
+    }
+    body.on("error", onSetupError);
     try {
+      const s3Key = this.resolveKey(key);
+      if (callerSignal?.aborted) {
+        throw new AppError(503, "STORAGE_OFFLINE", "S3 上传已取消");
+      }
+      if (setupError !== null) {
+        throw setupError;
+      }
+      if (body.errored) {
+        throw body.errored;
+      }
+
+      // @aws-sdk/lib-storage Upload.abort() races __abortTimeout but does not forward
+      // abortSignal to in-flight PutObject/UploadPart requests; inject a private upload
+      // AbortSignal bridged via addAbortListener (immune to stopImmediatePropagation on
+      // callerSignal), while letting AbortMultipartUploadCommand complete with its own timeout.
+      const uploadAbort = callerSignal ? new AbortController() : undefined;
+      const uploadClient: S3Client = uploadAbort
+        ? Object.assign(Object.create(this.client) as S3Client, {
+            send: async (command: unknown, cmdOptions?: Record<string, unknown>) => {
+              if (command instanceof AbortMultipartUploadCommand) {
+                const { signal, cleanup } = this.createHeaderSignal();
+                try {
+                  return await this.client.send(command as never, { ...cmdOptions, abortSignal: signal } as never);
+                } finally {
+                  cleanup();
+                }
+              }
+              return this.client.send(
+                command as never,
+                { ...cmdOptions, abortSignal: uploadAbort.signal } as never
+              );
+            }
+          })
+        : this.client;
+
       const upload = new Upload({
-        client: this.client,
+        client: uploadClient,
         params: {
           Bucket: this.bucket,
           Key: s3Key,
@@ -212,78 +349,150 @@ export class S3StorageProvider implements StorageProvider {
         leavePartsOnError: false
       });
 
-      const abortHandler = () => {
-        void upload.abort();
-      };
-      if (options?.signal) {
-        if (options.signal.aborted) {
-          await upload.abort();
-          throw new AppError(503, "STORAGE_OFFLINE", "S3 上传已取消");
-        }
-        options.signal.addEventListener("abort", abortHandler, { once: true });
+      // Re-check after Upload constructor in case synchronous getters on body emitted an error or aborted.
+      if (callerSignal?.aborted) {
+        throw new AppError(503, "STORAGE_OFFLINE", "S3 上传已取消");
+      }
+      if (setupError !== null) {
+        throw setupError;
+      }
+      if (body.errored) {
+        throw body.errored;
       }
 
+      const abortSub =
+        callerSignal && uploadAbort
+          ? addAbortListener(callerSignal, () => {
+              if (!uploadAbort.signal.aborted) {
+                uploadAbort.abort(callerSignal.reason);
+              }
+              void upload.abort().catch(() => {});
+            })
+          : undefined;
+
+      body.off("error", onSetupError);
       try {
         await upload.done();
       } finally {
-        options?.signal?.removeEventListener("abort", abortHandler);
+        abortSub?.[Symbol.dispose]();
       }
     } catch (err) {
+      destroyReadableSafely(body);
       if (err instanceof AppError) {
         throw err;
       }
+      if (callerSignal?.aborted) {
+        throw new AppError(503, "STORAGE_OFFLINE", "S3 上传已取消");
+      }
       const classified = classifyS3Error(err);
       throw new AppError(classified.status, "STORAGE_OFFLINE", classified.message);
+    } finally {
+      body.off("error", onSetupError);
     }
   }
 
   public async get(key: string, options?: GetOptions): Promise<GetResult> {
+    const callerSignal = options?.signal;
     const s3Key = this.resolveKey(key);
-    const rangeHeader = options?.range
-      ? options.range.end !== undefined
-        ? `bytes=${options.range.start}-${options.range.end}`
-        : `bytes=${options.range.start}-`
-      : undefined;
+    if (callerSignal?.aborted) {
+      throw new AppError(503, "STORAGE_OFFLINE", "S3 读取已取消");
+    }
 
+    let rangeHeader: string | undefined;
+    if (options?.range) {
+      const { start, end } = options.range;
+      if (
+        !Number.isSafeInteger(start) ||
+        start < 0 ||
+        (end !== undefined && (!Number.isSafeInteger(end) || end < start))
+      ) {
+        throw new AppError(416, "RANGE_NOT_SATISFIABLE", "请求字节区间超出文件范围");
+      }
+      rangeHeader = end !== undefined ? `bytes=${start}-${end}` : `bytes=${start}-`;
+    }
+
+    const {
+      signal: headerSignal,
+      isCallerAbort,
+      cleanup: cleanupHeaderSignal
+    } = this.createHeaderSignal(callerSignal);
+    let res;
     try {
-      const res = await this.client.send(
+      res = await this.client.send(
         new GetObjectCommand({
           Bucket: this.bucket,
           Key: s3Key,
           Range: rangeHeader
         }),
-        { abortSignal: this.buildSignal(options?.signal) }
+        { abortSignal: headerSignal }
       );
-      if (!res.Body) {
-        throw new AppError(404, "STORAGE_OBJECT_NOT_FOUND", "S3 存储对象内容为空");
-      }
-      return {
-        stream: toNodeReadable(res.Body),
-        size: res.ContentLength !== undefined ? Number(res.ContentLength) : undefined,
-        contentRange: parseContentRangeHeader(res.ContentRange),
-        contentType: res.ContentType
-      };
     } catch (err) {
       if (err instanceof AppError) {
         throw err;
+      }
+      if (isCallerAbort()) {
+        throw new AppError(503, "STORAGE_OFFLINE", "S3 读取已取消");
+      }
+      if (isInvalidRangeError(err)) {
+        throw new AppError(416, "RANGE_NOT_SATISFIABLE", "请求字节区间超出文件范围");
       }
       const classified = classifyS3Error(err);
       if (classified.code === "NOT_FOUND") {
         throw new AppError(404, "STORAGE_OBJECT_NOT_FOUND", classified.message);
       }
       throw new AppError(503, "STORAGE_OFFLINE", classified.message);
+    } finally {
+      cleanupHeaderSignal();
     }
+
+    if (!res.Body) {
+      throw new AppError(404, "STORAGE_OBJECT_NOT_FOUND", "S3 存储对象内容为空");
+    }
+
+    const stream = toNodeReadable(res.Body);
+    if (callerSignal?.aborted) {
+      destroyReadableSafely(stream);
+      throw new AppError(503, "STORAGE_OFFLINE", "S3 读取已取消");
+    }
+
+    if (callerSignal) {
+      let abortSub: Disposable | undefined;
+      const cleanup = () => {
+        abortSub?.[Symbol.dispose]();
+        abortSub = undefined;
+        stream.off("end", cleanup);
+        stream.off("close", cleanup);
+      };
+      abortSub = addAbortListener(callerSignal, () => {
+        cleanup();
+        if (stream.destroyed) return;
+        if (stream.listenerCount("error") === 0) {
+          stream.once("error", () => {});
+        }
+        stream.destroy(createAbortError(callerSignal.reason));
+      });
+      stream.once("end", cleanup);
+      stream.once("close", cleanup);
+    }
+
+    return {
+      stream,
+      size: res.ContentLength !== undefined ? Number(res.ContentLength) : undefined,
+      contentRange: parseContentRangeHeader(res.ContentRange),
+      contentType: res.ContentType
+    };
   }
 
   public async stat(key: string): Promise<FileStat> {
     const s3Key = this.resolveKey(key);
+    const { signal, cleanup } = this.createHeaderSignal();
     try {
       const res = await this.client.send(
         new HeadObjectCommand({
           Bucket: this.bucket,
           Key: s3Key
         }),
-        { abortSignal: this.buildSignal() }
+        { abortSignal: signal }
       );
       return {
         size: res.ContentLength !== undefined ? Number(res.ContentLength) : 0,
@@ -297,6 +506,8 @@ export class S3StorageProvider implements StorageProvider {
         throw new AppError(404, "STORAGE_OBJECT_NOT_FOUND", classified.message);
       }
       throw new AppError(503, "STORAGE_OFFLINE", classified.message);
+    } finally {
+      cleanup();
     }
   }
 
@@ -314,13 +525,14 @@ export class S3StorageProvider implements StorageProvider {
 
   public async delete(key: string): Promise<void> {
     const s3Key = this.resolveKey(key);
+    const { signal, cleanup } = this.createHeaderSignal();
     try {
       await this.client.send(
         new DeleteObjectCommand({
           Bucket: this.bucket,
           Key: s3Key
         }),
-        { abortSignal: this.buildSignal() }
+        { abortSignal: signal }
       );
     } catch (err) {
       const classified = classifyS3Error(err);
@@ -328,6 +540,8 @@ export class S3StorageProvider implements StorageProvider {
         return;
       }
       throw new AppError(503, "STORAGE_OFFLINE", classified.message);
+    } finally {
+      cleanup();
     }
   }
 
@@ -356,10 +570,36 @@ export class S3StorageProvider implements StorageProvider {
         };
       }
 
-      const readRes = await this.get(probeKey);
+      const probeReadAbort = new AbortController();
+      let probeReadTimedOut = false;
+      const probeReadTimer = setTimeout(() => {
+        probeReadTimedOut = true;
+        probeReadAbort.abort(new DOMException("S3 probe read timed out", "TimeoutError"));
+      }, this.requestTimeoutMs);
+      probeReadTimer.unref?.();
+
       const hash = crypto.createHash("sha256");
-      for await (const chunk of readRes.stream) {
-        hash.update(chunk as Buffer);
+      try {
+        const readRes = await this.get(probeKey, { signal: probeReadAbort.signal });
+        try {
+          for await (const chunk of readRes.stream) {
+            hash.update(chunk as Buffer);
+          }
+        } finally {
+          destroyReadableSafely(readRes.stream);
+        }
+      } catch (readErr) {
+        if (probeReadTimedOut) {
+          return {
+            ok: false,
+            latencyMs: Date.now() - startedAt,
+            code: "TIMEOUT",
+            message: "S3 探针对象读取超时"
+          };
+        }
+        throw readErr;
+      } finally {
+        clearTimeout(probeReadTimer);
       }
       const actualHash = hash.digest("hex");
       if (actualHash !== expectedHash) {
