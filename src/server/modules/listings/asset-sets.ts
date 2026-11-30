@@ -341,16 +341,28 @@ export function replaceListingAssetSet(
        VALUES (?, ?, ?, ?, ?, ?)`
     );
     const reusableItems = kind === "sku" ? currentItems : [];
+    const reusableIdsByPair = new Map<string, string[]>();
+    // Fill buckets backwards so pop() consumes IDs in the original query order.
+    for (let index = reusableItems.length - 1; index >= 0; index--) {
+      const row = reusableItems[index]!;
+      const key = JSON.stringify([row.asset_version_id, row.listing_sku_id]);
+      const ids = reusableIdsByPair.get(key);
+      if (ids) {
+        ids.push(row.id);
+      } else {
+        reusableIdsByPair.set(key, [row.id]);
+      }
+    }
+
     const retainedIds = new Set<string>();
     const moveItem = db.raw.prepare("UPDATE asset_set_items SET position = ? WHERE id = ? AND position <> ?");
     normalizedItems.forEach((item, index) => {
-      // Keep the identity of unchanged SKU references even if other images change.
-      const existing = reusableItems.find((row) =>
-        row.listing_sku_id === item.listingSkuId && row.asset_version_id === item.assetVersionId && !retainedIds.has(row.id)
-      );
-      if (existing) {
-        retainedIds.add(existing.id);
-        moveItem.run(index, existing.id, index);
+      const existingId = kind === "sku"
+        ? reusableIdsByPair.get(JSON.stringify([item.assetVersionId, item.listingSkuId]))?.pop()
+        : undefined;
+      if (existingId !== undefined) {
+        retainedIds.add(existingId);
+        moveItem.run(index, existingId, index);
       } else {
         insertItem.run(crypto.randomUUID(), setId, item.assetVersionId, item.listingSkuId, index, now);
       }

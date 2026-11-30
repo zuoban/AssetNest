@@ -265,6 +265,30 @@ describe("listing asset sets service", () => {
     );
   });
 
+  it("reuses SKU item IDs in pair order across reordering, deletion, and insertion", () => {
+    const { db, actorUserId, listing, listingSkuA, listingSkuB } = createTestEnv();
+    const shared = seedImageAsset(db, "shared-sku-image");
+    const added = seedImageAsset(db, "added-sku-image");
+    const pairA = { assetVersionId: shared.versionId, listingSkuId: listingSkuA.id };
+    const pairB = { assetVersionId: shared.versionId, listingSkuId: listingSkuB.id };
+    const newPair = { assetVersionId: added.versionId, listingSkuId: listingSkuA.id };
+    const initial = replaceListingAssetSet(db, actorUserId, listing.id, "sku", [
+      pairA, pairB, pairA, pairA
+    ]);
+    const initialIds = initial.sets.sku.items.map((item) => item.id);
+    const [firstAId, firstBId, secondAId] = initialIds;
+
+    const next = [pairB, pairA, newPair, pairA, pairB];
+    const updated = replaceListingAssetSet(db, actorUserId, listing.id, "sku", next, initialIds);
+    const items = updated.sets.sku.items;
+    expect(items).toMatchObject(next.map((pair, position) => ({ ...pair, position })));
+    const ids = items.map((item) => item.id);
+    expect(ids).toEqual([firstBId, firstAId, expect.any(String), secondAId, expect.any(String)]);
+    expect(initialIds).not.toContain(ids[2]);
+    expect(initialIds).not.toContain(ids[4]);
+    expect(ids[2]).not.toBe(ids[4]);
+  });
+
   it("backfills partially missing asset_sets on GET and reports accurate upgrade target and duplicate flags", () => {
     const { db, actorUserId, listing } = createTestEnv();
     const multi = seedImageAsset(db, "multi-ver");
