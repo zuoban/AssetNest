@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import type { FolderRecord, TagDimension, TagRecord } from "../../../shared/types.js";
 import type { AppDatabase } from "../../db/database.js";
 import { AppError } from "../../http/errors.js";
-import { rebuildAssetSearchDocument } from "../search/service.js";
+import { rebuildActiveAssetSearchDocuments, rebuildAssetSearchDocument } from "../search/service.js";
 import { recordActivity } from "../system/activity.js";
 
 interface FolderRow {
@@ -371,6 +371,18 @@ export function createTag(
   };
 }
 
+function getActiveTagAssetIds(db: AppDatabase, tagId: string): string[] {
+  const rows = db.raw
+    .prepare(
+      `SELECT at.asset_id
+       FROM asset_tags at
+       JOIN assets a ON a.id = at.asset_id
+       WHERE at.tag_id = ? AND a.deleted_at IS NULL`
+    )
+    .all(tagId) as Array<{ asset_id: string }>;
+  return rows.map((row) => row.asset_id);
+}
+
 export function updateTag(
   db: AppDatabase,
   actorUserId: string,
@@ -430,17 +442,7 @@ export function updateTag(
         .run(nextName, nextParentId, now, tagId);
 
       if (nextName !== existing.name) {
-        const linkedAssets = db.raw
-          .prepare(
-            `SELECT at.asset_id
-             FROM asset_tags at
-             JOIN assets a ON a.id = at.asset_id
-             WHERE at.tag_id = ? AND a.deleted_at IS NULL`
-          )
-          .all(tagId) as Array<{ asset_id: string }>;
-        for (const item of linkedAssets) {
-          rebuildAssetSearchDocument(db, item.asset_id);
-        }
+        rebuildActiveAssetSearchDocuments(db, getActiveTagAssetIds(db, tagId));
       }
 
       recordActivity(db, {
@@ -485,18 +487,9 @@ export function deleteTag(
       throw new AppError(409, "CONFLICT", "该标签下存在子标签，请先移除子标签");
     }
 
-    const linkedAssets = db.raw
-      .prepare(
-        `SELECT at.asset_id
-         FROM asset_tags at
-         JOIN assets a ON a.id = at.asset_id
-         WHERE at.tag_id = ? AND a.deleted_at IS NULL`
-      )
-      .all(tagId) as Array<{ asset_id: string }>;
+    const linkedAssetIds = getActiveTagAssetIds(db, tagId);
     db.raw.prepare("DELETE FROM tags WHERE id = ?").run(tagId);
-    for (const item of linkedAssets) {
-      rebuildAssetSearchDocument(db, item.asset_id);
-    }
+    rebuildActiveAssetSearchDocuments(db, linkedAssetIds);
     recordActivity(db, {
       actorUserId,
       action: "tag.delete",

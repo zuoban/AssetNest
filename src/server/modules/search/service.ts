@@ -373,6 +373,19 @@ export function rebuildAssetSearchDocument(
   );
 }
 
+/** Rebuild a set of active assets within the caller's transaction. */
+export function rebuildActiveAssetSearchDocuments(db: AppDatabase, assetIds: readonly string[]): void {
+  if (assetIds.length === 0) return;
+
+  db.raw.prepare(
+    `DELETE FROM search_fts
+     WHERE entity_type = 'asset' AND entity_id IN (SELECT value FROM json_each(?))`
+  ).run(JSON.stringify(assetIds));
+  for (const assetId of assetIds) {
+    rebuildAssetSearchDocument(db, assetId, { insertOnlyFts: true });
+  }
+}
+
 export function rebuildProductLinkedAssetSearchDocuments(db: AppDatabase, productId: string): void {
   db.transaction(() => {
     const liveAssets = `FROM product_assets pa

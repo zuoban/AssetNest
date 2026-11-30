@@ -731,6 +731,94 @@ describe("Listing search index synchronization & app lifecycle", () => {
     expect(events).toEqual(["app.close", "worker.stop", "db.close"]);
   });
 
+  it("deletes FTS rows once per tag rename or deletion, scoped to active linked assets", async () => {
+    const { runtime: { db } } = await bootApp();
+    const { id: actorId } = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
+    const tag = createTag(db, actorId, { dimension: "scene", name: "OriginalSceneToken" });
+    const addAsset = db.raw.prepare(`INSERT INTO assets
+      (id, name, original_filename, asset_type, created_at, updated_at)
+      VALUES (?, 'AssetScopeToken', 'scope.png', 'image', 'fixture', 'fixture')`);
+    const link = db.raw.prepare("INSERT INTO asset_tags (asset_id, tag_id, created_at) VALUES (?, ?, 'fixture')");
+    for (const id of ["linked-a", "linked-b", "outside", "trashed"]) {
+      addAsset.run(id);
+      if (id !== "outside") link.run(id, tag.id);
+      rebuildAssetSearchDocument(db, id);
+    }
+    // Keep a stale index row to detect accidental writes to soft-deleted assets.
+    db.raw.prepare("UPDATE assets SET deleted_at = 'fixture' WHERE id = 'trashed'").run();
+
+    const match = db.raw.prepare(
+      "SELECT entity_id FROM search_fts WHERE entity_type = 'asset' AND search_fts MATCH ? ORDER BY entity_id"
+    );
+    const hits = (term: string) => match.all(term).map((row) => row.entity_id);
+    const outsideScope = db.raw.prepare(`SELECT rowid, entity_id, search_text FROM search_fts
+      WHERE entity_type = 'asset' AND entity_id IN ('outside', 'trashed') ORDER BY entity_id`);
+    const untouched = outsideScope.all();
+    const expectScopedDeletes = (mutate: () => unknown, expectedDeletedRows: number[]) => {
+      const prepare = db.raw.prepare.bind(db.raw);
+      const deletedRows: number[] = [];
+      const runs: MockInstance<StatementSync["run"]>[] = [];
+      const spy = vi.spyOn(db.raw, "prepare").mockImplementation((sql) => {
+        const stmt = prepare(sql);
+        if (/^\s*DELETE\s+FROM\s+search_fts\b/i.test(sql)) {
+          const run = stmt.run.bind(stmt);
+          runs.push(
+            vi.spyOn(stmt, "run").mockImplementation((...args) => {
+              const result = run(...args);
+              deletedRows.push(Number(result.changes));
+              return result;
+            })
+          );
+        }
+        return stmt;
+      });
+      try {
+        mutate();
+        expect(deletedRows).toEqual(expectedDeletedRows);
+        expect(outsideScope.all()).toEqual(untouched);
+        expect(hits("AssetScopeToken")).toEqual(["linked-a", "linked-b", "outside", "trashed"]);
+      } finally {
+        spy.mockRestore();
+        for (const run of runs) run.mockRestore();
+      }
+    };
+
+    const rename = () => updateTag(db, actorId, tag.id, { name: "RenamedSceneToken" });
+    const remove = () => deleteTag(db, actorId, tag.id);
+    const originalHits = ["linked-a", "linked-b", "trashed"];
+    expect(hits("OriginalSceneToken")).toEqual(originalHits);
+
+    db.raw.exec(`CREATE TEMP TRIGGER fail_tag_search_write BEFORE UPDATE ON search_documents
+      WHEN NEW.entity_type = 'asset' AND NEW.entity_id = 'linked-b'
+      BEGIN SELECT RAISE(ABORT, 'tag index write failed'); END;`);
+    try {
+      for (const mutate of [rename, remove]) {
+        expect(mutate).toThrow("tag index write failed");
+        expect(db.raw.prepare("SELECT name FROM tags WHERE id = ?").get(tag.id)).toEqual({ name: tag.name });
+        expect(db.raw.prepare("SELECT asset_id FROM asset_tags WHERE tag_id = ? ORDER BY asset_id")
+          .all(tag.id).map((row) => row.asset_id)).toEqual(originalHits);
+        expect(hits("OriginalSceneToken")).toEqual(originalHits);
+        expect(hits("RenamedSceneToken")).toEqual([]);
+      }
+    } finally {
+      db.raw.exec("DROP TRIGGER fail_tag_search_write");
+    }
+
+    expectScopedDeletes(rename, [2]);
+    expect(hits("OriginalSceneToken")).toEqual(["trashed"]);
+    expect(hits("RenamedSceneToken")).toEqual(["linked-a", "linked-b"]);
+
+    expectScopedDeletes(remove, [2]);
+    expect(hits("RenamedSceneToken")).toEqual([]);
+    expect(hits("OriginalSceneToken")).toEqual(["trashed"]);
+
+    const trashedOnlyTag = createTag(db, actorId, { dimension: "scene", name: "TrashedOnlyScene" });
+    link.run("trashed", trashedOnlyTag.id);
+    expectScopedDeletes(() => updateTag(db, actorId, trashedOnlyTag.id, { name: "RenamedTrashedScene" }), []);
+    expectScopedDeletes(() => deleteTag(db, actorId, trashedOnlyTag.id), []);
+    expect(db.raw.prepare("SELECT 1 FROM asset_tags WHERE tag_id = ?").get(trashedOnlyTag.id)).toBeUndefined();
+  });
+
   it("skips FTS rebuilds for non-indexed store, folder, and tag updates and rejects blank trimmed inputs", async () => {
     const { runtime } = await bootApp();
     const actor = runtime.db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
