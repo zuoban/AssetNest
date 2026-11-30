@@ -14,6 +14,7 @@ import { loadConfig } from "../../src/server/config/loader.js";
 import { openDatabase } from "../../src/server/db/database.js";
 import { getCurrentSchemaVersion, getDefaultMigrationsDir, runMigrations } from "../../src/server/db/migrator.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
+import { buildStandardOpenExportStream } from "../../src/server/modules/releases/exporter.js";
 import type { ReleaseSnapshotData } from "../../src/server/modules/releases/service.js";
 import { DEFAULT_TEMPLATE_RULES } from "../../src/server/modules/releases/templates.js";
 import * as activity from "../../src/server/modules/system/activity.js";
@@ -870,6 +871,93 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     for (const f of stdManifest.files as Array<{ relativePath: string; sha256: string }>) {
       expect(f).not.toHaveProperty("reviewStatus");
       expect(sha256Hex(stdEntries.get(f.relativePath)!)).toBe(f.sha256);
+    }
+  });
+
+  it("cancels the active standard export read when an HTTP client disconnects", async () => {
+    const { runtime, authHeaders } = await bootApp({ startWorker: false });
+    const firstPng = await makePng(12, 34, 56, 32, 32);
+    const first = await uploadAsset(runtime, authHeaders, { filename: "a-first.png", data: firstPng });
+    const second = await uploadAsset(runtime, authHeaders, {
+      filename: "b-second.png", data: await makePng(56, 34, 12, 32, 32)
+    });
+    const firstKey = buildOriginalObjectKey(first.sha256);
+    const local = runtime.storageRegistry.require("local");
+    const originalGet = local.get.bind(local);
+    const stalledStream = new PassThrough();
+    stalledStream.write(firstPng.subarray(0, 1));
+    let signal: AbortSignal | undefined;
+    const get = vi.spyOn(local, "get").mockImplementation(async (key, options) => {
+      if (key !== firstKey) return originalGet(key, options);
+      signal = options?.signal;
+      return { stream: stalledStream, size: firstPng.length };
+    });
+    const abortController = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+
+    try {
+      const address = await runtime.app.listen({ port: 0, host: "127.0.0.1" });
+      const response = await fetch(`${address}/api/v1/assets/export-standard`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ assetIds: [first.id, second.id] }),
+        signal: AbortSignal.any([abortController.signal, AbortSignal.timeout(5000)])
+      });
+      expect(response.status).toBe(200);
+      reader = response.body!.getReader();
+      expect(await reader.read()).toMatchObject({ done: false });
+      await vi.waitFor(() => {
+        expect(signal?.aborted).toBe(false);
+        expect(stalledStream.readableLength).toBe(0);
+        expect(stalledStream.destroyed).toBe(false);
+      });
+
+      abortController.abort();
+
+      await vi.waitFor(() => {
+        expect(signal?.aborted).toBe(true);
+        expect(stalledStream.destroyed).toBe(true);
+      });
+      expect(get.mock.calls.map(([key]) => key)).toEqual([firstKey]);
+    } finally {
+      abortController.abort();
+      await reader?.cancel().catch(() => {});
+      reader?.releaseLock();
+      stalledStream.destroy();
+      get.mockRestore();
+      runtime.app.server.closeAllConnections();
+      await runtime.close();
+    }
+  });
+
+  it.each([
+    { label: "a changed SHA-256", extraBytes: 0, expectedError: /actual sha=/ },
+    { label: "an oversized object", extraBytes: 1, expectedError: /actual size=/ }
+  ])("rejects a standard export with $label", async ({ extraBytes, expectedError }) => {
+    const { runtime, authHeaders } = await bootApp({ startWorker: false });
+    const png = await makePng(12, 34, 56, 32, 32);
+    const asset = await uploadAsset(runtime, authHeaders, { filename: "integrity.png", data: png });
+    const local = runtime.storageRegistry.require("local");
+    const sourceStream = new PassThrough();
+    const invalidData = Buffer.alloc(png.length + extraBytes);
+    if (extraBytes > 0) {
+      // Leave the source open to verify the size limit fails before EOF.
+      sourceStream.write(invalidData);
+    } else {
+      sourceStream.end(invalidData);
+    }
+    const get = vi.spyOn(local, "get").mockResolvedValue({ stream: sourceStream, size: png.length });
+
+    try {
+      const { stream } = buildStandardOpenExportStream(runtime.db, runtime.storageRegistry, {
+        assetIds: [asset.id],
+        signal: AbortSignal.timeout(2000)
+      });
+      await expect(buffer(stream)).rejects.toThrow(expectedError);
+      expect(sourceStream.destroyed).toBe(true);
+    } finally {
+      sourceStream.destroy();
+      get.mockRestore();
     }
   });
 

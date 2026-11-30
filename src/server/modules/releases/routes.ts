@@ -194,26 +194,35 @@ export function registerReleaseRoutes(
     { preHandler: requireAuth },
     async (request, reply) => {
       const body = standardExportSchema.parse(request.body ?? {});
+      const abortController = new AbortController();
+      reply.raw.once("close", () => {
+        if (!reply.raw.writableEnded) abortController.abort();
+      });
       const { stream, fileName, fileCount } = buildStandardOpenExportStream(
         db,
         storageRegistry,
-        body
+        { ...body, signal: abortController.signal }
       );
-      recordActivity(db, {
-        actorUserId: request.authUser!.id,
-        action: "asset.export_standard",
-        objectType: "asset",
-        objectId: body.productId ?? null,
-        details: { fileName, fileCount, includeAllVersions: body.includeAllVersions }
-      });
-      reply
-        .header("Content-Type", "application/zip")
-        .header(
-          "Content-Disposition",
-          `attachment; filename="${toAsciiHeaderFilename(fileName)}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
-        )
-        .header("Cache-Control", "no-store");
-      return reply.send(stream);
+      try {
+        recordActivity(db, {
+          actorUserId: request.authUser!.id,
+          action: "asset.export_standard",
+          objectType: "asset",
+          objectId: body.productId ?? null,
+          details: { fileName, fileCount, includeAllVersions: body.includeAllVersions }
+        });
+        reply
+          .header("Content-Type", "application/zip")
+          .header(
+            "Content-Disposition",
+            `attachment; filename="${toAsciiHeaderFilename(fileName)}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
+          )
+          .header("Cache-Control", "no-store");
+        return reply.send(stream);
+      } catch (err) {
+        abortController.abort(err);
+        throw err;
+      }
     }
   );
 }

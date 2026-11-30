@@ -544,6 +544,7 @@ export interface StandardExportOptions {
   productId?: string;
   assetIds?: string[];
   includeAllVersions?: boolean;
+  signal?: AbortSignal;
 }
 
 export function buildStandardOpenExportStream(
@@ -590,12 +591,12 @@ export function buildStandardOpenExportStream(
          f.ext,
          f.width,
          f.height,
-         (SELECT p.spu FROM product_assets pa JOIN products p ON p.id = pa.product_id WHERE pa.asset_id = a.id AND p.deleted_at IS NULL ORDER BY p.spu ASC LIMIT 1) AS primary_spu
+         (SELECT p.spu FROM product_assets pa JOIN products p ON p.id = pa.product_id WHERE pa.asset_id = a.id AND p.deleted_at IS NULL ORDER BY p.spu ASC, p.id ASC LIMIT 1) AS primary_spu
        FROM assets a
        JOIN asset_versions av ON av.asset_id = a.id
        JOIN files f ON f.id = av.file_id
        WHERE ${clauses.join(" AND ")}
-       ORDER BY primary_spu ASC, a.name ASC, av.version_no ASC`
+       ORDER BY primary_spu ASC, a.name ASC, av.version_no ASC, a.id ASC, av.id ASC`
     )
     .all(...params) as Array<{
     asset_id: string;
@@ -640,18 +641,50 @@ export function buildStandardOpenExportStream(
   const manifestEntries: Array<Record<string, unknown>> = [];
   const zipFile = new yazl.ZipFile();
   const zipOutput = zipFile.outputStream as Readable;
-  const lazyStreams: Readable[] = [];
+  const activeStreams = new Set<Readable>();
+  const streamAbortController = new AbortController();
+  const streamSignal = streamAbortController.signal;
+
+  const stopZip = (err?: Error) => {
+    if (streamSignal.aborted) return;
+    streamAbortController.abort(err);
+    // Stop yazl from advancing to another entry during teardown.
+    if (!(zipFile as unknown as { errored: boolean }).errored) {
+      zipFile.emit("error", streamSignal.reason);
+    }
+    for (const stream of activeStreams) {
+      stream.destroy();
+    }
+    activeStreams.clear();
+  };
   const abortZip = (err: Error) => {
+    if (streamSignal.aborted) return;
+    stopZip(err);
     if (!zipOutput.destroyed) {
       zipOutput.destroy(err);
     }
-    for (const stream of lazyStreams) {
-      if (!stream.destroyed) {
-        stream.destroy();
-      }
-    }
+  };
+  const onDownstreamClose = () => {
+    stopZip();
+    zipOutput.destroy();
+  };
+  const onOutputEnd = () => {
+    cleanupOutputListeners();
+  };
+  const onOutputClose = () => {
+    cleanupOutputListeners();
+    if (!zipOutput.readableEnded) onDownstreamClose();
+  };
+  const cleanupOutputListeners = () => {
+    options.signal?.removeEventListener("abort", onDownstreamClose);
+    zipOutput.off("end", onOutputEnd);
+    zipOutput.off("close", onOutputClose);
   };
   zipFile.on("error", abortZip);
+  zipOutput.once("end", onOutputEnd);
+  zipOutput.once("close", onOutputClose);
+  options.signal?.addEventListener("abort", onDownstreamClose, { once: true });
+  if (options.signal?.aborted) onDownstreamClose();
 
   rows.forEach((row, idx) => {
     const provider = providers[idx]!;
@@ -669,18 +702,7 @@ export function buildStandardOpenExportStream(
     }
     usedLower.add(relativePath.toLowerCase());
 
-    const lazyStream = Readable.from(
-      (async function* () {
-        const readRes = await provider.get(row.object_key);
-        for await (const chunk of readRes.stream) {
-          yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-        }
-      })()
-    );
-    lazyStreams.push(lazyStream);
-    lazyStream.on("error", abortZip);
-    zipFile.addReadStream(lazyStream, relativePath, { compress: false });
-
+    const expectedSize = Number(row.size_bytes);
     manifestEntries.push({
       relativePath,
       assetId: row.asset_id,
@@ -693,12 +715,63 @@ export function buildStandardOpenExportStream(
       versionNo: Number(row.version_no),
       originalFilename: row.original_filename,
       sha256: row.sha256,
-      sizeBytes: Number(row.size_bytes),
+      sizeBytes: expectedSize,
       mimeType: row.mime_type,
       width: row.width,
       height: row.height,
       createdAt: row.version_created_at
     });
+
+    if (streamSignal.aborted) return;
+    const lazyStream = Readable.from(
+      (async function* () {
+        if (zipOutput.destroyed) onDownstreamClose();
+        streamSignal.throwIfAborted();
+        const { stream: sourceStream } = await provider.get(row.object_key, { signal: streamSignal });
+        activeStreams.add(sourceStream);
+        // A provider may return a stream after cancellation, before iteration attaches its listener.
+        const ignoreStreamError = () => {};
+        sourceStream.on("error", ignoreStreamError);
+        sourceStream.once("close", () => sourceStream.off("error", ignoreStreamError));
+
+        try {
+          streamSignal.throwIfAborted();
+          const hash = crypto.createHash("sha256");
+          let actualBytes = 0;
+          for await (const chunk of sourceStream) {
+            streamSignal.throwIfAborted();
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+            actualBytes += buf.length;
+            if (actualBytes > expectedSize) {
+              throw new Error(
+                `导出完整性校验失败（${relativePath}: expected size=${expectedSize}, actual size=${actualBytes}）`
+              );
+            }
+            hash.update(buf);
+            yield buf;
+          }
+          const actualSha = hash.digest("hex");
+          if (actualBytes !== expectedSize || actualSha !== row.sha256) {
+            throw new Error(
+              `导出完整性校验失败（${relativePath}: expected sha=${row.sha256} size=${expectedSize}, actual sha=${actualSha} size=${actualBytes}）`
+            );
+          }
+        } finally {
+          activeStreams.delete(sourceStream);
+          sourceStream.destroy();
+        }
+      })()
+    );
+    activeStreams.add(lazyStream);
+    const untrack = () => {
+      activeStreams.delete(lazyStream);
+      lazyStream.off("end", untrack);
+      lazyStream.off("close", untrack);
+    };
+    lazyStream.once("end", untrack);
+    lazyStream.once("close", untrack);
+    lazyStream.on("error", abortZip);
+    zipFile.addReadStream(lazyStream, relativePath, { compress: false });
   });
 
   const manifest = {
