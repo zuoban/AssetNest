@@ -63,6 +63,19 @@ export function buildSiblingSwitcherItems<T extends SiblingSwitcherItem>(
   return [current, ...siblings];
 }
 
+export function assignSkuImageVersion(
+  currentItems: SetItemInput[],
+  targetListingSkuIds: string[],
+  assetVersionId: string
+): SetItemInput[] {
+  const uniqueTargets = [...new Set(targetListingSkuIds)];
+  const targetSet = new Set(uniqueTargets);
+  return [
+    ...currentItems.filter((item) => !item.listingSkuId || !targetSet.has(item.listingSkuId)).map(setItemInput),
+    ...uniqueTargets.map((listingSkuId) => ({ assetVersionId, listingSkuId }))
+  ];
+}
+
 export function mergeUploadBatch(
   currentItems: SetItemInput[],
   orderedVersions: string[],

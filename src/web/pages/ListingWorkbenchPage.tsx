@@ -61,6 +61,7 @@ import { ConfirmDialog, type ConfirmDialogState } from "../components/ConfirmDia
 import { useFileDrop } from "../components/FileDropButton";
 import { BatchAssetUpload } from "../components/BatchAssetUpload";
 import {
+  assignSkuImageVersion,
   buildSiblingSwitcherItems,
   isUsableSkuImage,
   mergeUploadBatch,
@@ -383,7 +384,13 @@ function ListingWorkbench({ id }: { id?: string }) {
   // Asset set saving state
   const [savingSet, setSavingSet] = useState(false);
   const writeLock = useRef(false);
-  const [upload, setUpload] = useState<{ kind: "carousel" | "detail"; initialFiles?: File[]; batchVersions: Set<string> } | null>(null);
+  const [upload, setUpload] = useState<{
+    kind: "carousel" | "detail" | "sku";
+    skuTargets?: string[];
+    skuLabel?: string;
+    initialFiles?: File[];
+    batchVersions: Set<string>;
+  } | null>(null);
   const [selectedSkuIds, setSelectedSkuIds] = useState<string[]>([]);
   const [missingSkuOnly, setMissingSkuOnly] = useState(false);
   const [fixTarget, setFixTarget] = useState<AssetTarget | null>(null);
@@ -741,6 +748,11 @@ function ListingWorkbench({ id }: { id?: string }) {
     setError(null);
     setUpload({ kind: imageUploadKind, initialFiles, batchVersions: new Set() });
   };
+  const beginSkuUpload = (skuTargets: string[], skuLabel?: string, initialFiles?: File[]) => {
+    if (!skuTargets.length || writeLock.current || uploadDisabled) return;
+    setError(null);
+    setUpload({ kind: "sku", skuTargets, skuLabel, initialFiles, batchVersions: new Set() });
+  };
   const { draggingOver: draggingOverUpload, dropProps: uploadDropProps } = useFileDrop(
     beginUpload,
     uploadDisabled || !imageUploadKind
@@ -748,6 +760,21 @@ function ListingWorkbench({ id }: { id?: string }) {
 
   const bindUpload = async (versions: string[], mainVersion?: string) => {
     if (!upload) return;
+    if (upload.kind === "sku") {
+      const versionId = versions[0];
+      const targets = upload.skuTargets ?? [];
+      if (!versionId || targets.length === 0) return;
+      await writeSet(
+        "sku",
+        (items) => assignSkuImageVersion(items, targets, versionId),
+        targets.length > 1
+          ? `已上传并绑定图片到 ${targets.length} 个 SKU`
+          : upload.skuLabel
+            ? `已为「${upload.skuLabel}」上传并绑定 SKU 图`
+            : "已上传并绑定 SKU 图"
+      );
+      return;
+    }
     let addedVersions: string[] = [];
     await writeSet(upload.kind, (items) => {
       const existing = new Set(items.map((item) => item.assetVersionId));
@@ -882,11 +909,7 @@ function ListingWorkbench({ id }: { id?: string }) {
     if (!first) return;
     void finishPickerWrite(pickerKind, (current) => {
       if (pickerKind === "sku") {
-        const targets = new Set(pickerSkuTargets);
-        return [
-          ...current.filter((item) => !item.listingSkuId || !targets.has(item.listingSkuId)).map(setItemInput),
-          ...pickerSkuTargets.map((listingSkuId) => ({ assetVersionId: first.id, listingSkuId }))
-        ];
+        return assignSkuImageVersion(current, pickerSkuTargets, first.id);
       }
       if (pickerReplaceItem) {
         const target = findReplacementTarget(current, pickerReplaceItem);
@@ -1612,6 +1635,15 @@ function ListingWorkbench({ id }: { id?: string }) {
                 >
                   批量选图（已选 {selectedSkuIds.length}）
                 </button>
+                <button
+                  type="button"
+                  aria-haspopup="dialog"
+                  disabled={!selectedSkuIds.length || uploadDisabled}
+                  onClick={() => beginSkuUpload(selectedSkuIds)}
+                  className="rounded-md border border-dashed border-gray-300 bg-gray-50 px-2.5 py-1 font-medium text-gray-700 hover:border-blue-400 hover:bg-blue-50/40 disabled:opacity-50"
+                >
+                  批量上传图（已选 {selectedSkuIds.length}）
+                </button>
                 {selectedSkuIds.length > 0 && <button type="button" onClick={() => setSelectedSkuIds([])} className="text-gray-600 hover:underline">清空已选 SKU</button>}
                 <button
                   type="button"
@@ -1745,8 +1777,23 @@ function ListingWorkbench({ id }: { id?: string }) {
                             <div className="inline-flex items-center gap-1.5">
                               <button
                                 type="button"
+                                aria-haspopup="dialog"
+                                disabled={uploadDisabled}
+                                onClick={() =>
+                                  beginSkuUpload(
+                                    [lsku.id],
+                                    lsku.displayName || lsku.skuName || lsku.skuCode
+                                  )
+                                }
+                                className="rounded-md border border-dashed border-gray-300 bg-gray-50 px-2.5 py-1 text-[11px] font-medium text-gray-700 hover:border-blue-400 hover:bg-blue-50/40 disabled:opacity-50"
+                              >
+                                上传 SKU 图
+                              </button>
+                              <button
+                                type="button"
+                                disabled={savingSet || savingSkus}
                                 onClick={() => openPicker("sku", [lsku.id])}
-                                className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100"
+                                className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100 disabled:opacity-50"
                               >
                                 {boundItem ? "替换该 SKU 图" : "选择 SKU 图"}
                               </button>
@@ -1961,9 +2008,29 @@ function ListingWorkbench({ id }: { id?: string }) {
 
       {upload && (
         <BatchAssetUpload
-          dialogTitle={`上传到${ASSET_GROUP_LABELS[upload.kind]}`}
+          dialogTitle={
+            upload.kind === "sku"
+              ? (upload.skuTargets?.length ?? 0) > 1
+                ? `批量上传 SKU 图（已选 ${upload.skuTargets!.length} 个 SKU）`
+                : upload.skuLabel
+                  ? `上传 SKU 图 · ${upload.skuLabel}`
+                  : "上传 SKU 专属图"
+              : `上传到${ASSET_GROUP_LABELS[upload.kind]}`
+          }
           initialFiles={upload.initialFiles}
-          group={{ kind: upload.kind, productId: listing.productId, onBind: bindUpload }}
+          group={{
+            kind: upload.kind,
+            productId: listing.productId,
+            description:
+              upload.kind === "sku"
+                ? (upload.skuTargets?.length ?? 0) > 1
+                  ? `上传的图片将关联当前商品，并同时绑定到已选的 ${upload.skuTargets!.length} 个 SKU。`
+                  : upload.skuLabel
+                    ? `上传的图片将关联当前商品，并直接绑定到 SKU「${upload.skuLabel}」。`
+                    : "上传的图片将关联当前商品，并直接绑定到当前 SKU。"
+                : undefined,
+            onBind: bindUpload
+          }}
           onClose={() => setUpload(null)}
         />
       )}

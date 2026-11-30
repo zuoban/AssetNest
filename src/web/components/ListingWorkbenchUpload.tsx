@@ -4,8 +4,9 @@ import { initialUploadProgress, type ReportUploadProgress } from "../hooks/useUp
 import type { PreparedUploadItem } from "../utils/uploadPreparation";
 
 export interface ListingUploadGroup {
-  kind: "carousel" | "detail";
+  kind: "carousel" | "detail" | "sku";
   productId: string;
+  description?: string;
   onBind: (versions: string[], mainVersion?: string) => Promise<void>;
 }
 
@@ -75,7 +76,11 @@ export function useListingWorkbenchUpload(queue: PreparedUploadItem[], group?: L
         const asset = result.items[0];
         if (!asset?.currentVersionId) throw new Error("上传响应缺少素材版本");
         if (asset.assetType !== "image") {
-          update(id, { invalid: true, error: "素材已上传，但图片组仅接受图片", progress: undefined });
+          update(id, {
+            invalid: true,
+            error: target.kind === "sku" ? "素材已上传，但 SKU 图仅接受图片" : "素材已上传，但图片组仅接受图片",
+            progress: undefined
+          });
           continue;
         }
         versions.set(id, asset.currentVersionId);
@@ -112,13 +117,30 @@ interface RowProps {
   editable: boolean;
   busy: boolean;
   isCarousel: boolean;
+  showOrder?: boolean;
+  boundLabel?: string;
   main: string | null;
   onMain: (id: string) => void;
   onMove: (index: number, offset: number) => void;
   onRetry: () => void;
 }
 
-export function ListingUploadRow({ item, index, length, status, result, editable, busy, isCarousel, main, onMain, onMove, onRetry }: RowProps) {
+export function ListingUploadRow({
+  item,
+  index,
+  length,
+  status,
+  result,
+  editable,
+  busy,
+  isCarousel,
+  showOrder = true,
+  boundLabel = "已加入图组",
+  main,
+  onMain,
+  onMove,
+  onRetry
+}: RowProps) {
   const [preview, setPreview] = useState("");
   const file = item.originalFile;
   useEffect(() => {
@@ -131,12 +153,12 @@ export function ListingUploadRow({ item, index, length, status, result, editable
     <>
       {preview && <img src={preview} alt="" className="h-12 w-12 rounded bg-gray-100 object-contain" />}
       <div className="min-w-0 flex-1">
-        <p className="break-all font-medium">{index + 1}. {file.name}</p>
+        <p className="break-all font-medium">{showOrder ? `${index + 1}. ${file.name}` : file.name}</p>
         <p aria-live="polite" className={result?.error ? "text-rose-700" : status.toneClass}>
-          {result?.error ?? result?.progress ?? (result?.bound ? "已加入图组" : result?.versionId ? "已上传，待绑定" : status.text)}
+          {result?.error ?? result?.progress ?? (result?.bound ? boundLabel : result?.versionId ? "已上传，待绑定" : status.text)}
         </p>
       </div>
-      {editable && (
+      {editable && showOrder && (
         <>
           <button type="button" aria-label={`上移 ${file.name}`} disabled={index === 0} onClick={() => onMove(index, -1)} className="px-1 text-blue-700 disabled:opacity-30">↑</button>
           <button type="button" aria-label={`下移 ${file.name}`} disabled={index === length - 1} onClick={() => onMove(index, 1)} className="px-1 text-blue-700 disabled:opacity-30">↓</button>

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { AssetSetItemRecord, ListingSkuRecord } from "../../src/shared/types";
 import {
+  assignSkuImageVersion,
   buildSiblingSwitcherItems,
   mergeUploadBatch,
   reuseSkuImages,
@@ -54,6 +55,17 @@ describe("reuseSkuImages", () => {
   it("overwrites matched SKUs with the first usable fixed version when requested", () => {
     expect(reuseSkuImages(sourceSkus, source, targetSkus, current, true)).toEqual([
       image("current-c", "target-c"), image("first-a", "target-a"), image("fixed-b", "target-b")
+    ]);
+  });
+});
+
+describe("assignSkuImageVersion", () => {
+  it("replaces existing bindings for targeted SKUs while preserving other SKUs and deduplicating targets", () => {
+    const current = [image("old-a", "sku-a"), image("keep-c", "sku-c")];
+    expect(assignSkuImageVersion(current, ["sku-a", "sku-b", "sku-a"], "uploaded-v1")).toEqual([
+      image("keep-c", "sku-c"),
+      image("uploaded-v1", "sku-a"),
+      image("uploaded-v1", "sku-b")
     ]);
   });
 });

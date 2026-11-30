@@ -151,25 +151,46 @@ function QueuedAssetUpload({
   const close = () => {
     if (!running.current) onClose?.();
   };
+  const isSkuGroup = group?.kind === "sku";
+  const singleQueue = Boolean(singleFile || isSkuGroup);
+  useEffect(() => {
+    if (isSkuGroup && listing.done && !busy) {
+      onClose?.();
+    }
+  }, [isSkuGroup, listing.done, busy, onClose]);
   const queueLocked = busy || listing.started;
-  const submitLabel = singleFile ? "提交新版本" : group ? "上传并加入图组" : `开始上传 (${prep.items.length})`;
+  const submitLabel = singleFile
+    ? "提交新版本"
+    : isSkuGroup
+      ? "上传并绑定 SKU 图"
+      : group
+        ? "上传并加入图组"
+        : `开始上传 (${prep.items.length})`;
   const content = (
     <div className={className ?? "space-y-3.5 p-5 text-xs"}>
       {!singleFile && fields?.(busy)}
-      {group && <p className="text-xs text-gray-600">确认新增图片的顺序。上传成功的图片会关联当前商品并一次加入图组。</p>}
+      {group && (
+        <p className="text-xs text-gray-600">
+          {group.description ?? "确认新增图片的顺序。上传成功的图片会关联当前商品并一次加入图组。"}
+        </p>
+      )}
       {!listing.started && (
         <div className="space-y-2">
           <ImageCompressionSwitch checked={compressImages} onChange={compression?.onChange ?? setCompress} disabled={busy} />
           <FileDropButton
-            multiple={!singleFile}
+            multiple={!singleQueue}
             disabled={busy}
             onFiles={(files) => {
               if (running.current) return;
-              if (singleFile && files.length > 1) {
-                setFileError("每次只能上传一个版本文件，请重新选择或拖入单个文件。");
+              if (singleQueue && files.length > 1) {
+                setFileError(
+                  isSkuGroup
+                    ? "每次只能上传 1 张 SKU 图片，请重新选择或拖入单个图片文件。"
+                    : "每次只能上传一个版本文件，请重新选择或拖入单个文件。"
+                );
                 return;
               }
-              if (singleFile) prep.setFiles(files);
+              if (singleQueue) prep.setFiles(files);
               else prep.addFiles(files);
               setFileError(null);
               setError(null);
@@ -179,6 +200,12 @@ function QueuedAssetUpload({
           >
             {singleFile ? (
               <><Upload className="h-3.5 w-3.5" /><span>拖入单个文件，或点击选择</span></>
+            ) : isSkuGroup ? (
+              <>
+                <Upload className="h-6 w-6 text-gray-400" />
+                <span className="mt-1.5 font-medium text-gray-700">拖入 1 张 SKU 图片，或点击选择</span>
+                <span className="mt-0.5 text-[11px] text-gray-400">上传成功后自动关联当前商品并绑定到所选 SKU，相同底层文件自动去重</span>
+              </>
             ) : (
               <>
                 <Upload className="h-6 w-6 text-gray-400" />
@@ -219,6 +246,8 @@ function QueuedAssetUpload({
             editable={!queueLocked}
             busy={busy}
             isCarousel={group.kind === "carousel"}
+            showOrder={!isSkuGroup}
+            boundLabel={isSkuGroup ? "已绑定 SKU 图" : "已加入图组"}
             main={listing.main}
             onMain={listing.setMain}
             onMove={listing.move}
