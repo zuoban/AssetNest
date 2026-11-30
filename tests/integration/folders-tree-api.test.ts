@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
 
@@ -126,6 +126,49 @@ afterEach(async () => {
 });
 
 describe("Multi-level folder tree API integration", () => {
+  it("skips pagination SQL for out-of-range folder asset pages and returns the last valid page", async () => {
+    const { runtime, cookie } = await bootAuthedApp();
+    const folderRes = await runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/folders",
+      headers: { cookie, "x-assetnest-request": "1" },
+      payload: { name: "Pagination" }
+    });
+    expect(folderRes.statusCode).toBe(201);
+    const folderId = folderRes.json().id as string;
+    const lastAssetId = await uploadImageToFolder(runtime, cookie, "z.png", folderId, { r: 200, g: 40, b: 40 });
+    await uploadImageToFolder(runtime, cookie, "a.png", folderId, { r: 40, g: 200, b: 40 });
+
+    const prepare = vi.spyOn(runtime.db.raw, "prepare");
+    onTestFinished(() => { prepare.mockRestore(); });
+    const paginationSql = expect.stringMatching(/\bLIMIT\s+\?\s+OFFSET\s+\?/i);
+    const url = `/api/v1/assets?folderId=${folderId}&sort=name_asc`;
+
+    for (const { page, pageSize, filter, total } of [
+      { page: 100000000000000000, pageSize: 100, filter: "", total: 2 },
+      { page: 3, pageSize: 1, filter: "", total: 2 },
+      { page: 1, pageSize: 1, filter: "&minWidth=65", total: 0 }
+    ]) {
+      const response = await runtime.app.inject({
+        url: `${url}&page=${page}&pageSize=${pageSize}${filter}`,
+        headers: { cookie }
+      });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(response.json()).toEqual({ items: [], total, page, pageSize });
+    }
+    expect(prepare).not.toHaveBeenCalledWith(paginationSql);
+
+    const lastPage = await runtime.app.inject({ url: `${url}&page=2&pageSize=1`, headers: { cookie } });
+    expect(lastPage.statusCode).toBe(200);
+    expect(lastPage.json()).toMatchObject({
+      items: [{ id: lastAssetId, folderId, width: 64 }],
+      total: 2,
+      page: 2,
+      pageSize: 1
+    });
+    expect(prepare).toHaveBeenCalledWith(paginationSql);
+  });
+
   it("supports nested CRUD, recursive asset listing, ancestor search indexing, cycle protection, and recursive deletion", async () => {
     const { runtime, cookie } = await bootAuthedApp();
     const authHeaders = { cookie, "x-assetnest-request": "1" };

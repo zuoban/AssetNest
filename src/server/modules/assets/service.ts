@@ -799,8 +799,8 @@ export function listAssets(
     .get(...params) as { count: number };
 
   const total = Number(countRow.count ?? 0);
-  if (total === 0) {
-    return { items: [], total: 0, page: query.page, pageSize: query.pageSize };
+  if (query.page > Math.ceil(total / query.pageSize)) {
+    return { items: [], total, page: query.page, pageSize: query.pageSize };
   }
 
   const offset = (query.page - 1) * query.pageSize;
