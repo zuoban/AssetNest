@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import type { FolderRecord, TagDimension, TagRecord } from "../../../shared/types.js";
 import type { AppDatabase } from "../../db/database.js";
 import { AppError } from "../../http/errors.js";
-import { rebuildActiveAssetSearchDocuments, rebuildAssetSearchDocument } from "../search/service.js";
+import { rebuildActiveAssetSearchDocuments } from "../search/service.js";
 import { recordActivity } from "../system/activity.js";
 
 interface FolderRow {
@@ -41,6 +41,19 @@ export function getFolderSubtreeIds(db: AppDatabase, folderId: string): string[]
        SELECT id FROM subtree`
     )
     .all(folderId) as Array<{ id: string }>;
+  return rows.map((row) => row.id);
+}
+
+function getActiveFolderAssetIds(db: AppDatabase, folderIds: readonly string[]): string[] {
+  const rows = db.raw
+    .prepare(
+      // Drive the query by folder ID so small subtrees use indexed asset lookups.
+      `SELECT a.id
+       FROM (SELECT DISTINCT value FROM json_each(?)) AS folder_ids
+       CROSS JOIN assets a ON a.folder_id = folder_ids.value
+       WHERE a.deleted_at IS NULL`
+    )
+    .all(JSON.stringify(folderIds)) as Array<{ id: string }>;
   return rows.map((row) => row.id);
 }
 
@@ -188,17 +201,7 @@ export function updateFolder(
       const searchPathChanged = nextName !== existing.name || nextParentId !== existing.parent_id;
       if (searchPathChanged) {
         const subtreeIds = getFolderSubtreeIds(db, folderId);
-        const linkedAssets =
-          subtreeIds.length > 0
-            ? (db.raw
-                .prepare(
-                  `SELECT id FROM assets WHERE folder_id IN (${subtreeIds.map(() => "?").join(", ")}) AND deleted_at IS NULL`
-                )
-                .all(...subtreeIds) as Array<{ id: string }>)
-            : [];
-        for (const item of linkedAssets) {
-          rebuildAssetSearchDocument(db, item.id);
-        }
+        rebuildActiveAssetSearchDocuments(db, getActiveFolderAssetIds(db, subtreeIds));
       }
 
       recordActivity(db, {
@@ -250,21 +253,12 @@ export function deleteFolder(
     }
 
     const ids = subtreeRows.map((row) => row.id);
-    const affectedAssets =
-      ids.length > 0
-        ? (db.raw
-            .prepare(
-              `SELECT id FROM assets WHERE folder_id IN (${ids.map(() => "?").join(", ")}) AND deleted_at IS NULL`
-            )
-            .all(...ids) as Array<{ id: string }>)
-        : [];
+    const affectedAssetIds = getActiveFolderAssetIds(db, ids);
     const deleteStmt = db.raw.prepare("DELETE FROM folders WHERE id = ?");
     for (const row of subtreeRows) {
       deleteStmt.run(row.id);
     }
-    for (const item of affectedAssets) {
-      rebuildAssetSearchDocument(db, item.id);
-    }
+    rebuildActiveAssetSearchDocuments(db, affectedAssetIds);
     recordActivity(db, {
       actorUserId,
       action: "folder.delete",

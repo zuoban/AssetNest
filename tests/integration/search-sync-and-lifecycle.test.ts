@@ -819,6 +819,104 @@ describe("Listing search index synchronization & app lifecycle", () => {
     expect(db.raw.prepare("SELECT 1 FROM asset_tags WHERE tag_id = ?").get(trashedOnlyTag.id)).toBeUndefined();
   });
 
+  it("deletes FTS rows once per folder move, rename, and recursive deletion", async () => {
+    const { runtime: { db } } = await bootApp();
+    const { id: actorId } = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
+    const source = createFolder(db, actorId, { name: "SourcePath" });
+    const destination = createFolder(db, actorId, { name: "DestinationPath" });
+    const folder = createFolder(db, actorId, { name: "OriginalPath", parentId: source.id });
+    const child = createFolder(db, actorId, { name: "ChildPath", parentId: folder.id });
+    const grandchild = createFolder(db, actorId, { name: "GrandchildPath", parentId: child.id });
+    const addAsset = db.raw.prepare(`INSERT INTO assets
+      (id, folder_id, name, original_filename, asset_type, created_at, updated_at)
+      VALUES (?, ?, 'FolderScopeAsset', 'scope.png', 'image', 'fixture', 'fixture')`);
+    for (const [id, folderId] of [
+      ["direct", folder.id],
+      ["descendant", grandchild.id],
+      ["outside", destination.id],
+      ["trashed", grandchild.id]
+    ] as const) {
+      addAsset.run(id, folderId);
+      rebuildAssetSearchDocument(db, id);
+    }
+    // Retain a stale FTS row to detect writes to the trashed asset.
+    db.raw.prepare("UPDATE assets SET deleted_at = 'fixture' WHERE id = 'trashed'").run();
+
+    const match = db.raw.prepare(
+      "SELECT entity_id FROM search_fts WHERE entity_type = 'asset' AND search_fts MATCH ? ORDER BY entity_id"
+    );
+    const hits = (term: string) => match.all(term).map((row) => row.entity_id);
+    const readOutsideScope = () => ({
+      docs: db.raw.prepare(`SELECT * FROM search_documents
+        WHERE entity_type = 'asset' AND entity_id IN ('outside', 'trashed') ORDER BY entity_id`).all(),
+      fts: db.raw.prepare(`SELECT rowid, entity_id, search_text FROM search_fts
+        WHERE entity_type = 'asset' AND entity_id IN ('outside', 'trashed') ORDER BY entity_id`).all()
+    });
+    const outsideScope = readOutsideScope();
+    const expectSingleDelete = (mutate: () => unknown) => {
+      const prepare = db.raw.prepare.bind(db.raw);
+      const deletedRows: number[] = [];
+      const runs: MockInstance<StatementSync["run"]>[] = [];
+      const spy = vi.spyOn(db.raw, "prepare").mockImplementation((sql) => {
+        const stmt = prepare(sql);
+        if (/^\s*DELETE\s+FROM\s+search_fts\b/i.test(sql)) {
+          const run = stmt.run.bind(stmt);
+          runs.push(vi.spyOn(stmt, "run").mockImplementation((...args) => {
+            const result = run(...args);
+            deletedRows.push(Number(result.changes));
+            return result;
+          }));
+        }
+        return stmt;
+      });
+      try {
+        mutate();
+        expect(deletedRows).toEqual([2]);
+        expect(readOutsideScope()).toEqual(outsideScope);
+        expect(hits("FolderScopeAsset")).toEqual(["descendant", "direct", "outside", "trashed"]);
+      } finally {
+        spy.mockRestore();
+        for (const run of runs) run.mockRestore();
+      }
+    };
+
+    expect(hits("SourcePath")).toEqual(["descendant", "direct", "trashed"]);
+    expectSingleDelete(() => updateFolder(db, actorId, folder.id, { parentId: destination.id }));
+    expect(hits("SourcePath")).toEqual(["trashed"]);
+    expect(hits("DestinationPath")).toEqual(["descendant", "direct", "outside"]);
+
+    expectSingleDelete(() => updateFolder(db, actorId, folder.id, { name: "RenamedPath" }));
+    expect(hits("OriginalPath")).toEqual(["trashed"]);
+    expect(hits("RenamedPath")).toEqual(["descendant", "direct"]);
+
+    const readDeleteState = () => ({
+      folders: db.raw.prepare("SELECT id, parent_id FROM folders ORDER BY id").all(),
+      assetFolders: db.raw.prepare("SELECT id, folder_id FROM assets ORDER BY id").all(),
+      docs: db.raw.prepare("SELECT * FROM search_documents ORDER BY entity_type, entity_id").all(),
+      fts: db.raw.prepare("SELECT rowid, * FROM search_fts ORDER BY rowid").all(),
+      activity: db.raw.prepare("SELECT COUNT(*) AS count FROM activity_events").get()
+    });
+    const beforeDelete = readDeleteState();
+    const remove = () => deleteFolder(db, actorId, folder.id, { recursive: true });
+    db.raw.exec(`CREATE TEMP TRIGGER fail_folder_search_write BEFORE UPDATE ON search_documents
+      WHEN NEW.entity_type = 'asset' AND NEW.entity_id IN ('direct', 'descendant')
+        AND EXISTS (SELECT 1 FROM search_fts WHERE entity_type = 'asset' AND entity_id IN ('direct', 'descendant'))
+      BEGIN SELECT RAISE(ABORT, 'folder index write failed'); END;`);
+    try {
+      expect(remove).toThrow("folder index write failed");
+      expect(readDeleteState()).toEqual(beforeDelete);
+    } finally {
+      db.raw.exec("DROP TRIGGER fail_folder_search_write");
+    }
+
+    expectSingleDelete(() => {
+      expect(remove().deletedIds).toEqual([grandchild.id, child.id, folder.id]);
+    });
+    expect(hits("RenamedPath")).toEqual([]);
+    expect(hits("GrandchildPath")).toEqual(["trashed"]);
+    expect(hits("DestinationPath")).toEqual(["outside"]);
+  });
+
   it("skips FTS rebuilds for non-indexed store, folder, and tag updates and rejects blank trimmed inputs", async () => {
     const { runtime } = await bootApp();
     const actor = runtime.db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
