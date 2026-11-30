@@ -21,6 +21,7 @@ import type {
   BackupRecord,
   ExportRecord,
   JobRecord,
+  ListingAssetSetsResponse,
   ListingDetail,
   ListingPdpResponse,
   PaginatedResponse,
@@ -870,7 +871,7 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     }
   });
 
-  it("rejects a draft package when its PDP changes during storage validation", async () => {
+  it("guards Release creation against PDP, asset set, and listing changes during storage validation", async () => {
     const { runtime, authHeaders } = await bootApp({ startWorker: false });
     await runtime.worker.stop();
     async function request<T>(
@@ -899,6 +900,22 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     await request("PUT", `${listingPath}/asset-sets/carousel`, 200, {
       items: [{ assetVersionId: asset.currentVersionId }]
     });
+    const sku = await request<{ id: string }>("POST", `/api/v1/products/${product.id}/skus`, 201, {
+      code: "RELEASE-SKU", name: "Release SKU"
+    });
+    const mapped = await request<ListingDetail>("PUT", `${listingPath}/skus`, 200, {
+      items: [{ skuId: sku.id, channelCode: "RELEASE-SKU" }]
+    });
+    const secondAsset = await uploadAsset(runtime, authHeaders, {
+      filename: "pdp-release-sku.png", data: await makePng(56, 34, 12, 32, 32), productId: product.id
+    });
+    const skuItems = [asset, secondAsset].map(({ currentVersionId }) => ({
+      assetVersionId: currentVersionId, listingSkuId: mapped.skus[0]!.id
+    }));
+    const saveSkuImages = (items: typeof skuItems) => request<ListingAssetSetsResponse>(
+      "PUT", `${listingPath}/asset-sets/sku`, 200, { items }
+    );
+    const originalSkuImages = (await saveSkuImages(skuItems)).sets.sku.items;
     const savePdp = (title: string) => request<ListingPdpResponse>(
       "PUT", `${listingPath}/pdp/draft`, 200, { content: { title } }
     );
@@ -943,7 +960,44 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       content: { title: "Revised PDP" }
     });
 
-    const retried = await request<ReleaseDetail>("POST", releasePath, 201, releasePayload);
+    const readAssetSets = () => request<ListingAssetSetsResponse>("GET", `${listingPath}/asset-sets`, 200);
+    async function expectAssetConflict(changeAssets: () => Promise<unknown>) {
+      const rejected = await createWhileStatPaused(changeAssets);
+      expect(rejected.statusCode, rejected.body).toBe(409);
+      expect(rejected.json().error).toEqual({
+        code: "CONFLICT", message: "素材组在发布检查期间发生变化，请检查素材组后再创建 Release"
+      });
+      expect(await request("GET", releasePath, 200)).toEqual({ items: [] });
+      expect(await request<ListingPdpResponse>("GET", `${listingPath}/pdp`, 200)).toEqual(currentPdp);
+    }
+
+    const reorderedSkuItems = [...skuItems].reverse();
+    await expectAssetConflict(async () => {
+      const reordered = (await saveSkuImages(reorderedSkuItems)).sets.sku.items;
+      expect(reordered.map(({ id }) => id)).toEqual(originalSkuImages.map(({ id }) => id).reverse());
+    });
+
+    const beforeDelete = await readAssetSets();
+    await expectAssetConflict(async () => {
+      await request("POST", "/api/v1/assets/batch", 200, { assetIds: [secondAsset.id], action: "soft_delete" });
+      expect((await readAssetSets()).sets.sku.items).toEqual(
+        beforeDelete.sets.sku.items.map((item) =>
+          item.assetVersionId === secondAsset.currentVersionId ? { ...item, assetDeleted: true } : item
+        )
+      );
+    });
+
+    const retryResponse = await createWhileStatPaused(async () => {
+      const refresh = runtime.db.raw.prepare("UPDATE asset_sets SET updated_at = ? WHERE id = ?");
+      expect(refresh.run("2000-01-01T00:00:00.000Z", beforeDelete.sets.detail.id).changes).toBe(1);
+    });
+    expect(retryResponse.statusCode, retryResponse.body).toBe(201);
+    const retried = retryResponse.json<ReleaseDetail>();
+    expect(retried.assets.filter(({ kind }) => kind === "sku").map(({ assetVersionId }) => assetVersionId))
+      .toEqual(reorderedSkuItems.map(({ assetVersionId }) => assetVersionId));
+    expect(retried.validationSummary.blockers).toContainEqual(expect.objectContaining({
+      code: "ASSET_DELETED", targetId: secondAsset.currentVersionId
+    }));
     expect(retried.snapshot.pdp).toMatchObject({
       versionId: retried.pdpVersionId, content: { title: "Revised PDP" }
     });

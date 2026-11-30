@@ -14,7 +14,7 @@ import type {
 import type { AppDatabase } from "../../db/database.js";
 import { AppError } from "../../http/errors.js";
 import type { StorageRegistry } from "../../storage/registry.js";
-import { ensureListingAssetSetsInTx } from "../listings/asset-sets.js";
+import { ASSET_SET_KINDS, ensureListingAssetSetsInTx } from "../listings/asset-sets.js";
 import { parsePdpContentJson } from "../listings/pdp.js";
 import { getListingDetail } from "../listings/service.js";
 import { rebuildListingSearchDocument } from "../search/service.js";
@@ -397,6 +397,41 @@ export async function createRelease(
     }
     if (current.revision !== pdp.draft.revision) {
       throw new AppError(409, "CONFLICT", "PDP 草稿在发布检查期间发生变化，请重新检查后再创建 Release");
+    }
+
+    // Match the item order in getListingAssetSets without reloading metadata or initializing sets.
+    const currentItems = db.raw
+      .prepare(
+        `SELECT s.kind, asi.id, asi.asset_version_id, asi.listing_sku_id, a.deleted_at IS NOT NULL AS asset_deleted
+         FROM asset_sets s
+         JOIN asset_set_items asi ON asi.set_id = s.id
+         JOIN asset_versions av ON av.id = asi.asset_version_id
+         JOIN assets a ON a.id = av.asset_id
+         WHERE s.listing_id = ?
+         ORDER BY s.kind ASC, asi.position ASC, asi.created_at ASC, asi.id ASC`
+      )
+      .all(listingId) as Array<{
+      kind: AssetSetKind;
+      id: string;
+      asset_version_id: string;
+      listing_sku_id: string | null;
+      asset_deleted: number;
+    }>;
+    const checkedItems = ASSET_SET_KINDS.flatMap((kind) => assetSets.sets[kind].items);
+    if (
+      currentItems.length !== checkedItems.length ||
+      checkedItems.some((item, index) => {
+        const row = currentItems[index]!;
+        return (
+          row.kind !== item.kind ||
+          row.id !== item.id ||
+          row.asset_version_id !== item.assetVersionId ||
+          row.listing_sku_id !== item.listingSkuId ||
+          Boolean(row.asset_deleted) !== item.assetDeleted
+        );
+      })
+    ) {
+      throw new AppError(409, "CONFLICT", "素材组在发布检查期间发生变化，请检查素材组后再创建 Release");
     }
 
     if (!isDraftPackage && !validation.canCreateFormalRelease) {
