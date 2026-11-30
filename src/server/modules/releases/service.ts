@@ -19,6 +19,7 @@ import { parsePdpContentJson } from "../listings/pdp.js";
 import { getListingDetail } from "../listings/service.js";
 import { rebuildListingSearchDocument } from "../search/service.js";
 import { recordActivity } from "../system/activity.js";
+import { resolveTemplateForListing } from "./templates.js";
 import { validateListingForRelease } from "./validator.js";
 
 export function sanitizePathSegment(raw: string, fallback: string): string {
@@ -386,12 +387,13 @@ export async function createRelease(
   db.transaction(() => {
     const current = db.raw
       .prepare(
-        `SELECT d.revision
+        `SELECT d.revision, s.platform, s.market
          FROM listings l
+         JOIN stores s ON s.id = l.store_id
          LEFT JOIN listing_pdp_drafts d ON d.listing_id = l.id
          WHERE l.id = ? AND l.deleted_at IS NULL`
       )
-      .get(listingId) as { revision: number | null } | undefined;
+      .get(listingId) as { revision: number | null; platform: string; market: string } | undefined;
     if (!current) {
       throw new AppError(404, "NOT_FOUND", "上架链接不存在或已移入回收站");
     }
@@ -432,6 +434,20 @@ export async function createRelease(
       })
     ) {
       throw new AppError(409, "CONFLICT", "素材组在发布检查期间发生变化，请检查素材组后再创建 Release");
+    }
+
+    const templateConflictMessage = "导出模板在发布检查期间发生变化，请重新检查后再创建 Release";
+    let currentTemplate: typeof template;
+    try {
+      currentTemplate = resolveTemplateForListing(db, current.platform, current.market, input.templateId);
+    } catch (error) {
+      if (error instanceof AppError && error.statusCode === 404) {
+        throw new AppError(409, "CONFLICT", templateConflictMessage);
+      }
+      throw error;
+    }
+    if (currentTemplate.id !== template.id || currentTemplate.version !== template.version) {
+      throw new AppError(409, "CONFLICT", templateConflictMessage);
     }
 
     if (!isDraftPackage && !validation.canCreateFormalRelease) {

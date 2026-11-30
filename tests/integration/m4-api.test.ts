@@ -15,11 +15,13 @@ import { openDatabase } from "../../src/server/db/database.js";
 import { getCurrentSchemaVersion, getDefaultMigrationsDir, runMigrations } from "../../src/server/db/migrator.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
 import type { ReleaseSnapshotData } from "../../src/server/modules/releases/service.js";
+import { DEFAULT_TEMPLATE_RULES } from "../../src/server/modules/releases/templates.js";
 import * as activity from "../../src/server/modules/system/activity.js";
 import { buildOriginalObjectKey } from "../../src/server/storage/types.js";
 import type {
   BackupRecord,
   ExportRecord,
+  ExportTemplateRecord,
   JobRecord,
   ListingAssetSetsResponse,
   ListingDetail,
@@ -871,11 +873,11 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     }
   });
 
-  it("guards Release creation against PDP, asset set, and listing changes during storage validation", async () => {
+  it("guards Release creation against PDP, asset set, template, and listing changes during storage validation", async () => {
     const { runtime, authHeaders } = await bootApp({ startWorker: false });
     await runtime.worker.stop();
     async function request<T>(
-      method: "GET" | "POST" | "PUT" | "DELETE", url: string, status: number, payload?: object
+      method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", url: string, status: number, payload?: object
     ): Promise<T> {
       const response = await runtime.app.inject({ method, url, headers: authHeaders, payload });
       expect(response.statusCode, response.body).toBe(status);
@@ -924,7 +926,7 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     const local = runtime.storageRegistry.require("local");
     const originalStat = local.stat.bind(local);
     const objectKey = buildOriginalObjectKey(asset.sha256);
-    async function createWhileStatPaused(changeListing: () => Promise<unknown>) {
+    async function createWhileStatPaused(change: () => Promise<unknown>, templateId?: string) {
       let resumeStat!: () => void;
       const paused = new Promise<void>((resolve) => { resumeStat = resolve; });
       const stat = vi.spyOn(local, "stat").mockImplementation(async (key) => {
@@ -932,11 +934,11 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
         return originalStat(key);
       });
       const pending = runtime.app.inject({
-        method: "POST", url: releasePath, headers: authHeaders, payload: releasePayload
+        method: "POST", url: releasePath, headers: authHeaders, payload: { ...releasePayload, templateId }
       });
       try {
         await vi.waitFor(() => expect(stat).toHaveBeenCalledWith(objectKey), { timeout: 2000 });
-        await changeListing();
+        await change();
       } finally {
         resumeStat();
         stat.mockRestore();
@@ -1007,11 +1009,75 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     expect(frozenPdp.draft.basedOnVersionId).toBe(retried.pdpVersionId);
     expect(frozenPdp.draft.revision).toBe(currentPdp.draft.revision);
 
+    const templatesPath = "/api/v1/export-templates";
+    const createDefaultTemplate = (name: string, market: string) => request<ExportTemplateRecord>(
+      "POST", templatesPath, 201,
+      { name, platform: "amazon", market, isDefault: true, rules: DEFAULT_TEMPLATE_RULES }
+    );
+    const readReleases = () => request<{ items: Array<{ id: string }> }>("GET", releasePath, 200);
+    const readPdp = () => request<ListingPdpResponse>("GET", `${listingPath}/pdp`, 200);
+    async function expectTemplateConflict(change: () => Promise<unknown>, templateId?: string) {
+      const releases = await readReleases();
+      const pdp = await readPdp();
+      const rejected = await createWhileStatPaused(change, templateId);
+      expect(rejected.statusCode, rejected.body).toBe(409);
+      expect(rejected.json().error).toEqual({
+        code: "CONFLICT", message: "导出模板在发布检查期间发生变化，请重新检查后再创建 Release"
+      });
+      expect(await readReleases()).toEqual(releases);
+      expect(await readPdp()).toEqual(pdp);
+    }
+
+    const explicit = await createDefaultTemplate("跨渠道模板", "CA");
+    await savePdp("Explicit template PDP");
+    const revisedRules = {
+      ...explicit.rules, naming: { ...explicit.rules.naming, mainImageName: "Revised_Main" }
+    };
+    await expectTemplateConflict(async () => {
+      const updated = await request<ExportTemplateRecord>("PATCH", `${templatesPath}/${explicit.id}`, 200, {
+        rules: revisedRules
+      });
+      expect(updated.version).toBe(explicit.version + 1);
+    }, explicit.id);
+    const explicitRetry = await createWhileStatPaused(
+      () => createDefaultTemplate("加拿大新默认模板", "CA"), explicit.id
+    );
+    expect(explicitRetry.statusCode, explicitRetry.body).toBe(201);
+    const explicitRelease = explicitRetry.json<ReleaseDetail>();
+    expect(explicitRelease.snapshot.template).toMatchObject({
+      id: explicit.id, version: explicit.version + 1, rules: revisedRules
+    });
+    expect(explicitRelease.assets[0]!.exportRelativePath).toBe("01_Carousel/Revised_Main.png");
+
+    const originalDefault = await createDefaultTemplate("美国原默认模板", "US");
+    await savePdp("Implicit template PDP");
+    await expectTemplateConflict(async () => {
+      const replacement = await createDefaultTemplate("美国新默认模板", "US");
+      expect(replacement.version).toBe(originalDefault.version);
+    });
+    const implicitRelease = await request<ReleaseDetail>("POST", releasePath, 201, releasePayload);
+    expect(implicitRelease.snapshot.template).toMatchObject({
+      id: implicitRelease.templateId, name: "美国新默认模板", version: originalDefault.version
+    });
+    expect(implicitRelease.templateId).not.toBe(originalDefault.id);
+
+    await expectTemplateConflict(async () => {
+      expect(runtime.db.raw.prepare("DELETE FROM export_templates WHERE id = ?").run(originalDefault.id).changes)
+        .toBe(1);
+    }, originalDefault.id);
+    await request("POST", releasePath, 404, { ...releasePayload, templateId: originalDefault.id });
+
+    await expectTemplateConflict(() => request("PATCH", `/api/v1/stores/${store.id}`, 200, { market: "CA" }));
+    const marketRelease = await request<ReleaseDetail>("POST", releasePath, 201, releasePayload);
+    expect(marketRelease.snapshot.template).toMatchObject({ name: "加拿大新默认模板", market: "CA" });
+
     const deleted = await createWhileStatPaused(() => request("DELETE", listingPath, 200));
     expect(deleted.statusCode).toBe(404);
     expect(deleted.json().error).toEqual({ code: "NOT_FOUND", message: "上架链接不存在或已移入回收站" });
-    const releases = await request<{ items: Array<{ id: string }> }>("GET", releasePath, 200);
-    expect(releases.items.map(({ id }) => id)).toEqual([retried.id]);
+    const releases = await readReleases();
+    expect(releases.items.map(({ id }) => id)).toEqual([
+      marketRelease.id, implicitRelease.id, explicitRelease.id, retried.id
+    ]);
   });
 
   it("restores SKU images by frozen identity and only falls back to unique historical codes", async () => {
