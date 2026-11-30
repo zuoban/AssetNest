@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useLayoutEffect, useState } from "react";
 import type { ExportRecord, PaginatedResponse } from "../../shared/types";
 import { api, ApiClientError, isAbortError } from "../api/client";
 import { LatestRequestController, startSafePolling } from "../utils/asyncControl";
@@ -6,6 +6,8 @@ import { getEffectiveExportStatus, useExportExpiryClock } from "../utils/exportE
 import { formatDateTime } from "../utils/format";
 
 const PAGE_SIZE = 20;
+const EXPORT_HISTORY_TIMEOUT_MS = 15_000;
+const EXPORT_HISTORY_REFRESH_MS = 1500;
 const STATUS_LABELS: Record<ExportRecord["status"], string> = {
   queued: "排队中",
   running: "打包中",
@@ -21,39 +23,69 @@ export function ReleaseExportHistory({ releaseId, latestExport }: {
   const [page, setPage] = useState(1);
   const [result, setResult] = useState<PaginatedResponse<ExportRecord> | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+  const [pollingPaused, setPollingPaused] = useState(false);
+  const [retryPending, setRetryPending] = useState(false);
   const now = useExportExpiryClock(result?.items);
   const [request] = useState(() => new LatestRequestController());
   const latestId = latestExport?.id;
   const latestStatus = latestExport?.status;
   const latestUpdatedAt = latestExport?.updatedAt;
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    const req = request.next(signal);
+  const load = useCallback(async (externalSignal?: AbortSignal, allowRetry = true) => {
+    if (request.isInFlight()) return;
+    setIsLoading(true);
+    setRetryPending(false);
+    const req = request.next(externalSignal);
+    const timeout = AbortSignal.timeout(EXPORT_HISTORY_TIMEOUT_MS);
+    const signal = AbortSignal.any([req.signal, timeout]);
     try {
-      const data = await api.listReleaseExports(releaseId, page, PAGE_SIZE, { signal: req.signal });
+      const data = await api.listReleaseExports(releaseId, page, PAGE_SIZE, { signal });
+      signal.throwIfAborted();
       if (!request.isCurrent(req.id)) return;
       setResult(data);
       setError(null);
+      setPollingPaused(false);
     } catch (err) {
-      if (!request.isCurrent(req.id) || isAbortError(err)) return;
-      setError(err instanceof ApiClientError ? err.message : "加载 ZIP 导出记录失败");
+      if (!request.isCurrent(req.id)) return;
+      if (timeout.aborted) {
+        setError("加载 ZIP 导出记录超时（15 秒），请重试。");
+        setRetryPending(allowRetry);
+      } else if (!isAbortError(err)) {
+        setError(err instanceof ApiClientError ? err.message : "加载 ZIP 导出记录失败");
+        const transient = !(err instanceof ApiClientError)
+          || err.status === 408 || err.status === 429 || err.status >= 500;
+        setRetryPending(allowRetry && transient);
+        if (!transient) setPollingPaused(true);
+      }
     } finally {
       request.finish(req.id);
+      if (request.isCurrent(req.id)) setIsLoading(false);
     }
   }, [page, releaseId, request]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     void load();
     return () => request.abort();
   }, [latestId, latestStatus, latestUpdatedAt, load, request]);
 
-  const hasRunningExport = result?.items.some(({ status }) => status === "queued" || status === "running");
-  useEffect(() => {
-    if (!hasRunningExport) return;
-    return startSafePolling((signal) => {
-      if (!request.isInFlight()) return load(signal);
-    }, 1500);
-  }, [hasRunningExport, load, request]);
+  const latestOnPage = result?.items.find(({ id }) => id === latestId);
+  const observedLatestStatus = latestOnPage && latestUpdatedAt && latestOnPage.updatedAt > latestUpdatedAt
+    ? latestOnPage.status
+    : latestStatus;
+  const hasRunningExport = observedLatestStatus === "queued" || observedLatestStatus === "running"
+    || result?.items.some(({ id, status }) => id !== latestId && (status === "queued" || status === "running"));
+  const shouldPoll = !pollingPaused && hasRunningExport;
+  useLayoutEffect(() => {
+    if (!shouldPoll) return;
+    return startSafePolling(load, EXPORT_HISTORY_REFRESH_MS);
+  }, [shouldPoll, load]);
+
+  useLayoutEffect(() => {
+    if (shouldPoll || !retryPending) return;
+    const timer = setTimeout(() => void load(undefined, false), EXPORT_HISTORY_REFRESH_MS);
+    return () => clearTimeout(timer);
+  }, [shouldPoll, latestId, latestStatus, latestUpdatedAt, load, retryPending]);
 
   function changePage(nextPage: number) {
     request.abort();
@@ -70,10 +102,9 @@ export function ReleaseExportHistory({ releaseId, latestExport }: {
       {error && (
         <div className="flex items-center gap-2" role="alert">
           <span className="text-rose-700">{error}</span>
-          <button type="button" className="text-blue-700 underline" onClick={() => {
-            setError(null);
-            void load();
-          }}>重试</button>
+          <button type="button" disabled={isLoading} className="text-blue-700 underline disabled:opacity-40" onClick={() => void load()}>
+            {isLoading ? "请求中…" : "重试"}
+          </button>
         </div>
       )}
       {!result && !error && <div role="status">正在加载 ZIP 导出记录…</div>}
