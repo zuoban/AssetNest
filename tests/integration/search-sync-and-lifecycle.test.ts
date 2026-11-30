@@ -15,6 +15,7 @@ import {
   rebuildAllSearchDocuments,
   rebuildAssetSearchDocument,
   rebuildListingSearchDocument,
+  rebuildProductLinkedAssetSearchDocuments,
   rebuildProductLinkedListingSearchDocuments,
   rebuildProductSearchDocument,
   rebuildStoreLinkedListingSearchDocuments,
@@ -472,6 +473,123 @@ describe("Listing search index synchronization & app lifecycle", () => {
     expect(hits("MissingScopeProduct")).toEqual([]);
     expect(hits("ScopeProductOther")).toEqual([storeOnly]);
     checkDocs([productOnly, trashed]);
+  });
+
+  it("deletes linked asset FTS rows once per product change and preserves rows outside the live scope", async () => {
+    const { runtime: { db } } = await bootApp();
+    const { id: actorId } = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
+    const product = createProduct(db, actorId, { spu: "ASSET-SCOPE", nameZh: "OriginalAssetProduct" });
+    const otherProduct = createProduct(db, actorId, { spu: "OTHER-SCOPE", nameZh: "OtherAssetProduct" });
+    const shared = otherProduct.id; // Exercise the entity type guard with a matching product ID.
+    const addAsset = db.raw.prepare(`INSERT INTO assets
+      (id, name, original_filename, asset_type, created_at, updated_at)
+      VALUES (?, 'ScopeAsset', 'scope.png', 'image', 'fixture', 'fixture')`);
+    const link = db.raw.prepare("INSERT INTO product_assets (product_id, asset_id, created_at) VALUES (?, ?, 'fixture')");
+    for (const [assetId, productIds] of [
+      ["linked", [product.id]],
+      [shared, [product.id, otherProduct.id]],
+      ["outside", [otherProduct.id]],
+      ["trashed", [product.id]]
+    ] as const) {
+      addAsset.run(assetId);
+      for (const productId of productIds) link.run(productId, assetId);
+      rebuildAssetSearchDocument(db, assetId);
+    }
+    // Leave a stale FTS row on the trashed asset to detect any write outside the live scope.
+    db.raw.prepare("UPDATE assets SET deleted_at = 'fixture' WHERE id = 'trashed'").run();
+
+    const match = db.raw.prepare(
+      "SELECT entity_id FROM search_fts WHERE entity_type = 'asset' AND search_fts MATCH ? ORDER BY entity_id"
+    );
+    const hits = (term: string) => match.all(term).map((row) => row.entity_id);
+    const outsideScope = db.raw.prepare(`SELECT rowid, entity_type, entity_id, search_text FROM search_fts
+      WHERE (entity_type = 'asset' AND entity_id IN ('outside', 'trashed'))
+         OR (entity_type = 'product' AND entity_id = ?) ORDER BY rowid`);
+    const untouched = outsideScope.all(otherProduct.id);
+    const linked = ["linked", shared].sort();
+    expect(hits("OriginalAssetProduct")).toEqual([...linked, "trashed"].sort());
+    db.raw.prepare("INSERT INTO search_fts (entity_type, entity_id, search_text) VALUES ('asset', ?, ?)")
+      .run(shared, "DuplicateAssetIndex");
+    expect(hits("DuplicateAssetIndex")).toEqual([shared]);
+
+    const docs = db.raw.prepare(
+      "SELECT entity_type, entity_id, search_text, updated_at FROM search_documents ORDER BY entity_type, entity_id"
+    );
+    const fts = db.raw.prepare(
+      "SELECT entity_type, entity_id, search_text FROM search_fts ORDER BY entity_type, entity_id, rowid"
+    );
+    const runUpdate = (update: () => unknown, expectedDeletedRows: number[]) => {
+      const prepare = db.raw.prepare.bind(db.raw);
+      const deletedRows: number[] = [];
+      const spy = vi.spyOn(db.raw, "prepare").mockImplementation((sql) => {
+        const stmt = prepare(sql);
+        if (/^\s*DELETE\s+FROM\s+search_fts\b/i.test(sql)) {
+          const run = stmt.run.bind(stmt);
+          vi.spyOn(stmt, "run").mockImplementation((...args) => {
+            const result = run(...args);
+            deletedRows.push(Number(result.changes));
+            return result;
+          });
+        }
+        return stmt;
+      });
+      try {
+        update();
+        expect(deletedRows).toEqual(expectedDeletedRows);
+        expect(outsideScope.all(otherProduct.id)).toEqual(untouched);
+        expect(hits("OtherAssetProduct")).toEqual([shared, "outside"].sort());
+        expect(hits("ScopeAsset")).toEqual([...linked, "outside", "trashed"].sort());
+        expect(fts.all()).toEqual(docs.all().map(({ entity_type, entity_id, search_text }) => ({
+          entity_type, entity_id, search_text
+        })));
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    // One product row, then all old FTS rows for the live linked assets in one statement.
+    runUpdate(() => updateProduct(db, actorId, product.id, { nameZh: "RenamedAssetProduct" }), [1, 3]);
+    expect(hits("OriginalAssetProduct")).toEqual(["trashed"]);
+    expect(hits("DuplicateAssetIndex")).toEqual([]);
+    expect(hits("RenamedAssetProduct")).toEqual(linked);
+
+    runUpdate(() => softDeleteProduct(db, actorId, product.id), [1, 2]);
+    expect(hits("RenamedAssetProduct")).toEqual([]);
+
+    runUpdate(() => {
+      expect(restoreFromTrash(db, actorId, { type: "product", ids: [product.id] }).restoredCount).toBe(1);
+    }, [0, 2]);
+    expect(hits("RenamedAssetProduct")).toEqual(linked);
+
+    const beforeFailure = { fts: fts.all(), docs: docs.all() };
+    // Fail on the second rebuild, once the first asset has an FTS row again.
+    db.raw.exec(`CREATE TEMP TRIGGER fail_asset_search_write BEFORE UPDATE ON search_documents
+      WHEN NEW.entity_type = 'asset' AND EXISTS (
+        SELECT 1 FROM search_fts WHERE entity_type = 'asset' AND entity_id IN (
+          SELECT pa.asset_id FROM product_assets pa
+          JOIN products p ON p.id = pa.product_id
+          JOIN assets a ON a.id = pa.asset_id
+          WHERE p.spu = 'ASSET-SCOPE' AND a.deleted_at IS NULL
+        )
+      )
+      BEGIN SELECT RAISE(ABORT, 'asset index write failed'); END;`);
+    try {
+      for (const rebuild of [
+        () => rebuildProductLinkedAssetSearchDocuments(db, product.id),
+        () => updateProduct(db, actorId, product.id, { nameZh: "RollbackAssetProduct" })
+      ]) {
+        expect(rebuild).toThrow("asset index write failed");
+        expect({ fts: fts.all(), docs: docs.all() }).toEqual(beforeFailure);
+        expect(db.raw.prepare("SELECT name_zh FROM products WHERE id = ?").get(product.id))
+          .toEqual({ name_zh: "RenamedAssetProduct" });
+      }
+    } finally {
+      db.raw.exec("DROP TRIGGER fail_asset_search_write");
+    }
+
+    db.raw.prepare("DELETE FROM product_assets WHERE product_id = ? AND asset_id <> 'trashed'").run(product.id);
+    runUpdate(() => rebuildProductLinkedAssetSearchDocuments(db, product.id), []);
+    expect(fts.all()).toEqual(beforeFailure.fts);
   });
 
   it("skips linked listing rebuilds without a listings table or any live matches", () => {

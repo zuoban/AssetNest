@@ -374,17 +374,22 @@ export function rebuildAssetSearchDocument(
 }
 
 export function rebuildProductLinkedAssetSearchDocuments(db: AppDatabase, productId: string): void {
-  const rows = db.raw
-    .prepare(
-      `SELECT pa.asset_id
-       FROM product_assets pa
+  db.transaction(() => {
+    const liveAssets = `FROM product_assets pa
        JOIN assets a ON a.id = pa.asset_id
-       WHERE pa.product_id = ? AND a.deleted_at IS NULL`
-    )
-    .all(productId) as Array<{ asset_id: string }>;
-  for (const row of rows) {
-    rebuildAssetSearchDocument(db, row.asset_id);
-  }
+       WHERE pa.product_id = ? AND a.deleted_at IS NULL`;
+    // FTS IDs are unindexed, so skip the delete scan when no live assets are linked.
+    if (!db.raw.prepare(`SELECT 1 ${liveAssets} LIMIT 1`).get(productId)) return;
+    db.raw.prepare(
+      `DELETE FROM search_fts
+       WHERE entity_type = 'asset' AND entity_id IN (SELECT pa.asset_id ${liveAssets})`
+    ).run(productId);
+
+    const rows = db.raw.prepare(`SELECT pa.asset_id ${liveAssets}`);
+    for (const row of rows.iterate(productId) as IterableIterator<{ asset_id: string }>) {
+      rebuildAssetSearchDocument(db, row.asset_id, { insertOnlyFts: true });
+    }
+  });
 }
 
 export function rebuildProductLinkedListingSearchDocuments(db: AppDatabase, productId: string): void {
