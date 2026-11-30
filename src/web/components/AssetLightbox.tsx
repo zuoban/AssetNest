@@ -12,14 +12,22 @@ import {
   ZoomOut
 } from "lucide-react";
 import type { AssetListItem } from "../../shared/types";
-import { api } from "../api/client";
+import { api, isAbortError } from "../api/client";
 import { formatBytes, isPreviewableRaster, isSafeTextPreview } from "../utils/format";
+import { readBoundedTextResponse } from "../utils/textPreview";
 
 interface AssetLightboxProps {
   items: AssetListItem[];
   currentIndex: number;
   onChangeIndex: (index: number) => void;
   onClose: () => void;
+}
+
+interface TextPreviewState {
+  scope: string;
+  status: "ready" | "error";
+  content?: string;
+  error?: string;
 }
 
 export function AssetLightbox({
@@ -29,11 +37,20 @@ export function AssetLightbox({
   onClose
 }: AssetLightboxProps) {
   const asset = items[currentIndex];
+  const assetId = asset?.id;
+  const versionId = asset?.currentVersionId;
+  const plainText = Boolean(asset && isSafeTextPreview(asset.mimeType, asset.ext));
   const [zoomMode, setZoomMode] = useState<"fit" | "actual">("fit");
   const [scale, setScale] = useState(1);
-  const [textContent, setTextContent] = useState<string | null>(null);
-  const [textLoading, setTextLoading] = useState(false);
-  const [textError, setTextError] = useState<string | null>(null);
+  const [retryToken, setRetryToken] = useState(0);
+  const [textState, setTextState] = useState<TextPreviewState | null>(null);
+  const textScope = plainText && assetId !== undefined && versionId !== undefined
+    ? `${assetId}:${versionId}:${retryToken}`
+    : null;
+  const activeTextState = textScope !== null && textState?.scope === textScope ? textState : null;
+  const textLoading = textScope !== null && activeTextState === null;
+  const textError = activeTextState?.status === "error" ? (activeTextState.error ?? null) : null;
+  const textContent = activeTextState?.status === "ready" ? (activeTextState.content ?? null) : null;
 
   const canPrev = currentIndex > 0;
   const canNext = currentIndex < items.length - 1;
@@ -41,9 +58,7 @@ export function AssetLightbox({
   useEffect(() => {
     setZoomMode("fit");
     setScale(1);
-    setTextContent(null);
-    setTextError(null);
-  }, [asset?.id, asset?.currentVersionId]);
+  }, [assetId, versionId]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -60,31 +75,49 @@ export function AssetLightbox({
   }, [canNext, canPrev, currentIndex, onChangeIndex, onClose]);
 
   useEffect(() => {
-    if (!asset || !isSafeTextPreview(asset.mimeType, asset.ext)) {
+    if (textScope === null || assetId === undefined || versionId === undefined) {
+      setTextState(null);
       return;
     }
+
+    const scope = textScope;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timeoutError = new DOMException("读取文本内容超时，请重试", "TimeoutError");
+    const timeout = window.setTimeout(() => controller.abort(timeoutError), 15_000);
     let cancelled = false;
-    setTextLoading(true);
-    fetch(api.contentUrl(asset.id, asset.currentVersionId, true), { credentials: "same-origin" })
-      .then(async (res) => {
+    fetch(api.contentUrl(assetId, versionId, true), { credentials: "same-origin", signal })
+      .then((res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const raw = await res.text();
+        return readBoundedTextResponse(res, { signal });
+      })
+      .then((text) => {
+        signal.throwIfAborted();
         if (!cancelled) {
-          setTextContent(raw.length > 200_000 ? `${raw.slice(0, 200_000)}\n\n...（文件较大，仅展示前 200KB）` : raw);
+          setTextState({ scope, status: "ready", content: text });
         }
       })
       .catch((err) => {
-        if (!cancelled) {
-          setTextError(err instanceof Error ? err.message : "读取文本内容失败");
+        if (cancelled) return;
+        if (signal.reason === timeoutError) {
+          setTextState({ scope, status: "error", error: timeoutError.message });
+        } else if (!isAbortError(err)) {
+          setTextState({
+            scope,
+            status: "error",
+            error: err instanceof Error && err.message ? err.message : "读取文本内容失败"
+          });
         }
       })
       .finally(() => {
-        if (!cancelled) setTextLoading(false);
+        window.clearTimeout(timeout);
       });
     return () => {
       cancelled = true;
+      window.clearTimeout(timeout);
+      controller.abort();
     };
-  }, [asset]);
+  }, [assetId, versionId, textScope]);
 
   if (!asset) {
     return null;
@@ -92,7 +125,6 @@ export function AssetLightbox({
 
   const raster = isPreviewableRaster(asset.mimeType);
   const video = asset.mimeType.startsWith("video/");
-  const plainText = isSafeTextPreview(asset.mimeType, asset.ext);
   const previewUrl = api.contentUrl(asset.id, asset.currentVersionId, true);
   const downloadUrl = api.contentUrl(asset.id, asset.currentVersionId, false);
 
@@ -211,7 +243,16 @@ export function AssetLightbox({
             {textLoading ? (
               <div className="text-xs text-slate-400">正在加载文本内容...</div>
             ) : textError ? (
-              <div className="text-xs text-rose-400">{textError}</div>
+              <div className="flex items-center gap-3 text-xs">
+                <span className="text-rose-400">{textError}</span>
+                <button
+                  type="button"
+                  onClick={() => setRetryToken((token) => token + 1)}
+                  className="rounded-md bg-white/10 px-2.5 py-1.5 hover:bg-white/20"
+                >
+                  重试
+                </button>
+              </div>
             ) : (
               <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-slate-100">
                 {textContent}
