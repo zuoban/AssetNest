@@ -56,6 +56,10 @@ function mapHttpStatusToError(status: number): { code: ConnectionErrorCode; mess
   return { code: "NETWORK_ERROR", message: `WebDAV 服务端返回异常状态码 HTTP ${status}` };
 }
 
+async function discardResponseBody(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => {});
+}
+
 export class WebDavStorageProvider implements StorageProvider {
   public readonly id: string;
   public readonly name: string;
@@ -141,6 +145,7 @@ export class WebDavStorageProvider implements StorageProvider {
     }
 
     if (response.status >= 300 && response.status < 400) {
+      await discardResponseBody(response);
       const location = response.headers.get("location");
       if (!location) {
         throw new AppError(503, "STORAGE_OFFLINE", "WebDAV 返回了无效的重定向响应");
@@ -180,17 +185,20 @@ export class WebDavStorageProvider implements StorageProvider {
       currentRootSegments.push(this.rootSegments[index]!);
       const dirUrl = this.buildUrlFromAbsoluteSegments(currentRootSegments, true);
       let res = await this.safeFetch(dirUrl, { method: "MKCOL" }, signal);
+      await discardResponseBody(res);
       if (res.status === 409 && index === 0 && this.endpointSegments.length > 0) {
         const epWalk: string[] = [];
         for (const epSeg of this.endpointSegments) {
           epWalk.push(epSeg);
-          await this.safeFetch(
+          const endpointRes = await this.safeFetch(
             this.buildUrlFromAbsoluteSegments(epWalk, true),
             { method: "MKCOL" },
             signal
           );
+          await discardResponseBody(endpointRes);
         }
         res = await this.safeFetch(dirUrl, { method: "MKCOL" }, signal);
+        await discardResponseBody(res);
       }
       if (!mkcolOk(res.status)) {
         const mapped = mapHttpStatusToError(res.status);
@@ -207,6 +215,7 @@ export class WebDavStorageProvider implements StorageProvider {
       prefixParts.push(part);
       const dirUrl = this.buildUrlForSegments(prefixParts, true);
       const res = await this.safeFetch(dirUrl, { method: "MKCOL" }, signal);
+      await discardResponseBody(res);
       if (mkcolOk(res.status)) {
         continue;
       }
@@ -238,6 +247,7 @@ export class WebDavStorageProvider implements StorageProvider {
       options?.signal,
       false
     );
+    await discardResponseBody(response);
 
     if (!response.ok) {
       const mapped = mapHttpStatusToError(response.status);
@@ -256,9 +266,11 @@ export class WebDavStorageProvider implements StorageProvider {
     );
 
     if (response.status === 404) {
+      await discardResponseBody(response);
       throw new AppError(404, "STORAGE_OBJECT_NOT_FOUND", "WebDAV 存储对象不存在");
     }
     if (!response.ok || !response.body) {
+      await discardResponseBody(response);
       const mapped = mapHttpStatusToError(response.status);
       throw new AppError(503, "STORAGE_OFFLINE", mapped.message);
     }
@@ -279,6 +291,7 @@ export class WebDavStorageProvider implements StorageProvider {
   public async stat(key: string): Promise<FileStat> {
     const objectUrl = this.buildObjectUrl(key);
     const headRes = await this.safeFetch(objectUrl, { method: "HEAD" });
+    await discardResponseBody(headRes);
     if (headRes.status === 404) {
       throw new AppError(404, "STORAGE_OBJECT_NOT_FOUND", "WebDAV 存储对象不存在");
     }
@@ -308,9 +321,11 @@ export class WebDavStorageProvider implements StorageProvider {
     });
 
     if (propRes.status === 404) {
+      await discardResponseBody(propRes);
       throw new AppError(404, "STORAGE_OBJECT_NOT_FOUND", "WebDAV 存储对象不存在");
     }
     if (propRes.status !== 200 && propRes.status !== 207) {
+      await discardResponseBody(propRes);
       const mapped = mapHttpStatusToError(propRes.status);
       throw new AppError(503, "STORAGE_OFFLINE", mapped.message);
     }
@@ -344,6 +359,7 @@ export class WebDavStorageProvider implements StorageProvider {
   public async delete(key: string): Promise<void> {
     const objectUrl = this.buildObjectUrl(key);
     const response = await this.safeFetch(objectUrl, { method: "DELETE" }, undefined, false);
+    await discardResponseBody(response);
     if (response.status === 404) {
       return;
     }
@@ -380,8 +396,12 @@ export class WebDavStorageProvider implements StorageProvider {
 
       const readRes = await this.get(probeKey);
       const hash = crypto.createHash("sha256");
-      for await (const chunk of readRes.stream) {
-        hash.update(chunk as Buffer);
+      try {
+        for await (const chunk of readRes.stream) {
+          hash.update(chunk as Buffer);
+        }
+      } finally {
+        readRes.stream.destroy();
       }
       const actualHash = hash.digest("hex");
       if (actualHash !== expectedHash) {
