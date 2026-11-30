@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fsp from "node:fs/promises";
+import path from "node:path";
 import type { JobRecord } from "../../../shared/types.js";
 import type { ResolvedAppConfig } from "../../config/schema.js";
 import type { AppDatabase } from "../../db/database.js";
@@ -162,17 +163,27 @@ export async function executeGcJob(
 
   for (const asset of expiredAssets) {
     ctx.throwIfCancelled();
-    if (hasProtectedVersionReferences(db, asset.id)) {
-      skippedProtectedAssets += 1;
-      continue;
-    }
-    db.transaction(() => {
+    const outcome = db.transaction(() => {
+      const eligible = db.raw
+        .prepare("SELECT 1 FROM assets WHERE id = ? AND deleted_at IS NOT NULL AND (? OR deleted_at <= ?)")
+        .get(asset.id, Number(forceIgnoreRetention), cutoffIso);
+      if (!eligible) {
+        return;
+      }
+      if (hasProtectedVersionReferences(db, asset.id)) {
+        return "protected";
+      }
       db.raw.prepare("UPDATE assets SET current_version_id = NULL WHERE id = ?").run(asset.id);
       db.raw.prepare("DELETE FROM asset_versions WHERE asset_id = ?").run(asset.id);
       db.raw.prepare("DELETE FROM assets WHERE id = ?").run(asset.id);
       removeSearchDocument(db, "asset", asset.id);
+      return "purged";
     });
-    purgedAssets += 1;
+    if (outcome === "protected") {
+      skippedProtectedAssets += 1;
+    } else if (outcome === "purged") {
+      purgedAssets += 1;
+    }
   }
 
   // Phase 2: Purge eligible soft-deleted products
@@ -186,16 +197,26 @@ export async function executeGcJob(
 
   for (const product of expiredProducts) {
     ctx.throwIfCancelled();
-    if (hasProtectedProductReferences(db, product.id)) {
-      skippedProtectedProducts += 1;
-      continue;
-    }
-    db.transaction(() => {
+    const outcome = db.transaction(() => {
+      const eligible = db.raw
+        .prepare("SELECT 1 FROM products WHERE id = ? AND deleted_at IS NOT NULL AND (? OR deleted_at <= ?)")
+        .get(product.id, Number(forceIgnoreRetention), cutoffIso);
+      if (!eligible) {
+        return;
+      }
+      if (hasProtectedProductReferences(db, product.id)) {
+        return "protected";
+      }
       db.raw.prepare("DELETE FROM skus WHERE product_id = ?").run(product.id);
       db.raw.prepare("DELETE FROM products WHERE id = ?").run(product.id);
       removeSearchDocument(db, "product", product.id);
+      return "purged";
     });
-    purgedProducts += 1;
+    if (outcome === "protected") {
+      skippedProtectedProducts += 1;
+    } else if (outcome === "purged") {
+      purgedProducts += 1;
+    }
   }
 
   // Phase 3: Reclaim unreferenced physical files
@@ -400,40 +421,52 @@ export async function executeGcJob(
     }
   }
 
+  // Phase 4: Reclaim expired export ZIPs before reporting physical object deletion failures
+  let expiredExportsCleaned = 0;
+  if (tableExists(db, "exports")) {
+    const nowIso = new Date().toISOString();
+    const expiryCondition = "(status = 'expired' OR (status = 'ready' AND expires_at IS NOT NULL AND expires_at <= ?))";
+    const expiredExports = db.raw
+      .prepare(`SELECT id, file_path FROM exports WHERE file_path IS NOT NULL AND ${expiryCondition}`)
+      .all(nowIso) as Array<{ id: string; file_path: string }>;
+    const stillExpired = db.raw.prepare(
+      `SELECT 1 FROM exports WHERE id = ? AND file_path = ? AND ${expiryCondition}`
+    );
+    const markExpired = db.raw.prepare(
+      `UPDATE exports SET status = 'expired', file_path = NULL, updated_at = ?
+       WHERE id = ? AND file_path = ? AND ${expiryCondition}`
+    );
+
+    ctx.updateProgress({ stage: "cleaning_expired_exports", current: 0, total: expiredExports.length });
+    ctx.throwIfCancelled();
+    for (const [index, exp] of expiredExports.entries()) {
+      ctx.throwIfCancelled();
+      try {
+        const absPath = resolveExportZipPath(config, exp.file_path);
+        // Export ZIPs are direct children, so cleanup never follows a nested directory symlink.
+        if (path.basename(exp.file_path) !== exp.file_path || !stillExpired.get(exp.id, exp.file_path, nowIso)) {
+          continue;
+        }
+        // Export attempts publish to unique paths. A concurrent retry can only publish a different ZIP.
+        await fsp.rm(absPath, { force: true });
+        const { changes } = markExpired.run(nowIso, exp.id, exp.file_path, nowIso);
+        if (changes > 0) {
+          expiredExportsCleaned += 1;
+        }
+      } catch {
+        // Leave failed ZIP cleanup eligible for the next GC run.
+      } finally {
+        ctx.updateProgress({ stage: "cleaning_expired_exports", current: index + 1, total: expiredExports.length });
+      }
+    }
+  }
+
+  ctx.throwIfCancelled();
+
   if (failedFiles > 0) {
     throw new Error(
       `GC 完成部分回收（已删除 ${deletedFiles} 个物理对象），但有 ${failedFiles} 个远程对象删除失败并已保留待重试：${lastFailureMessage ?? "未知错误"}`
     );
-  }
-
-  // Clean expired ZIP artifacts in exports table without ever deleting immutable releases
-  let expiredExportsCleaned = 0;
-  if (tableExists(db, "exports")) {
-    const nowIso = new Date().toISOString();
-    const expiredExports = db.raw
-      .prepare(
-        `SELECT id, file_path
-         FROM exports
-         WHERE file_path IS NOT NULL
-           AND (
-             status = 'expired'
-             OR (status = 'ready' AND expires_at IS NOT NULL AND expires_at <= ?)
-           )`
-      )
-      .all(nowIso) as Array<{ id: string; file_path: string }>;
-
-    for (const exp of expiredExports) {
-      try {
-        const absPath = resolveExportZipPath(config, exp.file_path);
-        await fsp.rm(absPath, { force: true });
-        db.raw
-          .prepare("UPDATE exports SET status = 'expired', file_path = NULL, updated_at = ? WHERE id = ?")
-          .run(nowIso, exp.id);
-        expiredExportsCleaned += 1;
-      } catch {
-        // ignore single export cleanup failure
-      }
-    }
   }
 
   return {

@@ -14,10 +14,12 @@ import { loadConfig } from "../../src/server/config/loader.js";
 import { openDatabase } from "../../src/server/db/database.js";
 import { getCurrentSchemaVersion, getDefaultMigrationsDir, runMigrations } from "../../src/server/db/migrator.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
+import { JobCancelledError } from "../../src/server/modules/jobs/worker.js";
 import { buildStandardOpenExportStream } from "../../src/server/modules/releases/exporter.js";
 import type { ReleaseSnapshotData } from "../../src/server/modules/releases/service.js";
 import { DEFAULT_TEMPLATE_RULES } from "../../src/server/modules/releases/templates.js";
 import * as activity from "../../src/server/modules/system/activity.js";
+import { executeGcJob } from "../../src/server/modules/trash/gc.js";
 import { buildOriginalObjectKey } from "../../src/server/storage/types.js";
 import type {
   BackupRecord,
@@ -177,6 +179,7 @@ async function bootApp(options?: {
   maxFileSizeMb?: number;
   startWorker?: boolean;
   extraLocalStorageIds?: string[];
+  workerRetryBaseDelayMs?: number;
 }) {
   const dir = makeTempDir();
   const dataDir = path.join(dir, "data");
@@ -226,7 +229,9 @@ storage:
   }
 
   const config = loadConfig({ cwd: dir, configPath, env });
-  const runtime = await createApp({ config, logger: false, startWorker: false });
+  const runtime = await createApp({
+    config, logger: false, startWorker: false, workerRetryBaseDelayMs: options?.workerRetryBaseDelayMs
+  });
   runtimes.push(runtime);
 
   if (options?.startWorker !== false) {
@@ -1816,7 +1821,32 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     const expJob = await waitForJob(runtime, authHeaders, expRes.json().job.id);
     expect(expJob.status).toBe("succeeded");
 
-    // Soft-delete both assets and backdate purge_after + export expires_at to the past
+    const pastIso = new Date(Date.now() - 40 * 86400_000).toISOString();
+    runtime.db.raw
+      .prepare("UPDATE exports SET expires_at = ? WHERE id = ?")
+      .run(pastIso, expId);
+
+    const cancellation = new JobCancelledError();
+    let exportCancellationChecks = 0;
+    let cleaningExports = false;
+    await expect(executeGcJob(runtime.db, runtime.config, runtime.storageRegistry, {}, {
+      jobId: "cancel-gc-during-exports",
+      type: "gc",
+      attempts: 1,
+      maxAttempts: 3,
+      signal: new AbortController().signal,
+      isCancelled: () => false,
+      throwIfCancelled: () => {
+        if (cleaningExports && ++exportCancellationChecks === 2) {
+          throw cancellation;
+        }
+      },
+      updateProgress: ({ stage }) => { cleaningExports = stage === "cleaning_expired_exports"; },
+      acquireLock: () => true,
+      releaseLock: () => {}
+    })).rejects.toBe(cancellation);
+
+    // Soft-delete both assets and backdate their retention dates.
     await runtime.app.inject({
       method: "DELETE",
       url: `/api/v1/assets/${protectedAsset.id}`,
@@ -1827,13 +1857,9 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       url: `/api/v1/assets/${orphanAsset.id}`,
       headers: authHeaders
     });
-    const pastIso = new Date(Date.now() - 40 * 86400_000).toISOString();
     runtime.db.raw
       .prepare("UPDATE assets SET deleted_at = ? WHERE id IN (?, ?)")
       .run(pastIso, protectedAsset.id, orphanAsset.id);
-    runtime.db.raw
-      .prepare("UPDATE exports SET expires_at = ? WHERE id = ?")
-      .run(pastIso, expId);
 
     // Run GC job
     const gcRes = await runtime.app.inject({
@@ -1882,6 +1908,120 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       headers: authHeaders
     });
     expect(regenDl.statusCode).toBe(200);
+  });
+
+  it("cleans expired release ZIPs even when orphan object deletion fails", async () => {
+    const { runtime, authHeaders, dataDir } = await bootApp({ workerRetryBaseDelayMs: 10 });
+    const { app, db } = runtime;
+    async function post<T>(url: string, status: number, payload: Record<string, unknown> = {}): Promise<T> {
+      const response = await app.inject({ method: "POST", url, headers: authHeaders, payload });
+      expect(response.statusCode, response.body).toBe(status);
+      return response.json<T>();
+    }
+
+    const store = await post<StoreRecord>("/api/v1/stores", 201, {
+      name: "GC ZIP Store", platform: "amazon", market: "US", defaultLanguage: "en"
+    });
+    const product = await post<ProductDetail>("/api/v1/products", 201, {
+      spu: "GC-EXPIRED-ZIP", nameZh: "GC ZIP", status: "active"
+    });
+    const listing = await post<ListingDetail>("/api/v1/listings", 201, {
+      productId: product.id, storeId: store.id, displayName: "GC ZIP", language: "en"
+    });
+    const release = await post<ReleaseDetail>(`/api/v1/listings/${listing.id}/releases`, 201, { isDraftPackage: true });
+    const getReleaseRow = () => db.raw.prepare("SELECT * FROM releases WHERE id = ?").get(release.id);
+    const originalRelease = getReleaseRow();
+    expect(originalRelease).toBeDefined();
+
+    const getExportRow = (id: string) => db.raw
+      .prepare("SELECT status, file_path FROM exports WHERE id = ?")
+      .get(id) as { status: string; file_path: string | null };
+    async function createZip() {
+      const { exportRecord, job } = await post<{ exportRecord: ExportRecord; job: JobRecord }>(
+        `/api/v1/releases/${release.id}/exports`, 202
+      );
+      expect(await waitForJob(runtime, authHeaders, job.id)).toMatchObject({ status: "succeeded" });
+      const row = getExportRow(exportRecord.id);
+      expect(row.status).toBe("ready");
+      expect(row.file_path).toBeTruthy();
+      const zipPath = path.join(dataDir, "exports", row.file_path!);
+      expect((await fsp.stat(zipPath)).isFile()).toBe(true);
+      return { id: exportRecord.id, zipPath, filePath: row.file_path };
+    }
+
+    const expired = await createZip();
+    const live = await createZip();
+    db.raw.prepare("UPDATE exports SET expires_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 86_400_000).toISOString(), expired.id);
+
+    const storageId = "offline-s3";
+    const fileId = "gc-orphan-file";
+    const sha256 = sha256Hex(Buffer.from(fileId));
+    const objectKey = buildOriginalObjectKey(sha256);
+    const now = new Date().toISOString();
+    db.raw.prepare(`
+      INSERT INTO storage_providers (id, name, type, config_ref, created_at, updated_at)
+      VALUES (?, 'Offline S3', 's3', 'storage.providers.offline-s3', ?, ?)
+    `).run(storageId, now, now);
+    db.raw.prepare(`
+      INSERT INTO files (id, storage_id, object_key, sha256, size_bytes, mime_type, state, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'application/octet-stream', 'ready', ?, ?)
+    `).run(fileId, storageId, objectKey, sha256, fileId.length, now, now);
+
+    const { job } = await post<{ job: JobRecord }>("/api/v1/trash/gc", 202);
+    const finished = await waitForJob(runtime, authHeaders, job.id);
+    expect(finished.status).toBe("failed");
+    expect(finished.lastError).toContain(`已删除 0 个物理对象），但有 1 个远程对象删除失败并已保留待重试：存储空间 "${storageId}"`);
+    expect(db.raw.prepare("SELECT state FROM files WHERE id = ?").get(fileId))
+      .toMatchObject({ state: "delete_failed" });
+    expect(db.raw.prepare(`
+      SELECT status, reason, source_job_id FROM storage_cleanup_queue WHERE storage_id = ? AND object_key = ?
+    `).get(storageId, objectKey)).toMatchObject({ status: "failed", reason: "gc_unreferenced", source_job_id: job.id });
+
+    const download = (id: string) => app.inject({ url: `/api/v1/exports/${id}/download`, headers: authHeaders });
+    await expect(fsp.stat(expired.zipPath)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(getExportRow(expired.id)).toEqual({ status: "expired", file_path: null });
+    expect((await download(expired.id)).statusCode).toBe(409);
+
+    expect(getExportRow(live.id)).toEqual({ status: "ready", file_path: live.filePath });
+    const liveDownload = await download(live.id);
+    expect(liveDownload.statusCode).toBe(200);
+    expect(liveDownload.rawPayload).toEqual(await fsp.readFile(live.zipPath));
+    expect(getReleaseRow()).toEqual(originalRelease);
+
+    // Cancel arriving during the final expired ZIP rm still commits its DB cleanup before propagating cancellation.
+    db.raw.prepare("DELETE FROM files WHERE id = ?").run(fileId);
+    db.raw.prepare("UPDATE exports SET expires_at = ? WHERE id = ?")
+      .run(new Date(Date.now() - 86_400_000).toISOString(), live.id);
+    let cancelledDuringRm = false;
+    const originalRm = fsp.rm.bind(fsp);
+    const rmSpy = vi.spyOn(fsp, "rm").mockImplementation(async (targetPath, options) => {
+      await originalRm(targetPath, options);
+      if (String(targetPath) === live.zipPath) {
+        cancelledDuringRm = true;
+      }
+    });
+    const lateCancel = new JobCancelledError();
+    try {
+      await expect(executeGcJob(db, runtime.config, runtime.storageRegistry, {}, {
+        jobId: "cancel-gc-after-final-rm",
+        type: "gc",
+        attempts: 1,
+        maxAttempts: 3,
+        signal: new AbortController().signal,
+        isCancelled: () => cancelledDuringRm,
+        throwIfCancelled: () => {
+          if (cancelledDuringRm) throw lateCancel;
+        },
+        updateProgress: () => {},
+        acquireLock: () => true,
+        releaseLock: () => {}
+      })).rejects.toBe(lateCancel);
+    } finally {
+      rmSpy.mockRestore();
+    }
+    await expect(fsp.stat(live.zipPath)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(getExportRow(live.id)).toEqual({ status: "expired", file_path: null });
   });
 
   it("AC-12: restores full multi-storage backup onto a clean instance with FTS reindex & release re-export, and rejects tampered/malicious backups without data loss", async () => {
