@@ -10,7 +10,7 @@ import { AppError } from "../../src/server/http/errors.js";
 import { batchOperateAssets, updateAsset } from "../../src/server/modules/assets/service.js";
 import { createListing, softDeleteListing, updateListing } from "../../src/server/modules/listings/service.js";
 import { createStore, listStores, updateStore } from "../../src/server/modules/listings/stores.js";
-import { createProduct, softDeleteProduct, updateProduct, type UpdateProductInput } from "../../src/server/modules/products/service.js";
+import { createProduct, createSku, softDeleteProduct, updateProduct, type UpdateProductInput } from "../../src/server/modules/products/service.js";
 import {
   rebuildAllSearchDocuments,
   rebuildAssetSearchDocument,
@@ -1638,6 +1638,70 @@ describe("Listing search index synchronization & app lifecycle", () => {
     expect(listTags(runtime.db, "scene").some((t) => t.id === parentTag.id)).toBe(true);
   });
 
+  it("reads full listing details only after PATCH commits and skips them for DELETE", async () => {
+    const { runtime: { app, db } } = await bootApp();
+    const { id: actorId } = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
+    const product = createProduct(db, actorId, { spu: "LISTING-WRITE", nameZh: "Listing product" });
+    const store = createStore(db, actorId, {
+      name: "Listing store", platform: "shopee", market: "PH", defaultLanguage: "en"
+    });
+    const sku = createSku(db, actorId, product.id, { code: "SKU-1", name: "Red", attributes: { color: "red" } });
+    const listing = createListing(db, actorId, {
+      productId: product.id, storeId: store.id, displayName: "Original", skuIds: [sku.id],
+      externalId: "original-id", externalUrl: "https://example.com/original"
+    });
+    const headers = { "x-assetnest-request": "1" };
+    const url = `/api/v1/listings/${listing.id}`;
+    const payload = { displayName: " Updated ", externalId: "   ", externalUrl: null, notes: " Note ", status: "ready" };
+    const summaryReads: MockInstance<StatementSync["get"]>[] = [];
+    const skuReads: MockInstance<StatementSync["all"]>[] = [];
+    const prepare = db.raw.prepare.bind(db.raw);
+    const exec = vi.spyOn(db.raw, "exec");
+    const prepareSpy = vi.spyOn(db.raw, "prepare").mockImplementation((sql) => {
+      const stmt = prepare(sql);
+      if (/\bAS\s+pdp_content_json\b/i.test(sql)) summaryReads.push(vi.spyOn(stmt, "get"));
+      if (/\bFROM\s+listing_skus\s+ls\s+JOIN\s+skus\b/i.test(sql)) skuReads.push(vi.spyOn(stmt, "all"));
+      return stmt;
+    });
+    try {
+      const patched = await app.inject({ method: "PATCH", url, headers, payload });
+      expect(patched.statusCode).toBe(200);
+      expect(patched.json()).toEqual({
+        ...listing, displayName: "Updated", externalId: null, externalUrl: null, notes: "Note",
+        status: "ready", updatedAt: expect.any(String)
+      });
+      expect(summaryReads.flatMap((read) => read.mock.calls)).toEqual([[listing.id]]);
+      expect(skuReads.flatMap((read) => read.mock.calls)).toEqual([[listing.id]]);
+      expect(exec.mock.calls).toEqual([["BEGIN IMMEDIATE;"], ["COMMIT;"]]);
+      for (const read of [...summaryReads, ...skuReads]) {
+        expect(read.mock.invocationCallOrder[0]).toBeGreaterThan(exec.mock.invocationCallOrder[1]!);
+      }
+
+      summaryReads.length = 0;
+      skuReads.length = 0;
+      const deleted = await app.inject({ method: "DELETE", url, headers });
+      expect(deleted.statusCode).toBe(200);
+      expect(deleted.json()).toEqual({ id: listing.id, deletedAt: expect.any(String) });
+      expect(summaryReads.flatMap((read) => read.mock.calls)).toEqual([]);
+      expect(skuReads.flatMap((read) => read.mock.calls)).toEqual([]);
+    } finally {
+      prepareSpy.mockRestore();
+      exec.mockRestore();
+    }
+
+    const audit = db.raw.prepare(`SELECT actor_user_id, action, details_json FROM activity_events
+      WHERE object_type = 'listing' AND object_id = ? AND action IN ('listing.update', 'listing.soft_delete')
+      ORDER BY rowid`).all(listing.id);
+    expect(audit).toEqual([
+      { actor_user_id: actorId, action: "listing.update", details_json: JSON.stringify({
+        updatedFields: ["displayName", "externalId", "externalUrl", "status", "notes"], status: "ready"
+      }) },
+      { actor_user_id: actorId, action: "listing.soft_delete", details_json: JSON.stringify({
+        productId: product.id, storeId: store.id, displayName: "Updated"
+      }) }
+    ]);
+  });
+
   it("skips FTS rebuilds for non-indexed listing/asset updates and no-op asset batch actions", async () => {
     const { runtime } = await bootApp();
     const actor = runtime.db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
@@ -1893,6 +1957,22 @@ describe("Listing search index synchronization & app lifecycle", () => {
     runtime.db.raw.prepare("UPDATE assets SET name = '' WHERE id = ?").run(assetId);
     expect(updateAsset(runtime.db, actor.id, assetId, { isFavorite: false }).isFavorite).toBe(false);
 
+    const raw = runtime.db.raw;
+    raw.exec("PRAGMA foreign_keys = OFF");
+    try {
+      for (const [column, parentId] of [["product_id", productId], ["store_id", store.id]] as const) {
+        const setParent = raw.prepare(`UPDATE listings SET ${column} = ? WHERE id = ?`);
+        setParent.run("missing", listing.id);
+        expect(() => updateListing(runtime.db, actor.id, listing.id, { displayName: "   " }))
+          .toThrow(expect.objectContaining({ statusCode: 404, code: "NOT_FOUND" }));
+        expect(() => softDeleteListing(runtime.db, actor.id, listing.id))
+          .toThrow(expect.objectContaining({ statusCode: 404, code: "NOT_FOUND" }));
+        setParent.run(parentId, listing.id);
+      }
+    } finally {
+      raw.exec("PRAGMA foreign_keys = ON");
+    }
+
     // 5. softDeleteListing removes both search_documents and search_fts, and rejects subsequent update/delete with 404
     softDeleteListing(runtime.db, actor.id, listing.id);
     expect(
@@ -1906,7 +1986,7 @@ describe("Listing search index synchronization & app lifecycle", () => {
         .get(listing.id)
     ).toBeUndefined();
     for (const afterDeleteCall of [
-      () => updateListing(runtime.db, actor.id, listing.id, { status: "archived" }),
+      () => updateListing(runtime.db, actor.id, listing.id, { language: "   " }),
       () => softDeleteListing(runtime.db, actor.id, listing.id)
     ]) {
       try {

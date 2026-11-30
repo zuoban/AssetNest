@@ -380,6 +380,29 @@ export interface UpdateListingInput {
   notes?: string;
 }
 
+type ListingWriteRow = Pick<
+  ListingSummary,
+  "productId" | "storeId" | "displayName" | "language" | "externalId" | "externalUrl" | "status" | "notes"
+>;
+
+function getListingForWrite(db: AppDatabase, listingId: string): ListingWriteRow {
+  const row = db.raw
+    .prepare(
+      `SELECT l.product_id AS productId, l.store_id AS storeId, l.display_name AS displayName,
+              l.language, l.external_id AS externalId, l.external_url AS externalUrl, l.status, l.notes
+       FROM listings l
+       JOIN products p ON p.id = l.product_id
+       JOIN stores s ON s.id = l.store_id
+       WHERE l.id = ? AND l.deleted_at IS NULL`
+    )
+    .get(listingId) as ListingWriteRow | undefined;
+
+  if (!row) {
+    throw new AppError(404, "NOT_FOUND", "上架链接不存在或已移入回收站");
+  }
+  return row;
+}
+
 export function updateListing(
   db: AppDatabase,
   actorUserId: string,
@@ -389,7 +412,7 @@ export function updateListing(
   const now = new Date().toISOString();
 
   db.transaction(() => {
-    const existing = getListingDetail(db, listingId);
+    const existing = getListingForWrite(db, listingId);
 
     const nextDisplayName =
       input.displayName !== undefined ? input.displayName.trim() : existing.displayName;
@@ -453,7 +476,7 @@ export function softDeleteListing(
   const deletedAt = new Date().toISOString();
 
   db.transaction(() => {
-    const existing = getListingDetail(db, listingId);
+    const existing = getListingForWrite(db, listingId);
     const res = db.raw
       .prepare("UPDATE listings SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL")
       .run(deletedAt, deletedAt, listingId);
