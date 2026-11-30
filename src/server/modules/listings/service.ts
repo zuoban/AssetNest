@@ -228,7 +228,7 @@ export function getListingDetail(db: AppDatabase, listingId: string): ListingDet
   };
 }
 
-export function getListingForRelease(db: AppDatabase, listingId: string) {
+export function getListingMetadataForRelease(db: AppDatabase, listingId: string) {
   const row = db.raw
     .prepare(
       `SELECT ${LISTING_METADATA_COLUMNS}
@@ -241,8 +241,12 @@ export function getListingForRelease(db: AppDatabase, listingId: string) {
     throw new AppError(404, "NOT_FOUND", "上架链接不存在或已移入回收站");
   }
 
+  return mapListingMetadata(row);
+}
+
+export function getListingForRelease(db: AppDatabase, listingId: string) {
   return {
-    ...mapListingMetadata(row),
+    ...getListingMetadataForRelease(db, listingId),
     skus: getListingSkus(db, listingId)
   };
 }

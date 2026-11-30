@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type {
   AssetSetKind,
   ExportRecord,
@@ -16,7 +17,7 @@ import { AppError } from "../../http/errors.js";
 import type { StorageRegistry } from "../../storage/registry.js";
 import { ASSET_SET_KINDS, ensureListingAssetSetsInTx } from "../listings/asset-sets.js";
 import { parsePdpContentJson } from "../listings/pdp.js";
-import { getListingDetail } from "../listings/service.js";
+import { getListingDetail, getListingMetadataForRelease } from "../listings/service.js";
 import { rebuildListingSearchDocument } from "../search/service.js";
 import { recordActivity } from "../system/activity.js";
 import { resolveTemplateForListing } from "./templates.js";
@@ -276,7 +277,8 @@ export async function createRelease(
     input.templateId
   );
 
-  const skuByListingSkuId = new Map(listing.skus.map((sku) => [sku.id, sku]));
+  const { skus, ...checkedListing } = listing;
+  const skuByListingSkuId = new Map(skus.map((sku) => [sku.id, sku]));
   const usedPaths = new Set<string>();
   const rules = template.rules;
   const plannedAssets: ReleaseSnapshotData["assets"] = [];
@@ -389,7 +391,7 @@ export async function createRelease(
     });
   });
 
-  const checkedSkus: ReleaseSnapshotData["skus"] = listing.skus.map((sku) => ({
+  const checkedSkus: ReleaseSnapshotData["skus"] = skus.map((sku) => ({
     listingSkuId: sku.id,
     skuId: sku.skuId,
     skuCode: sku.skuCode,
@@ -505,6 +507,11 @@ export async function createRelease(
       );
     }
 
+    const currentListing = getListingMetadataForRelease(db, listingId);
+    if (!isDeepStrictEqual(currentListing, checkedListing)) {
+      throw new AppError(409, "CONFLICT", "上架链接信息在发布检查期间发生变化，请重新检查后再创建 Release");
+    }
+
     const nextNoRow = db.raw
       .prepare("SELECT COALESCE(MAX(release_no), 0) + 1 AS next_no FROM releases WHERE listing_id = ?")
       .get(listingId) as { next_no: number };
@@ -560,22 +567,7 @@ export async function createRelease(
 
     const snapshot: ReleaseSnapshotData = {
       snapshotFormatVersion: 1,
-      listing: {
-        id: listing.id,
-        productId: listing.productId,
-        productSpu: listing.productSpu,
-        productNameZh: listing.productNameZh,
-        productNameEn: listing.productNameEn,
-        storeId: listing.storeId,
-        storeName: listing.storeName,
-        platform: listing.platform,
-        market: listing.market,
-        displayName: listing.displayName,
-        language: listing.language,
-        externalId: listing.externalId,
-        externalUrl: listing.externalUrl,
-        notes: listing.notes
-      },
+      listing: checkedListing,
       skus: checkedSkus,
       template: {
         id: template.id,

@@ -1277,13 +1277,30 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       });
     }
 
+    const listingConflict = "上架链接信息在发布检查期间发生变化，请重新检查后再创建 Release";
+    const listingChanges = { displayName: "Revised Listing", externalId: "REVISED-ID" };
+    const productChanges = { nameZh: "更新后的商品名", nameEn: "Revised Product" };
+    const storeChanges = { name: "Revised Store" };
+    for (const change of [
+      () => request("PATCH", listingPath, 200, listingChanges),
+      () => request("PATCH", `/api/v1/products/${product.id}`, 200, productChanges),
+      () => request("PATCH", `/api/v1/stores/${store.id}`, 200, storeChanges)
+    ]) {
+      await expectReleaseConflict(listingConflict, change);
+    }
+
     const retryResponse = await createWhileStatPaused(async () => {
+      await request("PATCH", listingPath, 200, { status: "ready" });
       await patchSku({ attributes: { color: "blue" }, status: "inactive" });
       const refresh = runtime.db.raw.prepare("UPDATE asset_sets SET updated_at = ? WHERE id = ?");
       expect(refresh.run("2000-01-01T00:00:00.000Z", beforeDelete.sets.detail.id).changes).toBe(1);
     });
     expect(retryResponse.statusCode, retryResponse.body).toBe(201);
     const retried = retryResponse.json<ReleaseDetail>();
+    expect(retried.snapshot.listing).toMatchObject({
+      ...listingChanges, productNameZh: productChanges.nameZh, productNameEn: productChanges.nameEn,
+      storeName: storeChanges.name
+    });
     expect(retried.snapshot.skus).toEqual([{
       listingSkuId: mapped.skus[0]!.id, ...mapping, skuCode: productSku.code, skuName: productSku.name, position: 0
     }]);
