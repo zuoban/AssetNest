@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
 
@@ -30,7 +30,24 @@ afterEach(async () => {
 });
 
 describe("M0 API end-to-end foundation", () => {
-  it("orders jobs and activities with matching timestamps consistently across pages", async () => {
+  it("returns default empty pages without preparing pagination queries for empty tables", async () => {
+    const dir = makeTempDir();
+    const config = loadConfig({ cwd: dir, env: { ASSETNEST_DATA_DIR: path.join(dir, "data") } });
+    const runtime = await createApp({ config, logger: false, startWorker: false });
+    runtimes.push(runtime);
+
+    const prepare = vi.spyOn(runtime.db.raw, "prepare");
+    onTestFinished(() => { prepare.mockRestore(); });
+
+    for (const resource of ["jobs", "activities"]) {
+      const response = await runtime.app.inject({ url: `/api/v1/${resource}` });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ items: [], page: 1, pageSize: 20, total: 0 });
+    }
+    expect(prepare).not.toHaveBeenCalledWith(expect.stringMatching(/\bLIMIT\s+\?\s+OFFSET\s+\?/i));
+  });
+
+  it("orders jobs and activities consistently and skips pagination queries for out-of-range pages", async () => {
     const dir = makeTempDir();
     const config = loadConfig({ cwd: dir, env: { ASSETNEST_DATA_DIR: path.join(dir, "data") } });
     const runtime = await createApp({ config, logger: false, startWorker: false });
@@ -53,6 +70,9 @@ describe("M0 API end-to-end foundation", () => {
       insertActivity.run(id, createdAt);
     }
 
+    const prepare = vi.spyOn(runtime.db.raw, "prepare");
+    onTestFinished(() => { prepare.mockRestore(); });
+
     for (const resource of ["jobs", "activities"]) {
       for (const [index, ids] of [["d", "c"], ["b", "a"], ["z"]].entries()) {
         const page = index + 1;
@@ -62,6 +82,14 @@ describe("M0 API end-to-end foundation", () => {
         expect(data).toMatchObject({ page, pageSize: 2, total: 5 });
         expect(data.items.map((item: { id: string }) => item.id)).toEqual(ids);
       }
+
+      prepare.mockClear();
+      for (const [page, pageSize] of [[4, 2], [100000000000000000, 100]]) {
+        const response = await runtime.app.inject({ url: `/api/v1/${resource}?page=${page}&pageSize=${pageSize}` });
+        expect(response.statusCode).toBe(200);
+        expect(response.json()).toEqual({ items: [], page, pageSize, total: 5 });
+      }
+      expect(prepare).not.toHaveBeenCalledWith(expect.stringMatching(/\bLIMIT\s+\?\s+OFFSET\s+\?/i));
     }
   });
 

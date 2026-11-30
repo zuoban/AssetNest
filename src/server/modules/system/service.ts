@@ -250,9 +250,13 @@ export function listJobs(
 ): PaginatedResponse<JobRecord> {
   const safePage = Math.max(1, page);
   const safeSize = Math.min(100, Math.max(1, pageSize));
-  const offset = (safePage - 1) * safeSize;
-
   const totalRow = db.raw.prepare("SELECT COUNT(*) AS count FROM jobs").get() as { count: number };
+  const total = Number(totalRow.count);
+  if (safePage > Math.ceil(total / safeSize)) {
+    return { items: [], total, page: safePage, pageSize: safeSize };
+  }
+
+  const offset = (safePage - 1) * safeSize;
   const rows = db.raw
     .prepare(
       `SELECT id, type, status, priority, payload_json, result_json,
@@ -267,7 +271,7 @@ export function listJobs(
 
   return {
     items: rows.map(mapJobRow),
-    total: Number(totalRow.count),
+    total,
     page: safePage,
     pageSize: safeSize
   };
@@ -280,11 +284,15 @@ export function listActivities(
 ): PaginatedResponse<ActivityRecord> {
   const safePage = Math.max(1, page);
   const safeSize = Math.min(100, Math.max(1, pageSize));
-  const offset = (safePage - 1) * safeSize;
-
   const totalRow = db.raw.prepare("SELECT COUNT(*) AS count FROM activity_events").get() as {
     count: number;
   };
+  const total = Number(totalRow.count);
+  if (safePage > Math.ceil(total / safeSize)) {
+    return { items: [], total, page: safePage, pageSize: safeSize };
+  }
+
+  const offset = (safePage - 1) * safeSize;
   const rows = db.raw
     .prepare(
       `SELECT id, actor_user_id, action, object_type, object_id, details_json, created_at
@@ -320,7 +328,7 @@ export function listActivities(
         createdAt: row.created_at
       };
     }),
-    total: Number(totalRow.count),
+    total,
     page: safePage,
     pageSize: safeSize
   };
