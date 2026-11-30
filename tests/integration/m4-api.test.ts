@@ -1244,6 +1244,10 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     }
 
     const assetConflict = "素材组在发布检查期间发生变化，请检查素材组后再创建 Release";
+    const assetPath = `/api/v1/assets/${asset.id}`;
+    const renamedAsset = "Renamed carousel asset";
+    await expectReleaseConflict(assetConflict, () => request("PATCH", assetPath, 200, { name: renamedAsset }));
+
     const reorderedSkuItems = [...skuItems].reverse();
     await expectReleaseConflict(assetConflict, async () => {
       const reordered = (await saveSkuImages(reorderedSkuItems)).sets.sku.items;
@@ -1290,6 +1294,7 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     }
 
     const retryResponse = await createWhileStatPaused(async () => {
+      await request("PATCH", assetPath, 200, { notes: "Updated during storage validation" });
       await request("PATCH", listingPath, 200, { status: "ready" });
       await patchSku({ attributes: { color: "blue" }, status: "inactive" });
       const refresh = runtime.db.raw.prepare("UPDATE asset_sets SET updated_at = ? WHERE id = ?");
@@ -1297,6 +1302,9 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     });
     expect(retryResponse.statusCode, retryResponse.body).toBe(201);
     const retried = retryResponse.json<ReleaseDetail>();
+    expect(retried.snapshot.assets).toContainEqual(expect.objectContaining({
+      kind: "carousel", assetVersionId: asset.currentVersionId, assetName: renamedAsset
+    }));
     expect(retried.snapshot.listing).toMatchObject({
       ...listingChanges, productNameZh: productChanges.nameZh, productNameEn: productChanges.nameEn,
       storeName: storeChanges.name

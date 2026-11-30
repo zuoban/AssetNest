@@ -423,7 +423,8 @@ export async function createRelease(
     // Match the item order in getListingAssetSets without reloading metadata or initializing sets.
     const currentItems = db.raw
       .prepare(
-        `SELECT s.kind, asi.id, asi.asset_version_id, asi.listing_sku_id, a.deleted_at IS NOT NULL AS asset_deleted
+        `SELECT s.kind, asi.id, asi.asset_version_id, asi.listing_sku_id,
+                a.name AS asset_name, a.deleted_at IS NOT NULL AS asset_deleted
          FROM asset_sets s
          JOIN asset_set_items asi ON asi.set_id = s.id
          JOIN asset_versions av ON av.id = asi.asset_version_id
@@ -436,6 +437,7 @@ export async function createRelease(
       id: string;
       asset_version_id: string;
       listing_sku_id: string | null;
+      asset_name: string;
       asset_deleted: number;
     }>;
     const checkedItems = ASSET_SET_KINDS.flatMap((kind) => assetSets.sets[kind].items);
@@ -448,6 +450,7 @@ export async function createRelease(
           row.id !== item.id ||
           row.asset_version_id !== item.assetVersionId ||
           row.listing_sku_id !== item.listingSkuId ||
+          row.asset_name !== item.assetName ||
           Boolean(row.asset_deleted) !== item.assetDeleted
         );
       })
