@@ -1,16 +1,18 @@
-import fs from "node:fs";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { ResolvedAppConfig } from "../../config/schema.js";
 import type { AppDatabase } from "../../db/database.js";
+import { AppError } from "../../http/errors.js";
 import { createRequireAuthHook } from "../../http/security.js";
+import { createResponseAbortController, getResponseAbortSignal, sendAbortableFile } from "../../http/stream.js";
 import type { StorageRegistry } from "../../storage/registry.js";
 import type { JobWorker } from "../jobs/worker.js";
 import { recordActivity } from "../system/activity.js";
 import {
   buildStandardOpenExportStream,
   enqueueReleaseExport,
-  getExportDownloadInfo
+  getExportDownloadInfo,
+  markExportFileMissing
 } from "./exporter.js";
 import {
   createRelease,
@@ -175,16 +177,28 @@ export function registerReleaseRoutes(
     { preHandler: requireAuth },
     async (request, reply) => {
       const { exportId } = request.params as { exportId: string };
+      const signal = getResponseAbortSignal(reply);
+      if (signal.aborted) return reply;
       const info = getExportDownloadInfo(db, config, exportId);
-      reply
-        .header("Content-Type", "application/zip")
-        .header(
-          "Content-Disposition",
-          `attachment; filename="${toAsciiHeaderFilename(info.fileName)}"; filename*=UTF-8''${encodeURIComponent(info.fileName)}`
-        )
-        .header("Content-Length", String(info.sizeBytes))
-        .header("Cache-Control", "no-store");
-      return reply.send(fs.createReadStream(info.absPath));
+      try {
+        return await sendAbortableFile(reply, info.absPath, signal, (sizeBytes) => {
+          reply
+            .header("Content-Type", "application/zip")
+            .header(
+              "Content-Disposition",
+              `attachment; filename="${toAsciiHeaderFilename(info.fileName)}"; filename*=UTF-8''${encodeURIComponent(info.fileName)}`
+            )
+            .header("Content-Length", String(sizeBytes))
+            .header("Cache-Control", "no-store");
+        });
+      } catch (err) {
+        if (signal.aborted) return reply;
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          markExportFileMissing(db, exportId, info.filePath);
+          throw new AppError(409, "CONFLICT", "导出压缩包文件已清理或过期，请从历史 Release 重新生成");
+        }
+        throw err;
+      }
     }
   );
 
@@ -194,16 +208,18 @@ export function registerReleaseRoutes(
     { preHandler: requireAuth },
     async (request, reply) => {
       const body = standardExportSchema.parse(request.body ?? {});
-      const abortController = new AbortController();
-      reply.raw.once("close", () => {
-        if (!reply.raw.writableEnded) abortController.abort();
-      });
-      const { stream, fileName, fileCount } = buildStandardOpenExportStream(
-        db,
-        storageRegistry,
-        { ...body, signal: abortController.signal }
-      );
+      const { controller: abortController, signal } = createResponseAbortController(reply);
+      if (signal.aborted) return reply;
       try {
+        const { stream, fileName, fileCount } = buildStandardOpenExportStream(
+          db,
+          storageRegistry,
+          { ...body, signal }
+        );
+        if (signal.aborted) {
+          abortController.abort();
+          return reply;
+        }
         recordActivity(db, {
           actorUserId: request.authUser!.id,
           action: "asset.export_standard",
@@ -218,6 +234,10 @@ export function registerReleaseRoutes(
             `attachment; filename="${toAsciiHeaderFilename(fileName)}"; filename*=UTF-8''${encodeURIComponent(fileName)}`
           )
           .header("Cache-Control", "no-store");
+        if (signal.aborted) {
+          abortController.abort();
+          return reply;
+        }
         return reply.send(stream);
       } catch (err) {
         abortController.abort(err);

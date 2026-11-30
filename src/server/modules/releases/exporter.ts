@@ -477,11 +477,17 @@ export async function executeReleaseExportJob(
   }
 }
 
+export function markExportFileMissing(db: AppDatabase, exportId: string, filePath: string): void {
+  db.raw
+    .prepare("UPDATE exports SET status = 'expired', updated_at = ? WHERE id = ? AND file_path = ? AND status = 'ready'")
+    .run(new Date().toISOString(), exportId, filePath);
+}
+
 export function getExportDownloadInfo(
   db: AppDatabase,
   config: ResolvedAppConfig,
   exportId: string
-): { absPath: string; fileName: string; sizeBytes: number; record: ExportRecord } {
+): { absPath: string; filePath: string; fileName: string; sizeBytes: number; record: ExportRecord } {
   const row = db.raw
     .prepare(
       `SELECT id, release_id, job_id, status, file_path, file_name, size_bytes,
@@ -523,19 +529,11 @@ export function getExportDownloadInfo(
   }
 
   const absPath = resolveExportZipPath(config, row.file_path);
-  if (!fs.existsSync(absPath)) {
-    const now = new Date().toISOString();
-    db.raw
-      .prepare("UPDATE exports SET status = 'expired', updated_at = ? WHERE id = ?")
-      .run(now, exportId);
-    throw new AppError(409, "CONFLICT", "导出压缩包文件已清理或过期，请从历史 Release 重新生成");
-  }
-
-  const stat = fs.statSync(absPath);
   return {
     absPath,
+    filePath: row.file_path,
     fileName: row.file_name,
-    sizeBytes: stat.size,
+    sizeBytes: Number(row.size_bytes ?? 0),
     record: mapExportRow(row)
   };
 }

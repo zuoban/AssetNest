@@ -293,6 +293,83 @@ async function uploadAsset(
   };
 }
 
+async function expectDownloadToCloseOnDisconnect(
+  runtime: AppRuntime,
+  authHeaders: Record<string, string>,
+  url: string,
+  zipPath: string
+): Promise<void> {
+  const { app } = runtime;
+  const address = await app.listen({ port: 0, host: "127.0.0.1" });
+  const controller = new AbortController();
+  const originalOpen = fsp.open;
+  let fileStream: fs.ReadStream | undefined;
+  const open = vi.spyOn(fsp, "open").mockImplementation(async (file, flags, mode) => {
+    const handle = await originalOpen(file, flags, mode);
+    if (file === zipPath) {
+      const createReadStream = handle.createReadStream.bind(handle);
+      vi.spyOn(handle, "createReadStream").mockImplementation((options) => {
+        const stream = createReadStream({ ...options, highWaterMark: 1 });
+        // Read the first byte from disk and keep the response open until the client disconnects.
+        const read = stream._read.bind(stream);
+        vi.spyOn(stream, "_read").mockImplementation(() => {}).mockImplementationOnce(read);
+        fileStream = stream;
+        return stream;
+      });
+    }
+    return handle;
+  });
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+
+  try {
+    const response = await fetch(address + url, {
+      headers: authHeaders,
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)])
+    });
+    expect(response.status).toBe(200);
+    expect(Number(response.headers.get("content-length"))).toBeGreaterThan(1);
+    reader = response.body!.getReader();
+    expect(await reader.read()).toEqual({ done: false, value: Uint8Array.of(0x50) });
+    expect(fileStream?.destroyed).toBe(false);
+
+    controller.abort();
+
+    await vi.waitFor(() => {
+      expect(fileStream?.destroyed).toBe(true);
+      expect(fileStream?.closed).toBe(true);
+    });
+    const health = await fetch(address + "/healthz", { signal: AbortSignal.timeout(5000) });
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ status: "ok", dbReady: true });
+  } finally {
+    controller.abort();
+    await reader?.cancel().catch(() => {});
+    reader?.releaseLock();
+    fileStream?.destroy();
+    open.mockRestore();
+  }
+}
+
+async function downloadWithMissingFile(
+  runtime: AppRuntime,
+  authHeaders: Record<string, string>,
+  url: string,
+  zipPath: string
+) {
+  const originalOpen = fsp.open;
+  const open = vi.spyOn(fsp, "open").mockImplementation(async (file, flags, mode) => {
+    if (file === zipPath) await fsp.unlink(zipPath);
+    return originalOpen(file, flags, mode);
+  });
+  try {
+    const response = await runtime.app.inject({ url, headers: authHeaders });
+    expect(open).toHaveBeenCalledWith(zipPath, "r");
+    return response;
+  } finally {
+    open.mockRestore();
+  }
+}
+
 afterEach(async () => {
   while (runtimes.length > 0) {
     const rt = runtimes.pop()!;
@@ -1908,6 +1985,67 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       headers: authHeaders
     });
     expect(regenDl.statusCode).toBe(200);
+  });
+
+  it("closes the release ZIP stream on HTTP disconnect and expires a ZIP removed before open", async () => {
+    const { runtime, authHeaders, dataDir } = await bootApp();
+    const { app, db } = runtime;
+    async function post<T>(url: string, status: number, payload: Record<string, unknown> = {}): Promise<T> {
+      const response = await app.inject({ method: "POST", url, headers: authHeaders, payload });
+      expect(response.statusCode, response.body).toBe(status);
+      return response.json<T>();
+    }
+
+    const store = await post<StoreRecord>("/api/v1/stores", 201, {
+      name: "Download Store", platform: "amazon", market: "US", defaultLanguage: "en"
+    });
+    const product = await post<ProductDetail>("/api/v1/products", 201, {
+      spu: "DOWNLOAD-ZIP", nameZh: "Download ZIP", status: "active"
+    });
+    const listing = await post<ListingDetail>("/api/v1/listings", 201, {
+      productId: product.id, storeId: store.id, displayName: "Download ZIP", language: "en"
+    });
+    const release = await post<ReleaseDetail>(`/api/v1/listings/${listing.id}/releases`, 201, { isDraftPackage: true });
+    const { exportRecord, job } = await post<{ exportRecord: ExportRecord; job: JobRecord }>(
+      `/api/v1/releases/${release.id}/exports`, 202
+    );
+    expect(await waitForJob(runtime, authHeaders, job.id)).toMatchObject({ status: "succeeded" });
+    const getRow = () => db.raw.prepare("SELECT status, file_path FROM exports WHERE id = ?")
+      .get(exportRecord.id) as { status: string; file_path: string };
+    const row = getRow();
+    expect(row.status).toBe("ready");
+    const url = `/api/v1/exports/${exportRecord.id}/download`;
+    const zipPath = path.join(dataDir, "exports", row.file_path);
+
+    await expectDownloadToCloseOnDisconnect(runtime, authHeaders, url, zipPath);
+    expect(getRow().status).toBe("ready");
+    const missing = await downloadWithMissingFile(runtime, authHeaders, url, zipPath);
+    expect(missing.statusCode).toBe(409);
+    expect(missing.json()).toMatchObject({ error: {
+      code: "CONFLICT", message: "导出压缩包文件已清理或过期，请从历史 Release 重新生成"
+    } });
+    expect(getRow()).toMatchObject({ status: "expired", file_path: row.file_path });
+  });
+
+  it("closes the backup ZIP stream on HTTP disconnect and returns 404 if the ZIP disappears before open", async () => {
+    const { runtime, authHeaders, dataDir } = await bootApp();
+    const { app, db } = runtime;
+    const created = await app.inject({
+      method: "POST", url: "/api/v1/backups", headers: authHeaders, payload: { kind: "metadata" }
+    });
+    expect(created.statusCode).toBe(202);
+    const { backup, job } = created.json<{ backup: BackupRecord; job: JobRecord }>();
+    expect(await waitForJob(runtime, authHeaders, job.id)).toMatchObject({ status: "succeeded" });
+    const row = db.raw.prepare("SELECT file_path FROM backups WHERE id = ?").get(backup.id) as { file_path: string };
+    const zipPath = path.join(dataDir, "backups", row.file_path);
+    const url = `/api/v1/backups/${backup.id}/download`;
+
+    await expectDownloadToCloseOnDisconnect(runtime, authHeaders, url, zipPath);
+    const missing = await downloadWithMissingFile(runtime, authHeaders, url, zipPath);
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json()).toMatchObject({ error: {
+      code: "NOT_FOUND", message: "备份文件已在磁盘上丢失，请重新创建备份"
+    } });
   });
 
   it("cleans expired release ZIPs even when orphan object deletion fails", async () => {

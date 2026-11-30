@@ -150,7 +150,8 @@ export function listBackups(
 export function getBackupDownloadInfo(
   db: AppDatabase,
   config: ResolvedAppConfig,
-  backupId: string
+  backupId: string,
+  options?: { verifyFile?: boolean }
 ): { absPath: string; filename: string; sizeBytes: number; backup: BackupRecord } {
   const row = db.raw
     .prepare(
@@ -169,14 +170,21 @@ export function getBackupDownloadInfo(
   }
 
   const absPath = resolveBackupZipPath(config, row.file_path);
-  if (!fs.existsSync(absPath)) {
-    throw new AppError(404, "NOT_FOUND", "备份文件已在磁盘上丢失，请重新创建备份");
+  let sizeBytes = Number(row.size_bytes ?? 0);
+  if (options?.verifyFile !== false) {
+    try {
+      sizeBytes = fs.statSync(absPath).size;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new AppError(404, "NOT_FOUND", "备份文件已在磁盘上丢失，请重新创建备份");
+      }
+      throw err;
+    }
   }
-  const stat = fs.statSync(absPath);
   return {
     absPath,
     filename: `assetnest-backup-${row.kind}-${row.id.slice(0, 8)}.zip`,
-    sizeBytes: stat.size,
+    sizeBytes,
     backup: mapBackupRow(row)
   };
 }

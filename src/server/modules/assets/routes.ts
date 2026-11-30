@@ -4,7 +4,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { Transform, type Readable, type Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type { FastifyInstance, FastifyReply } from "fastify";
+import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { ResolvedAppConfig } from "../../config/schema.js";
 import type { AppDatabase } from "../../db/database.js";
@@ -12,6 +12,7 @@ import { AppError } from "../../http/errors.js";
 import type { StorageRegistry } from "../../storage/registry.js";
 import type { GetOptions, GetResult } from "../../storage/types.js";
 import { createRequireAuthHook } from "../../http/security.js";
+import { getResponseAbortSignal, sendAbortableFile, sendAbortableStream } from "../../http/stream.js";
 import {
   isActiveMimeOrExt,
   isRasterImageMime,
@@ -269,77 +270,6 @@ function encodeContentDisposition(disposition: "attachment" | "inline", filename
   const asciiFallback = safe.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
   const encoded = encodeURIComponent(safe);
   return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
-}
-
-function getResponseAbortSignal(reply: FastifyReply): AbortSignal {
-  const controller = new AbortController();
-  const response = reply.raw;
-  if (!response.writableEnded && (response.destroyed || response.closed || response.socket?.destroyed === true)) {
-    controller.abort();
-    return controller.signal;
-  }
-  function cleanup() {
-    response.off("close", onClose);
-    response.off("finish", cleanup);
-  }
-  function onClose() {
-    cleanup();
-    if (!response.writableEnded) controller.abort();
-  }
-  response.once("close", onClose);
-  response.once("finish", cleanup);
-  return controller.signal;
-}
-
-function sendAbortableStream(reply: FastifyReply, stream: Readable, signal: AbortSignal, setHeaders: () => void) {
-  let destroyedByRoute = false;
-  const cleanup = () => {
-    signal.removeEventListener("abort", destroyStream);
-    stream.off("end", cleanup);
-    stream.off("close", cleanup);
-  };
-  const destroyStream = () => {
-    cleanup();
-    if (destroyedByRoute) return;
-    destroyedByRoute = true;
-    const ignoreStreamError = () => {};
-    let detached = false;
-    const detachError = () => {
-      if (detached) return;
-      detached = true;
-      stream.off("error", ignoreStreamError);
-      stream.off("close", detachError);
-    };
-    stream.on("error", ignoreStreamError);
-    const alreadyClosed = stream.closed;
-    const emitsClose =
-      (stream as { _readableState?: { emitClose?: boolean } })._readableState?.emitClose !== false;
-    if (!alreadyClosed && emitsClose) {
-      stream.once("close", detachError);
-    }
-    if (!stream.destroyed) {
-      stream.destroy();
-    }
-    if (alreadyClosed || !emitsClose) {
-      setImmediate(detachError);
-    }
-  };
-  if (signal.aborted) {
-    destroyStream();
-    return reply;
-  }
-
-  signal.addEventListener("abort", destroyStream, { once: true });
-  stream.once("end", cleanup);
-  stream.once("close", cleanup);
-
-  try {
-    setHeaders();
-    return reply.send(stream);
-  } catch (err) {
-    destroyStream();
-    throw err;
-  }
 }
 
 export function registerAssetRoutes(
@@ -677,30 +607,16 @@ export function registerAssetRoutes(
       try {
         for (let attempt = 0; attempt < 2; attempt += 1) {
           const ready = await ensureThumbnailReady(db, config, storageRegistry, versionInfo, false, { signal });
-          if (signal.aborted) return reply;
-
-          let handle: Awaited<ReturnType<typeof fsp.open>>;
           try {
-            handle = await fsp.open(ready.absPath, "r");
-          } catch (err) {
-            if (attempt === 0 && (err as NodeJS.ErrnoException).code === "ENOENT") continue;
-            throw err;
-          }
-
-          try {
-            const stat = await handle.stat();
-            if (signal.aborted) {
-              await handle.close().catch(() => {});
-              return reply;
-            }
-            return sendAbortableStream(reply, handle.createReadStream({ autoClose: true }), signal, () => {
+            return await sendAbortableFile(reply, ready.absPath, signal, (sizeBytes) => {
               reply
                 .header("Content-Type", "image/webp")
-                .header("Content-Length", String(stat.size))
+                .header("Content-Length", String(sizeBytes))
                 .header("Cache-Control", "private, max-age=3600");
             });
           } catch (err) {
-            await handle.close().catch(() => {});
+            if (signal.aborted) return reply;
+            if (attempt === 0 && (err as NodeJS.ErrnoException).code === "ENOENT") continue;
             throw err;
           }
         }

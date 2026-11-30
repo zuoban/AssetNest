@@ -9,6 +9,7 @@ import type { ResolvedAppConfig } from "../../config/schema.js";
 import type { AppDatabase } from "../../db/database.js";
 import { AppError } from "../../http/errors.js";
 import { createRequireAuthHook } from "../../http/security.js";
+import { getResponseAbortSignal, sendAbortableFile } from "../../http/stream.js";
 import type { StorageRegistry } from "../../storage/registry.js";
 import type { JobWorker } from "../jobs/worker.js";
 import { restoreFromBackupZip } from "./restore.js";
@@ -58,13 +59,24 @@ export function registerBackupRoutes(
 
   app.get("/api/v1/backups/:id/download", { preHandler: requireAuth }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const info = getBackupDownloadInfo(db, config, id);
-    reply
-      .header("Content-Type", "application/zip")
-      .header("Content-Disposition", `attachment; filename="${info.filename}"`)
-      .header("Content-Length", String(info.sizeBytes))
-      .header("Cache-Control", "no-store");
-    return reply.send(fs.createReadStream(info.absPath));
+    const signal = getResponseAbortSignal(reply);
+    if (signal.aborted) return reply;
+    const info = getBackupDownloadInfo(db, config, id, { verifyFile: false });
+    try {
+      return await sendAbortableFile(reply, info.absPath, signal, (sizeBytes) => {
+        reply
+          .header("Content-Type", "application/zip")
+          .header("Content-Disposition", `attachment; filename="${info.filename}"`)
+          .header("Content-Length", String(sizeBytes))
+          .header("Cache-Control", "no-store");
+      });
+    } catch (err) {
+      if (signal.aborted) return reply;
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new AppError(404, "NOT_FOUND", "备份文件已在磁盘上丢失，请重新创建备份");
+      }
+      throw err;
+    }
   });
 
   app.post("/api/v1/backups/restore", { preHandler: requireAuth }, async (request) => {
@@ -75,6 +87,7 @@ export function registerBackupRoutes(
         `restore-upload-${crypto.randomUUID()}.zip`
       );
       let receivedFile = false;
+      let ownsTempZip = false;
       let targetStorageMapping: Record<string, string> | undefined;
 
       try {
@@ -95,11 +108,17 @@ export function registerBackupRoutes(
             targetStorageMapping = targetStorageMappingSchema.parse(parsed);
           } else if (part.type === "file") {
             if (receivedFile) {
-              part.file.resume();
+              for await (const _chunk of part.file) {
+                // discard
+              }
               continue;
             }
             receivedFile = true;
-            await pipeline(part.file, fs.createWriteStream(tempZipPath));
+            const writer = fs.createWriteStream(tempZipPath, { flags: "wx", mode: 0o600 });
+            writer.once("open", () => {
+              ownsTempZip = true;
+            });
+            await pipeline(part.file, writer);
             if (part.file.truncated) {
               throw new AppError(413, "PAYLOAD_TOO_LARGE", "上传的备份文件超出最大限制");
             }
@@ -121,7 +140,7 @@ export function registerBackupRoutes(
           targetStorageMapping
         });
       } finally {
-        await fsp.rm(tempZipPath, { force: true }).catch(() => {});
+        if (ownsTempZip) await fsp.rm(tempZipPath, { force: true }).catch(() => {});
       }
     }
 
