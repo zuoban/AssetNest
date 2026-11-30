@@ -7,6 +7,179 @@ type SearchWriteOptions = {
   insertOnlyFts?: boolean;
 };
 
+function normalizeSearchText(searchText: string): string {
+  return searchText.replace(/\s+/g, " ").trim();
+}
+
+interface ProductSearchSource {
+  id: string;
+  spu: string;
+  name_zh: string;
+  name_en: string;
+  category: string;
+  brand_model: string;
+  supplier_name: string;
+  notes: string;
+}
+
+interface ProductSpecSearchSource {
+  spec_key: string;
+  spec_value: string;
+  unit: string;
+}
+
+interface ProductSkuSearchSource {
+  code: string;
+  name: string;
+  attributes_json: string;
+}
+
+interface AssetSearchSource {
+  id: string;
+  name: string;
+  original_filename: string;
+  purpose: string;
+  source: string;
+  notes: string;
+  folder_id: string | null;
+}
+
+interface AssetVersionSearchSource {
+  original_filename: string;
+  change_note: string;
+  prompt_text: string;
+}
+
+interface AssetTagSearchSource {
+  name: string;
+  dimension: string;
+}
+
+interface AssetProductSearchSource {
+  spu: string;
+  name_zh: string;
+  name_en: string;
+  category: string;
+  brand_model: string;
+}
+
+interface ListingSearchSource {
+  id: string;
+  display_name: string;
+  language: string;
+  external_id: string | null;
+  notes: string;
+  spu: string;
+  name_zh: string;
+  name_en: string;
+  store_name: string;
+  platform: string;
+  market: string;
+  content_json: string | null;
+}
+
+function formatProductSearchText(
+  product: ProductSearchSource,
+  specs: ProductSpecSearchSource[],
+  skus: ProductSkuSearchSource[]
+): string {
+  const parts: string[] = [
+    product.spu,
+    product.name_zh,
+    product.name_en,
+    product.category,
+    product.brand_model,
+    product.supplier_name,
+    product.notes,
+    ...specs.map((spec) => `${spec.spec_key} ${spec.spec_value} ${spec.unit}`),
+    ...skus.map((sku) => `${sku.code} ${sku.name} ${sku.attributes_json}`)
+  ];
+  return parts.filter(Boolean).join(" ");
+}
+
+function formatAssetSearchText(
+  asset: AssetSearchSource,
+  folderNames: string[],
+  versions: AssetVersionSearchSource[],
+  tags: AssetTagSearchSource[],
+  products: AssetProductSearchSource[]
+): string {
+  const parts: string[] = [
+    asset.name,
+    asset.original_filename,
+    asset.purpose,
+    asset.source,
+    asset.notes,
+    ...folderNames,
+    ...versions.map((ver) => `${ver.original_filename} ${ver.change_note} ${ver.prompt_text}`),
+    ...tags.map((tag) => `${tag.dimension} ${tag.name}`),
+    ...products.map((prod) => `${prod.spu} ${prod.name_zh} ${prod.name_en} ${prod.category} ${prod.brand_model}`)
+  ];
+  return parts.filter(Boolean).join(" ");
+}
+
+function formatListingSearchText(row: ListingSearchSource): string {
+  let pdpParts: unknown[] = [];
+  if (row.content_json) {
+    try {
+      const pdp = JSON.parse(row.content_json) as {
+        title?: unknown;
+        shortDescription?: unknown;
+        bullets?: unknown;
+        fullDescription?: unknown;
+        seoKeywords?: unknown;
+      };
+      pdpParts = [
+        pdp.title ?? "",
+        pdp.shortDescription ?? "",
+        ...(Array.isArray(pdp.bullets) ? pdp.bullets : []),
+        pdp.fullDescription ?? "",
+        pdp.seoKeywords ?? ""
+      ];
+    } catch {
+      // ignore malformed json
+    }
+  }
+
+  const parts = [
+    row.display_name,
+    row.language,
+    row.external_id ?? "",
+    row.notes,
+    row.spu,
+    row.name_zh,
+    row.name_en,
+    row.store_name,
+    row.platform,
+    row.market,
+    ...pdpParts
+  ];
+  return parts.filter(Boolean).join(" ");
+}
+
+function createSortedGroupCursor<T>(
+  iterator: IterableIterator<T>,
+  getKey: (row: T) => bigint
+): { take(targetKey: bigint): T[]; close(): void } {
+  let nextResult = iterator.next();
+  return {
+    take(targetKey: bigint): T[] {
+      while (!nextResult.done && getKey(nextResult.value) < targetKey) {
+        nextResult = iterator.next();
+      }
+      const rows: T[] = [];
+      while (!nextResult.done && getKey(nextResult.value) === targetKey) {
+        rows.push(nextResult.value);
+        nextResult = iterator.next();
+      }
+      return rows;
+    },
+    close() {
+      iterator.return?.();
+    }
+  };
+}
+
 export function upsertSearchDocument(
   db: AppDatabase,
   entityType: SearchEntityType,
@@ -14,7 +187,7 @@ export function upsertSearchDocument(
   searchText: string,
   options?: SearchWriteOptions
 ): void {
-  const normalized = searchText.replace(/\s+/g, " ").trim();
+  const normalized = normalizeSearchText(searchText);
   const now = new Date().toISOString();
 
   db.raw
@@ -83,26 +256,22 @@ export function rebuildProductSearchDocument(
   }
 
   const specs = db.raw
-    .prepare("SELECT spec_key, spec_value, unit FROM product_specs WHERE product_id = ?")
-    .all(productId) as Array<{ spec_key: string; spec_value: string; unit: string }>;
+    .prepare(
+      "SELECT spec_key, spec_value, unit FROM product_specs WHERE product_id = ? ORDER BY position ASC, id ASC"
+    )
+    .all(productId) as unknown as ProductSpecSearchSource[];
 
   const skus = db.raw
-    .prepare("SELECT code, name, attributes_json FROM skus WHERE product_id = ?")
-    .all(productId) as Array<{ code: string; name: string; attributes_json: string }>;
+    .prepare("SELECT code, name, attributes_json FROM skus WHERE product_id = ? ORDER BY created_at ASC, id ASC")
+    .all(productId) as unknown as ProductSkuSearchSource[];
 
-  const parts: string[] = [
-    product.spu,
-    product.name_zh,
-    product.name_en,
-    product.category,
-    product.brand_model,
-    product.supplier_name,
-    product.notes,
-    ...specs.map((spec) => `${spec.spec_key} ${spec.spec_value} ${spec.unit}`),
-    ...skus.map((sku) => `${sku.code} ${sku.name} ${sku.attributes_json}`)
-  ];
-
-  upsertSearchDocument(db, "product", productId, parts.filter(Boolean).join(" "), options);
+  upsertSearchDocument(
+    db,
+    "product",
+    productId,
+    formatProductSearchText(product, specs, skus),
+    options
+  );
 }
 
 export function rebuildAssetSearchDocument(
@@ -151,50 +320,38 @@ export function rebuildAssetSearchDocument(
   }
 
   const versions = db.raw
-    .prepare("SELECT original_filename, change_note, prompt_text FROM asset_versions WHERE asset_id = ?")
-    .all(assetId) as Array<{
-    original_filename: string;
-    change_note: string;
-    prompt_text: string;
-  }>;
+    .prepare(
+      "SELECT original_filename, change_note, prompt_text FROM asset_versions WHERE asset_id = ? ORDER BY version_no ASC, id ASC"
+    )
+    .all(assetId) as unknown as AssetVersionSearchSource[];
 
   const tags = db.raw
     .prepare(
       `SELECT t.name, t.dimension
        FROM asset_tags at
        JOIN tags t ON t.id = at.tag_id
-       WHERE at.asset_id = ?`
+       WHERE at.asset_id = ?
+       ORDER BY t.dimension ASC, t.name ASC, t.id ASC`
     )
-    .all(assetId) as Array<{ name: string; dimension: string }>;
+    .all(assetId) as unknown as AssetTagSearchSource[];
 
   const products = db.raw
     .prepare(
       `SELECT p.spu, p.name_zh, p.name_en, p.category, p.brand_model
        FROM product_assets pa
        JOIN products p ON p.id = pa.product_id
-       WHERE pa.asset_id = ? AND p.deleted_at IS NULL`
+       WHERE pa.asset_id = ? AND p.deleted_at IS NULL
+       ORDER BY p.id ASC`
     )
-    .all(assetId) as Array<{
-    spu: string;
-    name_zh: string;
-    name_en: string;
-    category: string;
-    brand_model: string;
-  }>;
+    .all(assetId) as unknown as AssetProductSearchSource[];
 
-  const parts: string[] = [
-    asset.name,
-    asset.original_filename,
-    asset.purpose,
-    asset.source,
-    asset.notes,
-    ...folderNames,
-    ...versions.map((ver) => `${ver.original_filename} ${ver.change_note} ${ver.prompt_text}`),
-    ...tags.map((tag) => `${tag.dimension} ${tag.name}`),
-    ...products.map((prod) => `${prod.spu} ${prod.name_zh} ${prod.name_en} ${prod.category} ${prod.brand_model}`)
-  ];
-
-  upsertSearchDocument(db, "asset", assetId, parts.filter(Boolean).join(" "), options);
+  upsertSearchDocument(
+    db,
+    "asset",
+    assetId,
+    formatAssetSearchText(asset, folderNames, versions, tags, products),
+    options
+  );
 }
 
 export function rebuildProductLinkedAssetSearchDocuments(db: AppDatabase, productId: string): void {
@@ -292,43 +449,7 @@ export function rebuildListingSearchDocument(
     return;
   }
 
-  let pdpParts: string[] = [];
-  if (row.content_json) {
-    try {
-      const pdp = JSON.parse(row.content_json) as {
-        title?: string;
-        shortDescription?: string;
-        bullets?: string[];
-        fullDescription?: string;
-        seoKeywords?: string;
-      };
-      pdpParts = [
-        pdp.title ?? "",
-        pdp.shortDescription ?? "",
-        ...(Array.isArray(pdp.bullets) ? pdp.bullets : []),
-        pdp.fullDescription ?? "",
-        pdp.seoKeywords ?? ""
-      ];
-    } catch {
-      // ignore malformed json
-    }
-  }
-
-  const parts = [
-    row.display_name,
-    row.language,
-    row.external_id ?? "",
-    row.notes,
-    row.spu,
-    row.name_zh,
-    row.name_en,
-    row.store_name,
-    row.platform,
-    row.market,
-    ...pdpParts
-  ];
-
-  upsertSearchDocument(db, "listing", listingId, parts.filter(Boolean).join(" "), options);
+  upsertSearchDocument(db, "listing", listingId, formatListingSearchText(row), options);
 }
 
 function escapeFtsPhrase(term: string): string {
@@ -472,20 +593,160 @@ export function rebuildAllSearchDocuments(db: AppDatabase): {
   return db.transaction(() => {
     db.raw.prepare("DELETE FROM search_documents").run();
     db.raw.prepare("DELETE FROM search_fts").run();
-    const options = { insertOnlyFts: true };
 
-    const productIds = db.raw
-      .prepare("SELECT id FROM products WHERE deleted_at IS NULL")
-      .all() as Array<{ id: string }>;
-    for (const row of productIds) {
-      rebuildProductSearchDocument(db, row.id, options);
+    const now = new Date().toISOString();
+    const insertDoc = db.raw.prepare(
+      `INSERT INTO search_documents (entity_type, entity_id, search_text, updated_at)
+       VALUES (?, ?, ?, ?)`
+    );
+    const insertFts = db.raw.prepare(
+      "INSERT INTO search_fts (entity_type, entity_id, search_text) VALUES (?, ?, ?)"
+    );
+    const writeSearchDoc = (
+      entityType: SearchEntityType,
+      entityId: string,
+      searchText: string
+    ) => {
+      const normalized = normalizeSearchText(searchText);
+      insertDoc.run(entityType, entityId, normalized, now);
+      if (normalized.length > 0) {
+        insertFts.run(entityType, entityId, normalized);
+      }
+    };
+
+    const prepareBigInt = (sql: string) => {
+      const stmt = db.raw.prepare(sql);
+      stmt.setReadBigInts(true);
+      return stmt;
+    };
+
+    let productCount = 0;
+    let specsCursor: ReturnType<typeof createSortedGroupCursor<ProductSpecSearchSource & { sort_key: bigint }>> | undefined;
+    let skusCursor: ReturnType<typeof createSortedGroupCursor<ProductSkuSearchSource & { sort_key: bigint }>> | undefined;
+    try {
+      const productsStmt = prepareBigInt(
+        `SELECT rowid AS sort_key, id, spu, name_zh, name_en, category, brand_model, supplier_name, notes
+         FROM products
+         WHERE deleted_at IS NULL
+         ORDER BY rowid ASC`
+      );
+      specsCursor = createSortedGroupCursor(
+        prepareBigInt(
+          `SELECT p.rowid AS sort_key, ps.spec_key, ps.spec_value, ps.unit
+           FROM product_specs ps
+           JOIN products p ON p.id = ps.product_id
+           WHERE p.deleted_at IS NULL
+           ORDER BY p.rowid ASC, ps.position ASC, ps.id ASC`
+        ).iterate() as IterableIterator<ProductSpecSearchSource & { sort_key: bigint }>,
+        (row) => row.sort_key
+      );
+      skusCursor = createSortedGroupCursor(
+        prepareBigInt(
+          `SELECT p.rowid AS sort_key, s.code, s.name, s.attributes_json
+           FROM skus s
+           JOIN products p ON p.id = s.product_id
+           WHERE p.deleted_at IS NULL
+           ORDER BY p.rowid ASC, s.created_at ASC, s.id ASC`
+        ).iterate() as IterableIterator<ProductSkuSearchSource & { sort_key: bigint }>,
+        (row) => row.sort_key
+      );
+      for (const product of productsStmt.iterate() as IterableIterator<ProductSearchSource & { sort_key: bigint }>) {
+        writeSearchDoc(
+          "product",
+          product.id,
+          formatProductSearchText(
+            product,
+            specsCursor.take(product.sort_key),
+            skusCursor.take(product.sort_key)
+          )
+        );
+        productCount += 1;
+      }
+    } finally {
+      specsCursor?.close();
+      skusCursor?.close();
     }
 
-    const assetIds = db.raw
-      .prepare("SELECT id FROM assets WHERE deleted_at IS NULL")
-      .all() as Array<{ id: string }>;
-    for (const row of assetIds) {
-      rebuildAssetSearchDocument(db, row.id, options);
+    let assetCount = 0;
+    const folderRows = db.raw
+      .prepare("SELECT id, name, parent_id FROM folders")
+      .all() as Array<{ id: string; name: string; parent_id: string | null }>;
+    const folderMap = new Map(folderRows.map((row) => [row.id, row]));
+    const resolveFolderNames = (folderId: string | null): string[] => {
+      if (!folderId) return [];
+      const names: string[] = [];
+      const visited = new Set<string>();
+      let cursor: string | null = folderId;
+      while (cursor && !visited.has(cursor)) {
+        visited.add(cursor);
+        const folder = folderMap.get(cursor);
+        if (!folder) break;
+        names.push(folder.name);
+        cursor = folder.parent_id;
+      }
+      return names;
+    };
+
+    let versionsCursor: ReturnType<typeof createSortedGroupCursor<AssetVersionSearchSource & { sort_key: bigint }>> | undefined;
+    let tagsCursor: ReturnType<typeof createSortedGroupCursor<AssetTagSearchSource & { sort_key: bigint }>> | undefined;
+    let productsByAssetCursor: ReturnType<typeof createSortedGroupCursor<AssetProductSearchSource & { sort_key: bigint }>> | undefined;
+    try {
+      const assetsStmt = prepareBigInt(
+        `SELECT rowid AS sort_key, id, name, original_filename, purpose, source, notes, folder_id
+         FROM assets
+         WHERE deleted_at IS NULL
+         ORDER BY rowid ASC`
+      );
+      versionsCursor = createSortedGroupCursor(
+        prepareBigInt(
+          `SELECT a.rowid AS sort_key, av.original_filename, av.change_note, av.prompt_text
+           FROM asset_versions av
+           JOIN assets a ON a.id = av.asset_id
+           WHERE a.deleted_at IS NULL
+           ORDER BY a.rowid ASC, av.version_no ASC, av.id ASC`
+        ).iterate() as IterableIterator<AssetVersionSearchSource & { sort_key: bigint }>,
+        (row) => row.sort_key
+      );
+      tagsCursor = createSortedGroupCursor(
+        prepareBigInt(
+          `SELECT a.rowid AS sort_key, t.name, t.dimension
+           FROM asset_tags at
+           JOIN tags t ON t.id = at.tag_id
+           JOIN assets a ON a.id = at.asset_id
+           WHERE a.deleted_at IS NULL
+           ORDER BY a.rowid ASC, t.dimension ASC, t.name ASC, t.id ASC`
+        ).iterate() as IterableIterator<AssetTagSearchSource & { sort_key: bigint }>,
+        (row) => row.sort_key
+      );
+      productsByAssetCursor = createSortedGroupCursor(
+        prepareBigInt(
+          `SELECT a.rowid AS sort_key, p.spu, p.name_zh, p.name_en, p.category, p.brand_model
+           FROM product_assets pa
+           JOIN products p ON p.id = pa.product_id
+           JOIN assets a ON a.id = pa.asset_id
+           WHERE a.deleted_at IS NULL AND p.deleted_at IS NULL
+           ORDER BY a.rowid ASC, p.id ASC`
+        ).iterate() as IterableIterator<AssetProductSearchSource & { sort_key: bigint }>,
+        (row) => row.sort_key
+      );
+      for (const asset of assetsStmt.iterate() as IterableIterator<AssetSearchSource & { sort_key: bigint }>) {
+        writeSearchDoc(
+          "asset",
+          asset.id,
+          formatAssetSearchText(
+            asset,
+            resolveFolderNames(asset.folder_id),
+            versionsCursor.take(asset.sort_key),
+            tagsCursor.take(asset.sort_key),
+            productsByAssetCursor.take(asset.sort_key)
+          )
+        );
+        assetCount += 1;
+      }
+    } finally {
+      versionsCursor?.close();
+      tagsCursor?.close();
+      productsByAssetCursor?.close();
     }
 
     const listingsTableExists = db.raw
@@ -493,18 +754,28 @@ export function rebuildAllSearchDocuments(db: AppDatabase): {
       .get() as { ok: number } | undefined;
     let listingCount = 0;
     if (listingsTableExists) {
-      const listingIds = db.raw
-        .prepare("SELECT id FROM listings WHERE deleted_at IS NULL")
-        .all() as Array<{ id: string }>;
-      for (const row of listingIds) {
-        rebuildListingSearchDocument(db, row.id, options);
+      const listingStmt = db.raw.prepare(
+        `SELECT
+           l.id, l.display_name, l.language, l.external_id, l.notes,
+           p.spu, p.name_zh, p.name_en,
+           s.name AS store_name, s.platform, s.market,
+           d.content_json
+         FROM listings l
+         JOIN products p ON p.id = l.product_id
+         JOIN stores s ON s.id = l.store_id
+         LEFT JOIN listing_pdp_drafts d ON d.listing_id = l.id
+         WHERE l.deleted_at IS NULL`
+      );
+
+      for (const listing of listingStmt.iterate() as IterableIterator<ListingSearchSource>) {
+        writeSearchDoc("listing", listing.id, formatListingSearchText(listing));
+        listingCount += 1;
       }
-      listingCount = listingIds.length;
     }
 
     return {
-      products: productIds.length,
-      assets: assetIds.length,
+      products: productCount,
+      assets: assetCount,
       listings: listingCount
     };
   });

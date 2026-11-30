@@ -9,7 +9,13 @@ import { batchOperateAssets, updateAsset } from "../../src/server/modules/assets
 import { createListing, softDeleteListing, updateListing } from "../../src/server/modules/listings/service.js";
 import { createStore, listStores, updateStore } from "../../src/server/modules/listings/stores.js";
 import type { UpdateProductInput } from "../../src/server/modules/products/service.js";
-import { rebuildAllSearchDocuments, type SearchEntityType } from "../../src/server/modules/search/service.js";
+import {
+  rebuildAllSearchDocuments,
+  rebuildAssetSearchDocument,
+  rebuildListingSearchDocument,
+  rebuildProductSearchDocument,
+  type SearchEntityType
+} from "../../src/server/modules/search/service.js";
 import {
   createFolder,
   createTag,
@@ -1032,5 +1038,216 @@ describe("Listing search index synchronization & app lifecycle", () => {
         expect(err).toMatchObject({ statusCode: 404, code: "NOT_FOUND" });
       }
     }
+  });
+
+  it("rebuilds all search documents with constant SQL prepare count and exact parity with single-entity rebuilds", async () => {
+    const { runtime } = await bootApp({ startWorker: false });
+    const csrfHeaders = { "x-assetnest-request": "1" };
+    const db = runtime.db;
+    const actor = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
+
+    const store = createStore(db, actor.id, {
+      name: "BatchSearchStore",
+      platform: "shopee",
+      market: "MY",
+      defaultLanguage: "en"
+    });
+    const rootFolder = createFolder(db, actor.id, { name: "BatchRootDir" });
+    const childFolder = createFolder(db, actor.id, { name: "BatchChildDir", parentId: rootFolder.id });
+    const tagA = createTag(db, actor.id, { dimension: "scene", name: "BatchStudioTagA" });
+    const tagB = createTag(db, actor.id, { dimension: "color", name: "BatchColorTagB" });
+
+    const seedBatch = async (index: number) => {
+      const prodRes = await runtime.app.inject({
+        method: "POST",
+        url: "/api/v1/products",
+        headers: csrfHeaders,
+        payload: {
+          spu: `SPU-BATCH-${index}`,
+          nameZh: `批量商品${index}`,
+          nameEn: `BatchProduct${index}`,
+          category: "Lighting",
+          brandModel: `BM-${index}`,
+          supplierName: `Supplier${index}`,
+          notes: `ProdNote${index}`,
+          specs: [
+            { specKey: `LateSpec${index}`, specValue: "later", unit: "W", position: 10 },
+            { specKey: `FirstSpec${index}`, specValue: "earlier", unit: "V", position: 0 }
+          ]
+        }
+      });
+      expect(prodRes.statusCode).toBe(201);
+      const productId = (prodRes.json() as ProductDetail).id;
+
+      for (const suffix of ["A", "B"]) {
+        const skuRes = await runtime.app.inject({
+          method: "POST",
+          url: `/api/v1/products/${productId}/skus`,
+          headers: csrfHeaders,
+          payload: {
+            code: `SKU-BATCH-${index}-${suffix}`,
+            name: `SkuName${index}${suffix}`,
+            attributes: { color: `Color${index}${suffix}` }
+          }
+        });
+        expect(skuRes.statusCode).toBe(201);
+      }
+
+      const boundary = `----AssetNestBatchSearchBoundary${index}`;
+      const uploadPayload = [
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="folderId"`,
+        "",
+        childFolder.id,
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="productIds"`,
+        "",
+        JSON.stringify([productId]),
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="tagIds"`,
+        "",
+        JSON.stringify([tagA.id, tagB.id]),
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="purpose"`,
+        "",
+        "main_image",
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="notes"`,
+        "",
+        `AssetNote${index}`,
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="promptText"`,
+        "",
+        `PromptToken${index}`,
+        `--${boundary}`,
+        `Content-Disposition: form-data; name="files"; filename="batch-asset-${index}.txt"`,
+        "Content-Type: text/plain",
+        "",
+        `content-${index}`,
+        `--${boundary}--`,
+        ""
+      ].join("\r\n");
+      const upRes = await runtime.app.inject({
+        method: "POST",
+        url: "/api/v1/assets/upload",
+        headers: { ...csrfHeaders, "content-type": `multipart/form-data; boundary=${boundary}` },
+        payload: uploadPayload
+      });
+      expect(upRes.statusCode).toBe(201);
+      const assetId = (upRes.json().items as Array<{ id: string }>)[0]!.id;
+
+      const listing = createListing(db, actor.id, {
+        productId,
+        storeId: store.id,
+        displayName: `BatchListing${index}`,
+        language: "en",
+        externalId: `EXT-${index}`,
+        notes: `ListingNote${index}`
+      });
+      const pdpRes = await runtime.app.inject({
+        method: "PUT",
+        url: `/api/v1/listings/${listing.id}/pdp/draft`,
+        headers: csrfHeaders,
+        payload: {
+          language: "en",
+          content: {
+            title: `PdpTitle${index}`,
+            shortDescription: `PdpShort${index}`,
+            bullets: [`BulletAlpha${index}`, `BulletBeta${index}`],
+            fullDescription: `PdpFull${index}`,
+            seoKeywords: `SeoKey${index}`
+          }
+        }
+      });
+      expect(pdpRes.statusCode).toBe(200);
+
+      return { productId, assetId, listingId: listing.id };
+    };
+
+    const readDocsSnapshot = () =>
+      db.raw
+        .prepare(
+          "SELECT entity_type, entity_id, search_text FROM search_documents ORDER BY entity_type ASC, entity_id ASC"
+        )
+        .all() as Array<{ entity_type: string; entity_id: string; search_text: string }>;
+
+    // Measure prepare count with 1 set of entities
+    const first = await seedBatch(1);
+    const prepareSpy = vi.spyOn(db.raw, "prepare");
+    let prepareCountSmall = 0;
+    try {
+      prepareSpy.mockClear();
+      expect(rebuildAllSearchDocuments(db)).toEqual({ products: 1, assets: 1, listings: 1 });
+      prepareCountSmall = prepareSpy.mock.calls.length;
+    } finally {
+      prepareSpy.mockRestore();
+    }
+
+    // Seed 4 more full sets + soft-deleted listing & legacy non-string PDP JSON row
+    const seeded = [first];
+    for (let i = 2; i <= 5; i += 1) {
+      seeded.push(await seedBatch(i));
+    }
+    db.raw
+      .prepare("UPDATE listing_pdp_drafts SET content_json = ? WHERE listing_id = ?")
+      .run(
+        JSON.stringify({
+          title: 91,
+          shortDescription: true,
+          bullets: ["LegacyTextBullet", 42],
+          fullDescription: "LegacyDesc",
+          seoKeywords: "LegacySeo"
+        }),
+        seeded[4]!.listingId
+      );
+    const trashedListing = createListing(db, actor.id, {
+      productId: first.productId,
+      storeId: store.id,
+      displayName: "BatchTrashedListing",
+      language: "en"
+    });
+    softDeleteListing(db, actor.id, trashedListing.id);
+
+    // Baseline: rebuild every live entity individually via single-entity helpers
+    db.raw.prepare("DELETE FROM search_documents").run();
+    db.raw.prepare("DELETE FROM search_fts").run();
+    for (const item of seeded) {
+      rebuildProductSearchDocument(db, item.productId);
+      rebuildAssetSearchDocument(db, item.assetId);
+      rebuildListingSearchDocument(db, item.listingId);
+    }
+    const expectedDocs = readDocsSnapshot();
+
+    // Full batch rebuild must execute the EXACT same constant number of prepare calls as 1 entity set
+    const prepareSpyLarge = vi.spyOn(db.raw, "prepare");
+    try {
+      prepareSpyLarge.mockClear();
+      expect(rebuildAllSearchDocuments(db)).toEqual({ products: 5, assets: 5, listings: 5 });
+      expect(prepareSpyLarge.mock.calls.length).toBe(prepareCountSmall);
+      expect(prepareCountSmall).toBeLessThanOrEqual(16);
+    } finally {
+      prepareSpyLarge.mockRestore();
+    }
+
+    // Exact byte-for-byte parity with single-entity rebuilds (including spec position ordering!)
+    expect(readDocsSnapshot()).toEqual(expectedDocs);
+
+    // FTS indexes nested folder ancestors, ordered specs, tags, prompt, SKUs, legacy PDP values, and PDP bullets
+    const matchFts = db.raw.prepare(
+      "SELECT entity_type, entity_id FROM search_fts WHERE search_fts MATCH ? ORDER BY entity_type ASC, entity_id ASC"
+    );
+    expect(matchFts.all('"BatchRootDir"')).toHaveLength(5);
+    expect(matchFts.all('"BatchStudioTagA"')).toHaveLength(5);
+    expect(matchFts.all('"BatchColorTagB"')).toHaveLength(5);
+    expect(matchFts.all('"PromptToken4"')).toEqual([{ entity_type: "asset", entity_id: seeded[3]!.assetId }]);
+    expect(matchFts.all('"SKU-BATCH-5-B"')).toEqual([{ entity_type: "product", entity_id: seeded[4]!.productId }]);
+    expect(matchFts.all('"FirstSpec2 earlier V LateSpec2"')).toEqual([
+      { entity_type: "product", entity_id: seeded[1]!.productId }
+    ]);
+    expect(matchFts.all('"BulletBeta3"')).toEqual([{ entity_type: "listing", entity_id: seeded[2]!.listingId }]);
+    expect(matchFts.all('"91 true LegacyTextBullet 42"')).toEqual([
+      { entity_type: "listing", entity_id: seeded[4]!.listingId }
+    ]);
+    expect(matchFts.all('"BatchTrashedListing"')).toEqual([]);
   });
 });
