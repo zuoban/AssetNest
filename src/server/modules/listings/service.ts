@@ -176,6 +176,10 @@ export function listListings(
        WHERE ${whereSql}`
     )
     .get(...params) as { count: number };
+  const total = Number(countRow.count ?? 0);
+  if (query.page > Math.ceil(total / query.pageSize)) {
+    return { items: [], total, page: query.page, pageSize: query.pageSize };
+  }
 
   const offset = (query.page - 1) * query.pageSize;
   const rows = db.raw
@@ -189,7 +193,7 @@ export function listListings(
 
   return {
     items: rows.map(mapListingSummary),
-    total: Number(countRow.count ?? 0),
+    total,
     page: query.page,
     pageSize: query.pageSize
   };

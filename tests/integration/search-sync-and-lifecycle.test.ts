@@ -98,6 +98,77 @@ afterEach(async () => {
 });
 
 describe("Listing search index synchronization & app lifecycle", () => {
+  it("skips pagination queries for empty and out-of-range product and listing pages", async () => {
+    const { runtime: { app, db } } = await bootApp();
+    const { id: actorId } = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
+    const { id: storeId } = createStore(db, actorId, {
+      name: "Pagination Store", platform: "shopee", market: "PH", defaultLanguage: "en"
+    });
+    const createFixture = (spu: string) => {
+      const product = createProduct(db, actorId, { spu, nameZh: spu, category: spu, status: "draft" });
+      const listing = createListing(db, actorId, { displayName: spu, productId: product.id, storeId, status: "draft" });
+      return { product, listing };
+    };
+    const first = createFixture("PAGE-A");
+    const second = createFixture("PAGE-B");
+    const newest = createFixture("PAGE-C");
+    const earlier = "2026-01-01T00:00:00.000Z";
+    const later = "2026-01-02T00:00:00.000Z";
+    const setProductTime = db.raw.prepare("UPDATE products SET updated_at = ? WHERE id = ?");
+    const setListingTimes = db.raw.prepare("UPDATE listings SET created_at = ?, updated_at = ? WHERE id = ?");
+    for (const { product, listing } of [first, second]) {
+      setProductTime.run(earlier, product.id);
+      setListingTimes.run(earlier, later, listing.id);
+    }
+    setProductTime.run(later, newest.product.id);
+    setListingTimes.run(later, later, newest.listing.id);
+
+    const prepare = vi.spyOn(db.raw, "prepare");
+    const paginationSql = expect.stringMatching(/\bLIMIT\s+\?\s+OFFSET\s+\?/i);
+    try {
+      for (const { resource, ids, filter } of [
+        {
+          resource: "products",
+          ids: [newest.product.id, ...[first.product.id, second.product.id].sort().reverse()],
+          filter: "category=PAGE-A"
+        },
+        {
+          resource: "listings",
+          ids: [newest.listing.id, ...[first.listing.id, second.listing.id].sort().reverse()],
+          filter: `productId=${first.product.id}`
+        }
+      ]) {
+        const url = `/api/v1/${resource}`;
+        for (const [index, expectedIds] of [ids.slice(0, 2), ids.slice(2)].entries()) {
+          const page = index + 1;
+          prepare.mockClear();
+          const response = await app.inject({ method: "GET", url: `${url}?page=${page}&pageSize=2` });
+          expect(response.statusCode).toBe(200);
+          const body = response.json<{ total: number; page: number; pageSize: number; items: Array<{ id: string }> }>();
+          expect(body).toMatchObject({ total: 3, page, pageSize: 2 });
+          expect(body.items.map((item) => item.id)).toEqual(expectedIds);
+          expect(prepare).toHaveBeenCalledWith(paginationSql);
+        }
+
+        for (const { page, pageSize, total, filters } of [
+          { page: 100000000000000000, pageSize: 100, total: 3, filters: "" },
+          { page: 3, pageSize: 2, total: 3, filters: "" },
+          { page: 2, pageSize: 1, total: 1, filters: `&${filter}` },
+          { page: 1, pageSize: 1, total: 0, filters: "&status=archived" }
+        ]) {
+          prepare.mockClear();
+          const requestUrl = `${url}?page=${page}&pageSize=${pageSize}${filters}`;
+          const response = await app.inject({ method: "GET", url: requestUrl });
+          expect(response.statusCode, requestUrl).toBe(200);
+          expect(response.json()).toEqual({ items: [], total, page, pageSize });
+          expect(prepare).not.toHaveBeenCalledWith(paginationSql);
+        }
+      }
+    } finally {
+      prepare.mockRestore();
+    }
+  });
+
   it("rebuilds only affected search documents on product updates and syncs active listings on store updates", async () => {
     const { runtime } = await bootApp();
     const csrfHeaders = { "x-assetnest-request": "1" };

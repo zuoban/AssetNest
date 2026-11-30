@@ -284,6 +284,10 @@ export function listProducts(
   const countRow = db.raw
     .prepare(`SELECT COUNT(*) AS count FROM products p WHERE ${whereSql}`)
     .get(...params) as { count: number };
+  const total = Number(countRow.count ?? 0);
+  if (query.page > Math.ceil(total / query.pageSize)) {
+    return { items: [], total, page: query.page, pageSize: query.pageSize };
+  }
 
   const offset = (query.page - 1) * query.pageSize;
   const rows = db.raw
@@ -304,7 +308,7 @@ export function listProducts(
 
   return {
     items: rows.map(mapProductSummary),
-    total: Number(countRow.count ?? 0),
+    total,
     page: query.page,
     pageSize: query.pageSize
   };
