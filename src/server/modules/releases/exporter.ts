@@ -12,7 +12,7 @@ import { getCurrentSchemaVersion } from "../../db/migrator.js";
 import { AppError } from "../../http/errors.js";
 import type { StorageRegistry } from "../../storage/registry.js";
 import { enqueueJob } from "../jobs/service.js";
-import type { JobContext, JobWorker } from "../jobs/worker.js";
+import { JobCancelledError, type JobContext, type JobWorker } from "../jobs/worker.js";
 import { parsePdpContentJson } from "../listings/pdp.js";
 import { recordActivity } from "../system/activity.js";
 import { getAppSettings } from "../system/service.js";
@@ -141,28 +141,47 @@ export async function executeReleaseExportJob(
 
   const exportRow = db.raw
     .prepare("SELECT id, file_path, file_name FROM exports WHERE id = ?")
-    .get(exportId) as { id: string; file_path: string; file_name: string } | undefined;
+    .get(exportId) as { id: string; file_path: string | null; file_name: string } | undefined;
   if (!exportRow) {
     throw new Error(`导出记录 ${exportId} 不存在`);
   }
 
-  const detail = getReleaseDetail(db, releaseId);
-  const snapshot = detail.snapshot as unknown as ReleaseSnapshotData;
   const exportsDir = getExportsDir(config);
-  await fsp.mkdir(exportsDir, { recursive: true });
+  const previousRelPath = exportRow.file_path;
+  const attemptToken = crypto.randomUUID();
+  const tempZipPath = path.join(exportsDir, `.${exportId}-${attemptToken}.zip.tmp`);
+  const publishedRelPath = `${exportId}-${attemptToken}.zip`;
+  const publishedZipPath = resolveExportZipPath(config, publishedRelPath);
+  let renamed = false;
+  let committed = false;
+  let zipOutputStream: Readable | undefined;
+  let zipPipelinePromise: Promise<void> | undefined;
+  let abortZip: ((err: unknown) => void) | undefined;
+  const activeStreams = new Set<Readable>();
 
-  const finalZipPath = resolveExportZipPath(config, exportRow.file_path);
-  const tempZipPath = path.join(exportsDir, `.${exportId}-${crypto.randomUUID()}.zip.tmp`);
-
-  const startNow = new Date().toISOString();
-  db.raw
-    .prepare("UPDATE exports SET status = 'running', last_error = NULL, updated_at = ? WHERE id = ?")
-    .run(startNow, exportId);
-
-  const totalItems = detail.assets.length + 2;
-  ctx.updateProgress({ stage: "preparing_release_export", current: 0, total: totalItems });
+  const destroyActiveStreams = () => {
+    for (const stream of activeStreams) {
+      stream.destroy();
+    }
+    activeStreams.clear();
+  };
+  const onContextAbort = () => abortZip?.(new JobCancelledError());
+  ctx.signal.addEventListener("abort", onContextAbort, { once: true });
 
   try {
+    ctx.throwIfCancelled();
+    const startNow = new Date().toISOString();
+    db.raw
+      .prepare("UPDATE exports SET status = 'running', last_error = NULL, updated_at = ? WHERE id = ?")
+      .run(startNow, exportId);
+
+    const detail = getReleaseDetail(db, releaseId);
+    const snapshot = detail.snapshot as unknown as ReleaseSnapshotData;
+    const totalItems = detail.assets.length + 2;
+    ctx.updateProgress({ stage: "preparing_release_export", current: 0, total: totalItems });
+    await fsp.mkdir(exportsDir, { recursive: true });
+    ctx.throwIfCancelled();
+
     // Resolve current physical location for every release_asset (automatically follows storage migration)
     const fileLocStmt = db.raw.prepare(
       `SELECT f.id AS file_id, f.storage_id, f.object_key, f.sha256, f.size_bytes, f.state
@@ -198,19 +217,29 @@ export async function executeReleaseExportJob(
 
     const zipFile = new yazl.ZipFile();
     const zipOutput = zipFile.outputStream as Readable;
+    zipOutputStream = zipOutput;
+    const streamAbortController = new AbortController();
+    let zipAbortError: Error | undefined;
     let completedCount = 0;
-    const lazyStreams: Readable[] = [];
-    const abortZip = (err: Error) => {
-      if (!zipOutput.destroyed) {
-        zipOutput.destroy(err);
+
+    abortZip = (err) => {
+      if (zipAbortError) return;
+      zipAbortError = err instanceof Error ? err : new Error(String(err));
+      streamAbortController.abort(zipAbortError);
+      // Stop yazl from advancing to another entry during teardown.
+      if (!(zipFile as unknown as { errored: boolean }).errored) {
+        zipFile.emit("error", zipAbortError);
       }
-      for (const stream of lazyStreams) {
-        if (!stream.destroyed) {
-          stream.destroy();
-        }
-      }
+      destroyActiveStreams();
+      zipOutput.destroy(zipAbortError);
     };
     zipFile.on("error", abortZip);
+
+    const writer = fs.createWriteStream(tempZipPath);
+    zipPipelinePromise = pipeline(zipOutput, writer).catch((pipeErr) => {
+      abortZip?.(pipeErr);
+      throw zipAbortError ?? pipeErr;
+    });
 
     // Lazy sequential streaming: each generator only starts reading when yazl pulls it,
     // keeping memory constant regardless of total media volume.
@@ -222,16 +251,32 @@ export async function executeReleaseExportJob(
       const lazyStream = Readable.from(
         (async function* () {
           ctx.throwIfCancelled();
-          const readRes = await provider.get(loc.object_key, { signal: ctx.signal });
+          const { stream: sourceStream } = await provider.get(loc.object_key, {
+            signal: streamAbortController.signal
+          });
+          activeStreams.add(sourceStream);
+          // A provider may return a stream after cancellation, before iteration attaches its listener.
+          sourceStream.on("error", () => {});
           const hash = crypto.createHash("sha256");
           let actualBytes = 0;
 
-          for await (const chunk of readRes.stream) {
-            ctx.throwIfCancelled();
-            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-            actualBytes += buf.length;
-            hash.update(buf);
-            yield buf;
+          try {
+            streamAbortController.signal.throwIfAborted();
+            for await (const chunk of sourceStream) {
+              ctx.throwIfCancelled();
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+              actualBytes += buf.length;
+              if (actualBytes > expectedSize) {
+                throw new Error(
+                  `导出完整性校验失败（${asset.exportRelativePath}: expected size=${expectedSize}, actual size=${actualBytes}）`
+                );
+              }
+              hash.update(buf);
+              yield buf;
+            }
+          } finally {
+            activeStreams.delete(sourceStream);
+            sourceStream.destroy();
           }
 
           const actualSha = hash.digest("hex");
@@ -249,7 +294,10 @@ export async function executeReleaseExportJob(
           });
         })()
       );
-      lazyStreams.push(lazyStream);
+      activeStreams.add(lazyStream);
+      const untrack = () => activeStreams.delete(lazyStream);
+      lazyStream.once("end", untrack);
+      lazyStream.once("close", untrack);
       lazyStream.on("error", abortZip);
 
       // Store compressed=false for already-compressed media (jpg/png/webp/mp4) for speed & low CPU
@@ -364,28 +412,41 @@ export async function executeReleaseExportJob(
     zipFile.addBuffer(Buffer.from(JSON.stringify(manifest, null, 2) + "\n", "utf8"), "manifest.json");
     zipFile.end();
 
-    const writer = fs.createWriteStream(tempZipPath);
-    await pipeline(zipFile.outputStream, writer);
+    await zipPipelinePromise;
+    ctx.throwIfCancelled();
 
     const stat = await fsp.stat(tempZipPath);
-    await fsp.rename(tempZipPath, finalZipPath);
+    ctx.throwIfCancelled();
+    await fsp.rename(tempZipPath, publishedZipPath);
+    renamed = true;
 
     const settings = getAppSettings(db, config.app.timezone);
     const ttlHours = Math.max(1, settings.exportTtlHours || 72);
     const expiresAt = new Date(Date.now() + ttlHours * 3600 * 1000).toISOString();
     const finishNow = new Date().toISOString();
 
+    ctx.throwIfCancelled();
     db.raw
       .prepare(
         `UPDATE exports
          SET status = 'ready',
+             file_path = ?,
              size_bytes = ?,
              expires_at = ?,
              last_error = NULL,
              updated_at = ?
          WHERE id = ?`
       )
-      .run(stat.size, expiresAt, finishNow, exportId);
+      .run(publishedRelPath, stat.size, expiresAt, finishNow, exportId);
+    committed = true;
+
+    if (previousRelPath && previousRelPath !== publishedRelPath) {
+      try {
+        await fsp.rm(resolveExportZipPath(config, previousRelPath), { force: true });
+      } catch {
+        // Keep the committed export ready if resolving or removing the previous file fails.
+      }
+    }
 
     ctx.updateProgress({ stage: "completed", current: totalItems, total: totalItems });
 
@@ -398,13 +459,21 @@ export async function executeReleaseExportJob(
       assetCount: detail.assets.length
     };
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    const failNow = new Date().toISOString();
-    db.raw
-      .prepare("UPDATE exports SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?")
-      .run(message, failNow, exportId);
-    await fsp.rm(tempZipPath, { force: true }).catch(() => {});
+    abortZip?.(err);
+    await zipPipelinePromise?.catch(() => {});
+    if (!committed) {
+      await fsp.rm(renamed ? publishedZipPath : tempZipPath, { force: true }).catch(() => {});
+      const message = err instanceof Error ? err.message : String(err);
+      const failNow = new Date().toISOString();
+      db.raw
+        .prepare("UPDATE exports SET status = 'failed', last_error = ?, updated_at = ? WHERE id = ?")
+        .run(message, failNow, exportId);
+    }
     throw err;
+  } finally {
+    ctx.signal.removeEventListener("abort", onContextAbort);
+    zipOutputStream?.on("error", () => {});
+    destroyActiveStreams();
   }
 }
 

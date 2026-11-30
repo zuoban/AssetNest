@@ -4,7 +4,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { buffer } from "node:stream/consumers";
 import sharp from "sharp";
 import yauzl from "yauzl";
@@ -163,7 +163,7 @@ async function waitForJob(
     });
     expect(res.statusCode).toBe(200);
     const job = res.json();
-    if (job.status === "succeeded" || job.status === "failed" || job.status === "canceled") {
+    if (job.status === "succeeded" || job.status === "failed" || job.status === "cancelled") {
       return job;
     }
     await new Promise((r) => setTimeout(r, 40));
@@ -1487,6 +1487,162 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
         jobId, status: "ready", lastError: null
       });
     }
+  });
+
+  it("cancels and retries release exports before and after publishing the ZIP", async () => {
+    const { runtime, authHeaders, dataDir } = await bootApp();
+    const { app, db, storageRegistry } = runtime;
+    async function request<T>(
+      method: "GET" | "POST" | "PUT", url: string, status: number, payload?: Record<string, unknown>
+    ): Promise<T> {
+      const response = await app.inject({ method, url, headers: authHeaders, payload });
+      expect(response.statusCode, `${method} ${url}`).toBe(status);
+      return response.json<T>();
+    }
+
+    const store = await request<StoreRecord>("POST", "/api/v1/stores", 201, {
+      name: "Export Stream Store", platform: "amazon", market: "US", defaultLanguage: "en"
+    });
+    const product = await request<ProductDetail>("POST", "/api/v1/products", 201, {
+      spu: "EXPORT-STREAM", nameZh: "流式导出", status: "active"
+    });
+    const listing = await request<ListingDetail>("POST", "/api/v1/listings", 201, {
+      productId: product.id, storeId: store.id, displayName: "Export Stream", language: "en"
+    });
+    const png = await makePng(12, 34, 56);
+    const asset = await uploadAsset(runtime, authHeaders, { filename: "export.png", data: png, productId: product.id });
+    await request("PUT", `/api/v1/listings/${listing.id}/asset-sets/carousel`, 200, {
+      items: [{ assetVersionId: asset.currentVersionId }]
+    });
+    const release = await request<ReleaseDetail>("POST", `/api/v1/listings/${listing.id}/releases`, 201, {
+      isDraftPackage: true
+    });
+    expect(release.assets).toHaveLength(1);
+
+    const exportsUrl = `/api/v1/releases/${release.id}/exports`;
+    const exportsDir = path.join(dataDir, "exports");
+    const enqueue = () => request<{ exportRecord: ExportRecord; job: JobRecord }>("POST", exportsUrl, 202);
+    const history = async (id: string) =>
+      (await request<PaginatedResponse<ExportRecord>>("GET", exportsUrl, 200)).items.find((item) => item.id === id);
+    const getExportPath = (id: string) =>
+      (db.raw.prepare("SELECT file_path FROM exports WHERE id = ?").get(id) as { file_path: string | null }).file_path;
+    const expectDownload = async (id: string) => {
+      const download = await app.inject({ method: "GET", url: `/api/v1/exports/${id}/download`, headers: authHeaders });
+      expect(download.statusCode).toBe(200);
+      const entries = await readZipEntries(download.rawPayload);
+      expect(entries.get(release.assets[0]!.exportRelativePath)).toEqual(png);
+      expect(entries.has("manifest.json")).toBe(true);
+    };
+    const local = storageRegistry.require("local");
+    const originalGet = local.get.bind(local);
+    const stalledStream = new PassThrough();
+    stalledStream.write(png.subarray(0, 16));
+    let signal: AbortSignal | undefined;
+
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const get = vi.spyOn(local, "get").mockImplementation(async (key, options) => {
+      if (key !== buildOriginalObjectKey(asset.sha256) || !options?.signal) {
+        return originalGet(key, options);
+      }
+      signal = options.signal;
+      return { stream: stalledStream, size: png.length };
+    });
+    let cancelled: Awaited<ReturnType<typeof enqueue>>;
+    try {
+      cancelled = await enqueue();
+      await vi.waitFor(() => {
+        expect(signal?.aborted).toBe(false);
+        expect(stalledStream.readableLength).toBe(0);
+        expect(stalledStream.destroyed).toBe(false);
+      });
+      const cancellation = await request<JobRecord>("POST", `/api/v1/jobs/${cancelled.job.id}/cancel`, 200);
+      expect(cancellation).toMatchObject({ status: "running", cancelRequested: true });
+      // Drive the worker's cancellation heartbeat while leaving stream I/O and polling on real time.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(signal?.aborted).toBe(true);
+      expect(stalledStream.destroyed).toBe(true);
+      expect((await waitForJob(runtime, authHeaders, cancelled.job.id, 2000)).status).toBe("cancelled");
+      expect(await history(cancelled.exportRecord.id)).toMatchObject({ status: "failed", sizeBytes: null });
+      expect(await fsp.readdir(exportsDir)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+      get.mockRestore();
+      stalledStream.destroy();
+    }
+
+    const { job, exportRecord } = cancelled;
+    expect(await request<JobRecord>("POST", `/api/v1/jobs/${job.id}/retry`, 200)).toMatchObject({ status: "queued" });
+    expect((await waitForJob(runtime, authHeaders, job.id)).status).toBe("succeeded");
+    expect(await history(exportRecord.id)).toMatchObject({ status: "ready", lastError: null });
+    await expectDownload(exportRecord.id);
+    const firstRelPath = getExportPath(exportRecord.id);
+
+    const originalStat = fsp.stat.bind(fsp);
+    const stat = vi.spyOn(fsp, "stat").mockImplementation(async (file, options) => {
+      const result = await originalStat(file, options);
+      if (typeof file === "string" && path.dirname(file) === exportsDir && file.endsWith(".zip.tmp")) {
+        db.raw.prepare(
+          `UPDATE jobs SET cancel_requested = 1 WHERE id = (
+             SELECT job_id FROM exports WHERE ? GLOB '.' || id || '-*.zip.tmp'
+           )`
+        ).run(path.basename(file));
+      }
+      return result;
+    });
+    const rename = vi.spyOn(fsp, "rename");
+    let late: Awaited<ReturnType<typeof enqueue>>;
+    try {
+      late = await enqueue();
+      expect((await waitForJob(runtime, authHeaders, late.job.id, 2000)).status).toBe("cancelled");
+      expect(rename.mock.calls.some(([source]) =>
+        typeof source === "string" && source.startsWith(path.join(exportsDir, `.${late.exportRecord.id}-`))
+      )).toBe(false);
+      expect(await history(late.exportRecord.id)).toMatchObject({ status: "failed", sizeBytes: null });
+      expect(await fsp.readdir(exportsDir)).toEqual([firstRelPath]);
+    } finally {
+      rename.mockRestore();
+      stat.mockRestore();
+    }
+
+    const { id: lateExportId } = late.exportRecord;
+    const retryUrl = `/api/v1/jobs/${late.job.id}/retry`;
+    const previousRelPath = `${lateExportId}.zip`;
+    const previousZipPath = path.join(exportsDir, previousRelPath);
+    const previousZip = await buildZipBuffer([{ name: "previous.txt", data: Buffer.from("previous attempt") }]);
+    db.raw.prepare("UPDATE exports SET file_path = ? WHERE id = ?").run(previousRelPath, lateExportId);
+    await fsp.writeFile(previousZipPath, previousZip);
+
+    const originalRename = fsp.rename.bind(fsp);
+    let cancelledRelPath: string | undefined;
+    const renameAndCancel = vi.spyOn(fsp, "rename").mockImplementation(async (source, destination) => {
+      await originalRename(source, destination);
+      if (typeof source === "string" && typeof destination === "string" &&
+          source.startsWith(path.join(exportsDir, `.${lateExportId}-`))) {
+        cancelledRelPath = path.basename(destination);
+        db.raw.prepare("UPDATE jobs SET cancel_requested = 1 WHERE id = ?").run(late.job.id);
+      }
+    });
+    const attemptPathPattern = new RegExp(`^${lateExportId}-[0-9a-f-]{36}\\.zip$`);
+    try {
+      expect(await request<JobRecord>("POST", retryUrl, 200)).toMatchObject({ status: "queued" });
+      expect((await waitForJob(runtime, authHeaders, late.job.id)).status).toBe("cancelled");
+      expect(cancelledRelPath).toMatch(attemptPathPattern);
+      expect(await history(lateExportId)).toMatchObject({ status: "failed", sizeBytes: null });
+      expect(getExportPath(lateExportId)).toBe(previousRelPath);
+      expect(await fsp.readFile(previousZipPath)).toEqual(previousZip);
+      expect((await fsp.readdir(exportsDir)).sort()).toEqual([firstRelPath, previousRelPath].sort());
+    } finally {
+      renameAndCancel.mockRestore();
+    }
+
+    expect(await request<JobRecord>("POST", retryUrl, 200)).toMatchObject({ status: "queued" });
+    expect((await waitForJob(runtime, authHeaders, late.job.id)).status).toBe("succeeded");
+    expect(await history(lateExportId)).toMatchObject({ status: "ready", lastError: null });
+    const publishedRelPath = getExportPath(lateExportId);
+    expect(publishedRelPath).toMatch(attemptPathPattern);
+    expect(publishedRelPath).not.toBe(cancelledRelPath);
+    expect((await fsp.readdir(exportsDir)).sort()).toEqual([firstRelPath, publishedRelPath].sort());
+    await expectDownload(lateExportId);
   });
 
   it("AC-11: protects release-referenced trashed assets from GC while purging expired export ZIPs without harming immutable releases", async () => {
