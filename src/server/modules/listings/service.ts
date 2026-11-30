@@ -14,7 +14,7 @@ import { recordActivity } from "../system/activity.js";
 import { ASSET_SET_KINDS, ensureListingAssetSetsInTx } from "./asset-sets.js";
 import { createEmptyPdpContent, parsePdpContentJson } from "./pdp.js";
 
-interface ListingSummaryRow {
+interface ListingMetadataRow {
   id: string;
   product_id: string;
   product_spu: string;
@@ -28,8 +28,11 @@ interface ListingSummaryRow {
   language: string;
   external_id: string | null;
   external_url: string | null;
-  status: ListingStatus;
   notes: string;
+}
+
+interface ListingSummaryRow extends ListingMetadataRow {
+  status: ListingStatus;
   sku_count: number;
   carousel_count: number;
   detail_count: number;
@@ -62,8 +65,7 @@ function safeParseAttributes(raw: string): Record<string, string> {
   }
 }
 
-function mapListingSummary(row: ListingSummaryRow): ListingSummary {
-  const pdpTitle = row.pdp_content_json ? parsePdpContentJson(row.pdp_content_json).title : "";
+function mapListingMetadata(row: ListingMetadataRow) {
   return {
     id: row.id,
     productId: row.product_id,
@@ -78,8 +80,15 @@ function mapListingSummary(row: ListingSummaryRow): ListingSummary {
     language: row.language,
     externalId: row.external_id,
     externalUrl: row.external_url,
+    notes: row.notes
+  };
+}
+
+function mapListingSummary(row: ListingSummaryRow): ListingSummary {
+  const pdpTitle = row.pdp_content_json ? parsePdpContentJson(row.pdp_content_json).title : "";
+  return {
+    ...mapListingMetadata(row),
     status: row.status,
-    notes: row.notes,
     skuCount: Number(row.sku_count ?? 0),
     carouselCount: Number(row.carousel_count ?? 0),
     detailCount: Number(row.detail_count ?? 0),
@@ -92,12 +101,19 @@ function mapListingSummary(row: ListingSummaryRow): ListingSummary {
   };
 }
 
-const LISTING_SUMMARY_SELECT = `
-  SELECT
+const LISTING_METADATA_COLUMNS = `
     l.id, l.product_id, p.spu AS product_spu, p.name_zh AS product_name_zh, p.name_en AS product_name_en,
     l.store_id, s.name AS store_name, s.platform, s.market,
-    l.display_name, l.language, l.external_id, l.external_url,
-    l.status, l.notes, l.created_at, l.updated_at,
+    l.display_name, l.language, l.external_id, l.external_url, l.notes`;
+
+const LISTING_RELATIONS = `
+  FROM listings l
+  JOIN products p ON p.id = l.product_id
+  JOIN stores s ON s.id = l.store_id`;
+
+const LISTING_SUMMARY_SELECT = `
+  SELECT ${LISTING_METADATA_COLUMNS},
+    l.status, l.created_at, l.updated_at,
     (SELECT COUNT(*) FROM listing_skus ls WHERE ls.listing_id = l.id) AS sku_count,
     (SELECT COUNT(*) FROM asset_set_items asi JOIN asset_sets aset ON aset.id = asi.set_id WHERE aset.listing_id = l.id AND aset.kind = 'carousel') AS carousel_count,
     (SELECT COUNT(*) FROM asset_set_items asi JOIN asset_sets aset ON aset.id = asi.set_id WHERE aset.listing_id = l.id AND aset.kind = 'detail') AS detail_count,
@@ -111,9 +127,7 @@ const LISTING_SUMMARY_SELECT = `
     (SELECT COUNT(*) FROM asset_set_items asi JOIN asset_sets aset ON aset.id = asi.set_id WHERE aset.listing_id = l.id AND aset.kind = 'video') AS video_count,
     (SELECT COUNT(*) FROM pdp_versions pv WHERE pv.listing_id = l.id) AS pdp_version_count,
     d.content_json AS pdp_content_json
-  FROM listings l
-  JOIN products p ON p.id = l.product_id
-  JOIN stores s ON s.id = l.store_id
+  ${LISTING_RELATIONS}
   LEFT JOIN listing_pdp_drafts d ON d.listing_id = l.id
 `;
 
@@ -208,6 +222,32 @@ export function getListingDetail(db: AppDatabase, listingId: string): ListingDet
     throw new AppError(404, "NOT_FOUND", "上架链接不存在或已移入回收站");
   }
 
+  return {
+    ...mapListingSummary(row),
+    skus: getListingSkus(db, listingId)
+  };
+}
+
+export function getListingForRelease(db: AppDatabase, listingId: string) {
+  const row = db.raw
+    .prepare(
+      `SELECT ${LISTING_METADATA_COLUMNS}
+       ${LISTING_RELATIONS}
+       WHERE l.id = ? AND l.deleted_at IS NULL`
+    )
+    .get(listingId) as unknown as ListingMetadataRow | undefined;
+
+  if (!row) {
+    throw new AppError(404, "NOT_FOUND", "上架链接不存在或已移入回收站");
+  }
+
+  return {
+    ...mapListingMetadata(row),
+    skus: getListingSkus(db, listingId)
+  };
+}
+
+function getListingSkus(db: AppDatabase, listingId: string): ListingSkuRecord[] {
   const skuRows = db.raw
     .prepare(
       `SELECT
@@ -222,7 +262,7 @@ export function getListingDetail(db: AppDatabase, listingId: string): ListingDet
     )
     .all(listingId) as unknown as ListingSkuJoinedRow[];
 
-  const skus: ListingSkuRecord[] = skuRows.map((skuRow) => ({
+  return skuRows.map((skuRow) => ({
     id: skuRow.id,
     listingId: skuRow.listing_id,
     skuId: skuRow.sku_id,
@@ -234,11 +274,6 @@ export function getListingDetail(db: AppDatabase, listingId: string): ListingDet
     displayName: skuRow.display_name,
     position: skuRow.position
   }));
-
-  return {
-    ...mapListingSummary(row),
-    skus
-  };
 }
 
 export interface CreateListingInput {

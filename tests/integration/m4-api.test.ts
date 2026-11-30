@@ -757,6 +757,8 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
 
     const latestVersionRead = /\bFROM pdp_versions WHERE listing_id = \? ORDER BY version_no DESC LIMIT 1$/i;
     const maxVersionRead = /\bMAX\(version_no\).*\bFROM pdp_versions WHERE listing_id = \?$/i;
+    const summaryCount = /\bCOUNT\s*\([^)]*\)\s+FROM\s+(?:listing_skus|asset_set_items|pdp_versions)\b/i;
+    const summaryPdpJoin = /\b\w+\.content_json\b.*\bJOIN\s+listing_pdp_drafts\b/i;
     const postWithPdpSql = async (endpoint: "validate" | "releases", payload: object) => {
       const prepare = vi.spyOn(runtime.db.raw, "prepare");
       try {
@@ -766,12 +768,11 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
           headers: authHeaders,
           payload
         });
-        // Listing metadata includes a COUNT subquery over the same table.
-        const versionReads = prepare.mock.calls.map(([sql]) => sql.trim().replace(/\s+/g, " ").replace(
-          /\bCOUNT\s*\(\s*\*\s*\) FROM pdp_versions\b/gi, ""
-        )).filter((sql) => /\b(?:FROM|JOIN) pdp_versions\b/i.test(sql));
-        const historyReads = versionReads.filter((sql) => !latestVersionRead.test(sql) && !maxVersionRead.test(sql));
-        return { response, versionReads, historyReads };
+        const statements = prepare.mock.calls.map(([sql]) => sql.trim().replace(/\s+/g, " "));
+        expect.soft(statements.filter((sql) => summaryCount.test(sql) || summaryPdpJoin.test(sql)), endpoint)
+          .toEqual([]);
+        const versionReads = statements.filter((sql) => /\b(?:FROM|JOIN) pdp_versions\b/i.test(sql));
+        return { response, versionReads };
       } finally {
         prepare.mockRestore();
       }
@@ -780,7 +781,7 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     const savedDraft = readStoredPdpDraft();
     const preflight = await postWithPdpSql("validate", { templateId: tpl.id });
     expect(preflight.response.statusCode).toBe(200);
-    expect(preflight.historyReads).toEqual([]);
+    expect(preflight.versionReads).toEqual([]);
     expect(readStoredPdpDraft()).toEqual(savedDraft);
     const valClean = preflight.response.json<ListingValidationResult>();
     expect(valClean.canCreateFormalRelease).toBe(true);
@@ -794,13 +795,16 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     });
     const formalReleaseRes = publication.response;
     expect(formalReleaseRes.statusCode).toBe(201);
-    expect(publication.historyReads).toEqual([]);
+    expect(publication.versionReads).toHaveLength(2);
     expect(publication.versionReads).toEqual(expect.arrayContaining([
       expect.stringMatching(latestVersionRead),
       expect.stringMatching(maxVersionRead)
     ]));
-    const formalRelease = formalReleaseRes.json();
+    const formalRelease = formalReleaseRes.json<ReleaseDetail & { snapshot: ReleaseSnapshotData }>();
     expect(formalRelease.isDraftPackage).toBe(false);
+    expect(formalRelease.snapshot.skus.map(({ listingSkuId }) => listingSkuId)).toEqual(
+      listingSkus.map(({ id }) => id)
+    );
     expect(formalRelease.pdpVersionId).toBeTruthy();
     expect(formalRelease.pdpVersionId).not.toBe(draftRelease.pdpVersionId);
     expect(formalRelease.snapshot.pdp).toMatchObject({
@@ -809,6 +813,22 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     });
     expect(formalRelease.snapshot.template.rules).not.toHaveProperty("review");
     expect(formalRelease.assets).toHaveLength(13); // 9 carousel + 3 SKU + 1 detail
+
+    const listingDetailRes = await runtime.app.inject({
+      method: "GET",
+      url: `/api/v1/listings/${listing.id}`,
+      headers: authHeaders
+    });
+    expect(listingDetailRes.statusCode).toBe(200);
+    expect(listingDetailRes.json<ListingDetail>()).toMatchObject({
+      skuCount: 3,
+      carouselCount: 9,
+      detailCount: 1,
+      skuImageCount: 3,
+      videoCount: 0,
+      pdpVersionCount: 2,
+      pdpTitle: thaiTitle
+    });
 
     const publishedPdp = await getPdp();
     expect(publishedPdp.versions.map(({ id, versionNo }) => ({ id, versionNo }))).toEqual([

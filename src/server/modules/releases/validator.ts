@@ -10,7 +10,7 @@ import type { AppDatabase } from "../../db/database.js";
 import type { StorageRegistry } from "../../storage/registry.js";
 import { getListingAssetSets } from "../listings/asset-sets.js";
 import { getListingPdpForRelease } from "../listings/pdp.js";
-import { getListingDetail } from "../listings/service.js";
+import { getListingForRelease } from "../listings/service.js";
 import { resolveTemplateForListing } from "./templates.js";
 
 interface VersionFileInfo {
@@ -71,7 +71,7 @@ const PDP_FIELD_LABELS: Record<PdpRequiredField, string> = {
 export interface ValidatedListingContext {
   validation: ListingValidationResult;
   template: ExportTemplateRecord;
-  listing: ReturnType<typeof getListingDetail>;
+  listing: ReturnType<typeof getListingForRelease>;
   assetSets: ReturnType<typeof getListingAssetSets>;
   pdp: ReturnType<typeof getListingPdpForRelease>;
 }
@@ -82,7 +82,7 @@ export async function validateListingForRelease(
   listingId: string,
   templateId?: string
 ): Promise<ValidatedListingContext> {
-  const listing = getListingDetail(db, listingId);
+  const listing = getListingForRelease(db, listingId);
   const template = resolveTemplateForListing(db, listing.platform, listing.market, templateId);
   const assetSets = getListingAssetSets(db, listingId);
   const pdp = getListingPdpForRelease(db, listingId);
