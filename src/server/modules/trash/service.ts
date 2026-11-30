@@ -215,14 +215,16 @@ export function restoreFromTrash(
       const stmt = db.raw.prepare(
         "UPDATE products SET deleted_at = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NOT NULL"
       );
+      const restoredIds: string[] = [];
       for (const id of uniqueIds) {
         const res = stmt.run(now, id);
         if (res.changes > 0) {
-          restoredCount += 1;
+          restoredIds.push(id);
           rebuildProductSearchDocument(db, id);
-          rebuildProductLinkedAssetSearchDocuments(db, id);
         }
       }
+      restoredCount = restoredIds.length;
+      rebuildProductLinkedAssetSearchDocuments(db, restoredIds);
     } else {
       const stmt = db.raw.prepare(
         "UPDATE listings SET deleted_at = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NOT NULL"

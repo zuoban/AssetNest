@@ -386,20 +386,33 @@ export function rebuildActiveAssetSearchDocuments(db: AppDatabase, assetIds: rea
   }
 }
 
-export function rebuildProductLinkedAssetSearchDocuments(db: AppDatabase, productId: string): void {
-  db.transaction(() => {
-    const liveAssets = `FROM product_assets pa
+export function rebuildProductLinkedAssetSearchDocuments(
+  db: AppDatabase,
+  productIds: string | readonly string[]
+): void {
+  const batch = typeof productIds !== "string" && productIds.length > 1;
+  const scopeValue = typeof productIds === "string" ? productIds : batch ? JSON.stringify(productIds) : productIds[0];
+  if (scopeValue === undefined) return;
+  // Drive the batch from the supplied IDs through both primary keys.
+  const liveAssets = batch
+    ? `FROM json_each(?) ids
+       CROSS JOIN product_assets pa ON pa.product_id = ids.value
+       CROSS JOIN assets a ON a.id = pa.asset_id
+       WHERE a.deleted_at IS NULL`
+    : `FROM product_assets pa
        JOIN assets a ON a.id = pa.asset_id
        WHERE pa.product_id = ? AND a.deleted_at IS NULL`;
+
+  db.transaction(() => {
     // FTS IDs are unindexed, so skip the delete scan when no live assets are linked.
-    if (!db.raw.prepare(`SELECT 1 ${liveAssets} LIMIT 1`).get(productId)) return;
+    if (!db.raw.prepare(`SELECT 1 ${liveAssets} LIMIT 1`).get(scopeValue)) return;
     db.raw.prepare(
       `DELETE FROM search_fts
        WHERE entity_type = 'asset' AND entity_id IN (SELECT pa.asset_id ${liveAssets})`
-    ).run(productId);
+    ).run(scopeValue);
 
-    const rows = db.raw.prepare(`SELECT pa.asset_id ${liveAssets}`);
-    for (const row of rows.iterate(productId) as IterableIterator<{ asset_id: string }>) {
+    const rows = db.raw.prepare(`SELECT ${batch ? "DISTINCT " : ""}pa.asset_id ${liveAssets}`);
+    for (const row of rows.iterate(scopeValue) as IterableIterator<{ asset_id: string }>) {
       rebuildAssetSearchDocument(db, row.asset_id, { insertOnlyFts: true });
     }
   });
