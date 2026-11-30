@@ -733,9 +733,9 @@ describe("WebDavStorageProvider (real HTTP WebDAV server)", () => {
     expect(Date.now() - propStart).toBeLessThan(2000);
   });
 
-  it("enforces probe write/read timeouts and cleans up orphaned remote probe objects in testConnection", async () => {
-    // 1. Real HTTP server: probe PUT saves object then stalls response -> TIMEOUT + DELETE cleanup
+  it("deletes the saved WebDAV probe object when PUT stalls before responding", async () => {
     const stored = new Set<string>();
+    const saved: string[] = [];
     const deleted: string[] = [];
     const stallPutServer = http.createServer((req, res) => {
       const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
@@ -751,6 +751,7 @@ describe("WebDavStorageProvider (real HTTP WebDAV server)", () => {
         req.resume();
         req.once("end", () => {
           stored.add(pathname);
+          saved.push(pathname);
           // Stall response so client hits probe PUT timeout after server saved object
         });
         return;
@@ -783,42 +784,60 @@ describe("WebDavStorageProvider (real HTTP WebDAV server)", () => {
       endpoint: `http://127.0.0.1:${stallAddr.port}/dav`,
       username: "u",
       password: "p",
-      requestTimeoutMs: 120
+      requestTimeoutMs: 1000
     });
     const putTimedOut = await stallPutProvider.testConnection();
-    expect(putTimedOut.ok).toBe(false);
-    expect(putTimedOut.code).toBe("TIMEOUT");
-    expect(deleted).toHaveLength(1);
+    expect(putTimedOut).toMatchObject({ ok: false, code: "TIMEOUT" });
+    expect(saved).toHaveLength(1);
+    expect(deleted).toEqual(saved);
     expect(stored.size).toBe(0);
+  });
+});
 
-    // 2. Real HTTP server: probe GET sends headers then stalls body -> TIMEOUT + DELETE cleanup
-    const davServer: TestWebDavServer = await startTestWebDavServer();
-    cleanups.push(() => davServer.close());
-
+describe("WebDavStorageProvider probe readback", () => {
+  it("destroys the stalled GET stream and deletes the probe object on read timeout", async () => {
+    const requestTimeoutMs = 120;
     const provider = new WebDavStorageProvider({
-      id: "webdav_probe_timeout",
-      name: "Test WebDAV Probe Timeout",
-      endpoint: davServer.endpoint,
-      root: "/assets-root",
-      username: davServer.username,
-      password: davServer.password,
-      requestTimeoutMs: 120
+      id: "webdav_probe_read_timeout",
+      name: "Test WebDAV Probe Read Timeout",
+      endpoint: "http://127.0.0.1/dav",
+      username: "u",
+      password: "p",
+      requestTimeoutMs
     });
 
     const stalledStream = new PassThrough();
-    vi.spyOn(provider, "get").mockImplementationOnce(async (_key, opts) => {
-      opts?.signal?.addEventListener(
-        "abort",
-        () => stalledStream.destroy(new DOMException("Aborted", "AbortError")),
-        { once: true }
-      );
+    const put = vi.spyOn(provider, "put").mockResolvedValue(undefined);
+    vi.spyOn(provider, "stat").mockResolvedValue({ size: 64 });
+    const get = vi.spyOn(provider, "get").mockImplementation(async (_key, opts) => {
+      const signal = opts?.signal;
+      signal?.addEventListener("abort", () => stalledStream.destroy(signal.reason), { once: true });
       return { stream: stalledStream };
     });
+    const remove = vi.spyOn(provider, "delete").mockResolvedValue(undefined);
 
-    const timedOutProbe = await provider.testConnection();
-    expect(timedOutProbe.ok).toBe(false);
-    expect(timedOutProbe.code).toBe("TIMEOUT");
-    expect(stalledStream.destroyed).toBe(true);
-    expect(davServer.files.size).toBe(0);
+    vi.useFakeTimers();
+    try {
+      const probe = provider.testConnection();
+      await vi.advanceTimersByTimeAsync(0);
+      const probeKey = put.mock.calls[0]?.[0];
+      expect(probeKey).toMatch(/^_assetnest_probe\/.*\.tmp$/);
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(get).toHaveBeenCalledWith(probeKey, { signal: expect.any(AbortSignal) });
+      expect(stalledStream.destroyed).toBe(false);
+      expect(remove).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(requestTimeoutMs);
+      await expect(probe).resolves.toMatchObject({
+        ok: false,
+        code: "TIMEOUT",
+        message: "WebDAV 探针对象读取超时"
+      });
+      expect(stalledStream.destroyed).toBe(true);
+      expect(remove.mock.calls).toEqual([[probeKey]]);
+    } finally {
+      vi.useRealTimers();
+      stalledStream.destroy();
+    }
   });
 });
