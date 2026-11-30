@@ -430,22 +430,39 @@ function rebuildLinkedListingSearchDocuments(
        WHERE entity_type = 'listing' AND entity_id IN (SELECT l.id ${liveListings})`
     ).run(linkId);
 
-    const upsertDoc = db.raw.prepare(UPSERT_SEARCH_DOCUMENT);
-    const insertFts = db.raw.prepare(INSERT_SEARCH_FTS);
-    const deleteDoc = db.raw.prepare("DELETE FROM search_documents WHERE entity_type = 'listing' AND entity_id = ?");
-    const listings = db.raw.prepare(`${listingSearchQuery("LEFT JOIN")} WHERE ${scope}`);
-    const now = new Date().toISOString();
-    for (const row of listings.iterate(linkId) as IterableIterator<ListingSearchSource & { has_links: number }>) {
-      // Older databases can contain live listings with dangling foreign keys.
-      if (!row.has_links) {
-        deleteDoc.run(row.id);
-        continue;
-      }
-      const text = normalizeSearchText(formatListingSearchText(row));
-      upsertDoc.run("listing", row.id, text, now);
-      if (text.length > 0) insertFts.run("listing", row.id, text);
-    }
+    writeListingSearchDocuments(db, scope, linkId);
   });
+}
+
+/** Rebuild a set of active listings within the caller's transaction. */
+export function rebuildActiveListingSearchDocuments(db: AppDatabase, listingIds: readonly string[]): void {
+  if (listingIds.length === 0) return;
+
+  const idsJson = JSON.stringify(listingIds);
+  const ids = "SELECT value FROM json_each(?)";
+  db.raw.prepare(
+    `DELETE FROM search_fts
+     WHERE entity_type = 'listing' AND entity_id IN (${ids})`
+  ).run(idsJson);
+  writeListingSearchDocuments(db, `l.id IN (${ids}) AND l.deleted_at IS NULL`, idsJson);
+}
+
+function writeListingSearchDocuments(db: AppDatabase, scope: string, scopeValue: string): void {
+  const upsertDoc = db.raw.prepare(UPSERT_SEARCH_DOCUMENT);
+  const insertFts = db.raw.prepare(INSERT_SEARCH_FTS);
+  const deleteDoc = db.raw.prepare("DELETE FROM search_documents WHERE entity_type = 'listing' AND entity_id = ?");
+  const listings = db.raw.prepare(`${listingSearchQuery("LEFT JOIN")} WHERE ${scope}`);
+  const now = new Date().toISOString();
+  for (const row of listings.iterate(scopeValue) as IterableIterator<ListingSearchSource & { has_links: number }>) {
+    // Older databases can contain live listings with dangling foreign keys.
+    if (!row.has_links) {
+      deleteDoc.run(row.id);
+      continue;
+    }
+    const text = normalizeSearchText(formatListingSearchText(row));
+    upsertDoc.run("listing", row.id, text, now);
+    if (text.length > 0) insertFts.run("listing", row.id, text);
+  }
 }
 
 export function rebuildListingSearchDocument(

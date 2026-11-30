@@ -12,7 +12,7 @@ import type {
 import type { AppDatabase } from "../../db/database.js";
 import {
   rebuildActiveAssetSearchDocuments,
-  rebuildListingSearchDocument,
+  rebuildActiveListingSearchDocuments,
   rebuildProductLinkedAssetSearchDocuments,
   rebuildProductSearchDocument
 } from "../search/service.js";
@@ -227,13 +227,15 @@ export function restoreFromTrash(
       const stmt = db.raw.prepare(
         "UPDATE listings SET deleted_at = NULL, updated_at = ? WHERE id = ? AND deleted_at IS NOT NULL"
       );
+      const restoredIds: string[] = [];
       for (const id of uniqueIds) {
         const res = stmt.run(now, id);
         if (res.changes > 0) {
-          restoredCount += 1;
-          rebuildListingSearchDocument(db, id);
+          restoredIds.push(id);
         }
       }
+      restoredCount = restoredIds.length;
+      rebuildActiveListingSearchDocuments(db, restoredIds);
     }
 
     recordActivity(db, {

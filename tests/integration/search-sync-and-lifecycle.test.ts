@@ -458,6 +458,103 @@ describe("Listing search index synchronization & app lifecycle", () => {
     }
   });
 
+  it("rebuilds only restored listing indexes with one FTS delete and rolls back if auditing fails", async () => {
+    const { runtime: { db } } = await bootApp();
+    const { id: actorId } = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
+    const { id: productId } = createProduct(db, actorId, { spu: "RestoreListingProduct", nameZh: "恢复商品" });
+    const { id: storeId } = createStore(db, actorId, {
+      name: "RestoreListingStore", platform: "shopee", market: "PH", defaultLanguage: "en"
+    });
+    const addListing = (displayName: string) => createListing(db, actorId, { displayName, productId, storeId }).id;
+    const first = addListing("StaleListingRestore");
+    const second = addListing("StaleListingRestore");
+    const orphan = addListing("StaleListingRestore");
+    const outside = addListing("OutsideListingRestore");
+    const active = addListing("ActiveListingRestore");
+    const markTrashed = db.raw.prepare(`UPDATE listings
+      SET deleted_at = 'fixture', updated_at = 'fixture', display_name = 'FreshListingRestore' WHERE id = ?`);
+    for (const id of [first, second, orphan, outside]) markTrashed.run(id);
+    db.raw.exec("PRAGMA foreign_keys = OFF");
+    try {
+      db.raw.prepare("UPDATE listings SET store_id = 'missing' WHERE id = ?").run(orphan);
+    } finally {
+      db.raw.exec("PRAGMA foreign_keys = ON");
+    }
+    const addFts = db.raw.prepare("INSERT INTO search_fts (entity_type, entity_id, search_text) VALUES (?, ?, ?)");
+    addFts.run("listing", first, "StaleListingRestore");
+    addFts.run("listing", "missing", "OutsideListingRestore");
+    addFts.run("product", first, "OutsideListingRestore");
+
+    const listings = db.raw.prepare("SELECT id, deleted_at, updated_at FROM listings ORDER BY id");
+    const docs = db.raw.prepare("SELECT * FROM search_documents ORDER BY entity_type, entity_id");
+    const fts = db.raw.prepare("SELECT rowid, * FROM search_fts ORDER BY entity_type, entity_id, rowid");
+    const activity = db.raw.prepare(`SELECT actor_user_id, object_type, object_id, details_json FROM activity_events
+      WHERE action = 'trash.restore.listing' ORDER BY rowid`);
+    const state = () => ({ listings: listings.all(), docs: docs.all(), fts: fts.all() });
+    const before = state();
+    const restoredIds = new Set([first, second, orphan]);
+    const isOutside = (row: Record<string, unknown>) => row.entity_type !== "listing" || !restoredIds.has(String(row.entity_id));
+    const restore = (ids: string[]) => restoreFromTrash(db, actorId, { type: "listing", ids });
+    const mixedIds = [first, active, first, "missing", second, orphan];
+    const deletedRows: number[] = [];
+    const prepare = db.raw.prepare.bind(db.raw);
+    const spy = vi.spyOn(db.raw, "prepare").mockImplementation((sql) => {
+      const stmt = prepare(sql);
+      if (/^\s*DELETE\s+FROM\s+search_fts\b/i.test(sql)) {
+        const run = stmt.run.bind(stmt);
+        vi.spyOn(stmt, "run").mockImplementation((...args) => {
+          const result = run(...args);
+          deletedRows.push(Number(result.changes));
+          return result;
+        });
+      }
+      return stmt;
+    });
+    try {
+      db.raw.exec(`CREATE TEMP TRIGGER fail_listing_restore_audit AFTER INSERT ON activity_events
+        WHEN NEW.action = 'trash.restore.listing'
+        BEGIN SELECT RAISE(ABORT, 'listing restore audit failed'); END;`);
+      try {
+        expect(() => restore(mixedIds)).toThrow("listing restore audit failed");
+        expect(deletedRows).toEqual([4]);
+        expect(state()).toEqual(before);
+        expect(activity.all()).toEqual([]);
+      } finally {
+        db.raw.exec("DROP TRIGGER fail_listing_restore_audit");
+      }
+
+      deletedRows.length = 0;
+      expect(restore(mixedIds)).toEqual({ restoredCount: 3 });
+      expect(deletedRows).toEqual([4]);
+      const restored = state();
+      expect(restored.listings).toEqual(before.listings.map((row) => restoredIds.has(String(row.id))
+        ? { ...row, deleted_at: null, updated_at: expect.not.stringMatching(/^fixture$/) }
+        : row));
+      expect(restored.docs.filter(isOutside)).toEqual(before.docs.filter(isOutside));
+      expect(restored.fts.filter(isOutside)).toEqual(before.fts.filter(isOutside));
+      const restoredDocs = restored.docs.filter((row) => !isOutside(row));
+      expect(restoredDocs.map((row) => row.entity_id)).toEqual([first, second].sort());
+      expect(restored.fts.filter((row) => !isOutside(row)).map(({ rowid, ...row }) => row)).toEqual(
+        restoredDocs.map(({ updated_at, ...row }) => row)
+      );
+      const match = db.raw.prepare("SELECT entity_id FROM search_fts WHERE entity_type = 'listing' AND search_fts MATCH ? ORDER BY entity_id");
+      expect(match.all("FreshListingRestore").map((row) => row.entity_id)).toEqual([first, second].sort());
+      expect(match.all("StaleListingRestore")).toEqual([]);
+
+      spy.mockClear();
+      expect(restore([active, "missing"])).toEqual({ restoredCount: 0 });
+      expect(restore([])).toEqual({ restoredCount: 0 });
+      expect(spy.mock.calls.map(([sql]) => sql).filter((sql) => /\bsearch_fts\b/i.test(sql))).toEqual([]);
+      expect(deletedRows).toEqual([4]);
+      expect(state()).toEqual(restored);
+      expect(activity.all()).toEqual([3, 0].map((count) => ({
+        actor_user_id: actorId, object_type: "listing", object_id: null, details_json: JSON.stringify({ count })
+      })));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("batches linked listing FTS updates and preserves listings outside each live scope", async () => {
     const { runtime: { db } } = await bootApp();
     const { id: actorId } = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
