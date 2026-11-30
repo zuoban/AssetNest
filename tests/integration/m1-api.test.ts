@@ -2,8 +2,9 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import sharp from "sharp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
 import {
@@ -78,6 +79,18 @@ async function bootAuthedApp() {
   const cookie = extractCookie(loginRes.headers["set-cookie"]);
 
   return { dir, dataDir, config, runtime, cookie };
+}
+
+function seedVideoContent(runtime: AppRuntime): string {
+  runtime.db.raw.exec(`
+    INSERT INTO files (id, storage_id, object_key, sha256, size_bytes, mime_type, ext, state, created_at, updated_at)
+    VALUES ('video-file', 'local', 'originals/aa/test-video', 'test-video', 4, 'video/mp4', 'mp4', 'ready', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+    INSERT INTO assets (id, name, original_filename, asset_type, created_at, updated_at)
+    VALUES ('video', 'Video', 'video.mp4', 'video', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+    INSERT INTO asset_versions (id, asset_id, file_id, version_no, original_filename, created_at)
+    VALUES ('video-v1', 'video', 'video-file', 1, 'video.mp4', CURRENT_TIMESTAMP);
+  `);
+  return "/api/v1/assets/video/versions/video-v1/content";
 }
 
 afterEach(async () => {
@@ -576,6 +589,127 @@ describe("M1 API integration (Products, SKUs, Assets, Deduplication, Search, Sec
       headers: { cookie }
     });
     expect(postRestoreSearch.json().total).toBe(1);
+  });
+
+  it("aborts the storage read and destroys the stream when a Range preview disconnects", async () => {
+    const { runtime, cookie } = await bootAuthedApp();
+    const local = runtime.storageRegistry.require("local");
+    const stream = new PassThrough();
+    stream.write(Buffer.from([0x41]));
+    const get = vi.spyOn(local, "get").mockResolvedValue({ stream });
+    const client = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+
+    try {
+      const contentPath = seedVideoContent(runtime);
+      const address = await runtime.app.listen({ host: "127.0.0.1", port: 0 });
+      const response = await fetch(`${address}${contentPath}?preview=1`, {
+        headers: { cookie, range: "bytes=1-2" },
+        signal: AbortSignal.any([client.signal, AbortSignal.timeout(5000)])
+      });
+      expect(response.status).toBe(206);
+      expect(response.headers.get("content-range")).toBe("bytes 1-2/4");
+      reader = response.body!.getReader();
+      expect(await reader.read()).toEqual({ done: false, value: Uint8Array.of(0x41) });
+      expect(get).toHaveBeenCalledTimes(1);
+      const options = get.mock.calls[0]?.[1];
+      expect(options?.range).toEqual({ start: 1, end: 2 });
+      expect(options?.signal?.aborted).toBe(false);
+      expect(stream.destroyed).toBe(false);
+      expect(stream.listeners("end").map((fn) => fn.name)).toContain("cleanup");
+      expect(stream.listeners("close").map((fn) => fn.name)).toContain("cleanup");
+
+      client.abort();
+
+      await vi.waitFor(() => {
+        expect(options?.signal?.aborted).toBe(true);
+        expect(stream.destroyed).toBe(true);
+        expect(stream.closed).toBe(true);
+      });
+      expect(stream.listeners("error").map((fn) => fn.name)).not.toContain("ignoreStreamError");
+      expect(stream.listeners("end").map((fn) => fn.name)).not.toContain("cleanup");
+      expect(stream.listeners("close").map((fn) => fn.name)).not.toContain("cleanup");
+      expect(stream.listeners("close").map((fn) => fn.name)).not.toContain("detachError");
+    } finally {
+      client.abort();
+      await reader?.cancel().catch(() => {});
+      reader?.releaseLock();
+      stream.destroy();
+      get.mockRestore();
+      runtime.app.server.closeAllConnections();
+      await runtime.close();
+    }
+  });
+
+  it("destroys a content stream returned after the client disconnects during storage open", async () => {
+    const { runtime, cookie } = await bootAuthedApp();
+    const local = runtime.storageRegistry.require("local");
+    let releaseGet!: () => void;
+    let delayedStream: PassThrough | undefined;
+    const get = vi.spyOn(local, "get");
+    const clientA = new AbortController();
+    const clientB = new AbortController();
+
+    try {
+      const contentPath = seedVideoContent(runtime);
+      const address = await runtime.app.listen({ host: "127.0.0.1", port: 0 });
+
+      for (const [client, createDelayedStream] of [
+        [clientA, () => new PassThrough()],
+        [
+          clientB,
+          () => {
+            const errored = new PassThrough({ emitClose: false });
+            errored.destroy(new Error("aborted upstream"));
+            return errored;
+          }
+        ]
+      ] as const) {
+        const deferred = new Promise<void>((resolve) => { releaseGet = resolve; });
+        const delayedRead = deferred.then(() => {
+          delayedStream = createDelayedStream();
+          return { stream: delayedStream };
+        });
+        get.mockReturnValueOnce(delayedRead);
+        const callIndex = get.mock.calls.length;
+
+        const request = fetch(`${address}${contentPath}`, {
+          headers: { cookie },
+          signal: AbortSignal.any([client.signal, AbortSignal.timeout(5000)])
+        }).catch((err: unknown) => err);
+        await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(callIndex + 1));
+        const signal = get.mock.calls[callIndex]?.[1]?.signal;
+        expect(signal?.aborted).toBe(false);
+
+        client.abort();
+        expect(await request).toMatchObject({ name: "AbortError" });
+        await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+
+        releaseGet();
+        const { stream } = await delayedRead;
+        await vi.waitFor(() => {
+          expect(stream.destroyed).toBe(true);
+          expect(stream.listenerCount("error")).toBe(0);
+          expect(stream.listenerCount("end")).toBe(0);
+          expect(stream.listenerCount("close")).toBe(0);
+        });
+        if (client === clientA) {
+          expect(stream.closed).toBe(true);
+        }
+      }
+
+      const health = await fetch(`${address}/healthz`, { signal: AbortSignal.timeout(5000) });
+      expect(health.status).toBe(200);
+      await health.json();
+    } finally {
+      clientA.abort();
+      clientB.abort();
+      releaseGet?.();
+      delayedStream?.destroy();
+      get.mockRestore();
+      runtime.app.server.closeAllConnections();
+      await runtime.close();
+    }
   });
 
   it("enforces secure preview/download headers (Range 206, SVG/HTML sandbox, plain text, PSD/ZIP) and recovers corrupted thumbnails", async () => {

@@ -10,6 +10,7 @@ import type { ResolvedAppConfig } from "../../config/schema.js";
 import type { AppDatabase } from "../../db/database.js";
 import { AppError } from "../../http/errors.js";
 import type { StorageRegistry } from "../../storage/registry.js";
+import type { GetOptions, GetResult } from "../../storage/types.js";
 import { createRequireAuthHook } from "../../http/security.js";
 import {
   isActiveMimeOrExt,
@@ -497,32 +498,98 @@ export function registerAssetRoutes(
       const versionInfo = resolveAssetVersionFile(db, id, versionId);
       const provider = storageRegistry.require(versionInfo.storageId);
 
+      async function sendObjectStream(setHeaders: (readRes: GetResult) => void, range?: GetOptions["range"]) {
+        const abortController = new AbortController();
+        const { signal } = abortController;
+        reply.raw.once("close", () => {
+          if (!reply.raw.writableEnded) abortController.abort();
+        });
+
+        let readRes: GetResult;
+        try {
+          readRes = await provider.get(versionInfo.objectKey, range ? { range, signal } : { signal });
+        } catch (err) {
+          if (signal.aborted) return reply;
+          throw err;
+        }
+
+        const { stream } = readRes;
+        let destroyedByRoute = false;
+        const cleanup = () => {
+          signal.removeEventListener("abort", destroyStream);
+          stream.off("end", cleanup);
+          stream.off("close", cleanup);
+        };
+        const destroyStream = () => {
+          cleanup();
+          if (destroyedByRoute) return;
+          destroyedByRoute = true;
+          const ignoreStreamError = () => {};
+          let detached = false;
+          const detachError = () => {
+            if (detached) return;
+            detached = true;
+            stream.off("error", ignoreStreamError);
+            stream.off("close", detachError);
+          };
+          stream.on("error", ignoreStreamError);
+          const alreadyClosed = stream.closed;
+          const emitsClose =
+            (stream as { _readableState?: { emitClose?: boolean } })._readableState?.emitClose !== false;
+          if (!alreadyClosed && emitsClose) {
+            stream.once("close", detachError);
+          }
+          if (!stream.destroyed) {
+            stream.destroy();
+          }
+          if (alreadyClosed || !emitsClose) {
+            setImmediate(detachError);
+          }
+        };
+        if (signal.aborted) {
+          destroyStream();
+          return reply;
+        }
+
+        signal.addEventListener("abort", destroyStream, { once: true });
+        stream.once("end", cleanup);
+        stream.once("close", cleanup);
+
+        try {
+          setHeaders(readRes);
+          return reply.send(stream);
+        } catch (err) {
+          destroyStream();
+          throw err;
+        }
+      }
+
       // Always enforce strict sandbox headers on active content (SVG/HTML/JS)
       if (isActiveMimeOrExt(versionInfo.mimeType, versionInfo.ext)) {
-        const readRes = await provider.get(versionInfo.objectKey);
-        reply
-          .header("Content-Security-Policy", "default-src 'none'; sandbox")
-          .header("X-Content-Type-Options", "nosniff")
-          .header("Content-Disposition", encodeContentDisposition("attachment", versionInfo.originalFilename))
-          .header("Content-Type", "application/octet-stream");
-        if (readRes.size !== undefined) {
-          reply.header("Content-Length", String(readRes.size));
-        }
-        return reply.send(readRes.stream);
+        return sendObjectStream(({ size }) => {
+          reply
+            .header("Content-Security-Policy", "default-src 'none'; sandbox")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Content-Disposition", encodeContentDisposition("attachment", versionInfo.originalFilename))
+            .header("Content-Type", "application/octet-stream");
+          if (size !== undefined) {
+            reply.header("Content-Length", String(size));
+          }
+        });
       }
 
       // Safe plain-text/Markdown inline preview
       if (wantsPreview && isSafePlainTextMime(versionInfo.mimeType, versionInfo.ext)) {
-        const readRes = await provider.get(versionInfo.objectKey);
-        reply
-          .header("Content-Security-Policy", "default-src 'none'; sandbox")
-          .header("X-Content-Type-Options", "nosniff")
-          .header("Content-Disposition", encodeContentDisposition("inline", versionInfo.originalFilename))
-          .header("Content-Type", "text/plain; charset=utf-8");
-        if (readRes.size !== undefined) {
-          reply.header("Content-Length", String(readRes.size));
-        }
-        return reply.send(readRes.stream);
+        return sendObjectStream(({ size }) => {
+          reply
+            .header("Content-Security-Policy", "default-src 'none'; sandbox")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Content-Disposition", encodeContentDisposition("inline", versionInfo.originalFilename))
+            .header("Content-Type", "text/plain; charset=utf-8");
+          if (size !== undefined) {
+            reply.header("Content-Length", String(size));
+          }
+        });
       }
 
       // Raster image or Video inline preview (with HTTP Range 206 support)
@@ -538,46 +605,46 @@ export function registerAssetRoutes(
               error: { code: "RANGE_NOT_SATISFIABLE", message: "请求的字节范围无效" }
             });
           }
-          const readRes = await provider.get(versionInfo.objectKey, { range: parsedRange });
-          const range = readRes.contentRange ?? {
-            start: parsedRange.start,
-            end: parsedRange.end,
-            total: versionInfo.sizeBytes
-          };
+          return sendObjectStream(({ contentRange }) => {
+            const range = contentRange ?? {
+              start: parsedRange.start,
+              end: parsedRange.end,
+              total: versionInfo.sizeBytes
+            };
+            reply
+              .status(206)
+              .header("Accept-Ranges", "bytes")
+              .header("Content-Range", `bytes ${range.start}-${range.end}/${range.total}`)
+              .header("Content-Length", String(range.end - range.start + 1))
+              .header("Content-Type", versionInfo.mimeType)
+              .header("Content-Disposition", encodeContentDisposition("inline", versionInfo.originalFilename))
+              .header("Content-Security-Policy", "default-src 'none'; sandbox");
+          }, parsedRange);
+        }
+
+        return sendObjectStream(({ size }) => {
           reply
-            .status(206)
-            .header("Accept-Ranges", "bytes")
-            .header("Content-Range", `bytes ${range.start}-${range.end}/${range.total}`)
-            .header("Content-Length", String(range.end - range.start + 1))
+            .header("Accept-Ranges", provider.capabilities.rangeRead ? "bytes" : "none")
             .header("Content-Type", versionInfo.mimeType)
             .header("Content-Disposition", encodeContentDisposition("inline", versionInfo.originalFilename))
             .header("Content-Security-Policy", "default-src 'none'; sandbox");
-          return reply.send(readRes.stream);
-        }
-
-        const readRes = await provider.get(versionInfo.objectKey);
-        reply
-          .header("Accept-Ranges", provider.capabilities.rangeRead ? "bytes" : "none")
-          .header("Content-Type", versionInfo.mimeType)
-          .header("Content-Disposition", encodeContentDisposition("inline", versionInfo.originalFilename))
-          .header("Content-Security-Policy", "default-src 'none'; sandbox");
-        if (readRes.size !== undefined) {
-          reply.header("Content-Length", String(readRes.size));
-        }
-        return reply.send(readRes.stream);
+          if (size !== undefined) {
+            reply.header("Content-Length", String(size));
+          }
+        });
       }
 
       // Default: safe original file download (including PSD/ZIP/PDF/etc.)
-      const readRes = await provider.get(versionInfo.objectKey);
-      reply
-        .header("Content-Security-Policy", "default-src 'none'; sandbox")
-        .header("X-Content-Type-Options", "nosniff")
-        .header("Content-Disposition", encodeContentDisposition("attachment", versionInfo.originalFilename))
-        .header("Content-Type", versionInfo.mimeType || "application/octet-stream");
-      if (readRes.size !== undefined) {
-        reply.header("Content-Length", String(readRes.size));
-      }
-      return reply.send(readRes.stream);
+      return sendObjectStream(({ size }) => {
+        reply
+          .header("Content-Security-Policy", "default-src 'none'; sandbox")
+          .header("X-Content-Type-Options", "nosniff")
+          .header("Content-Disposition", encodeContentDisposition("attachment", versionInfo.originalFilename))
+          .header("Content-Type", versionInfo.mimeType || "application/octet-stream");
+        if (size !== undefined) {
+          reply.header("Content-Length", String(size));
+        }
+      });
     }
   );
 
