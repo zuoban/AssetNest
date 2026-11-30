@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import type { StatementSync } from "node:sqlite";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openDatabase, type AppDatabase } from "../../src/server/db/database.js";
 import { runMigrations } from "../../src/server/db/migrator.js";
 import { AppError } from "../../src/server/http/errors.js";
@@ -177,7 +178,21 @@ function appendAssetVersion(
   return versionId;
 }
 
+function trackAssetSetInserts(db: AppDatabase) {
+  const statementPrototype = Object.getPrototypeOf(db.raw.prepare("SELECT 1")) as StatementSync;
+  const run = statementPrototype.run;
+  const inserts: Array<Parameters<StatementSync["run"]>> = [];
+  vi.spyOn(statementPrototype, "run").mockImplementation(function (this: StatementSync, ...bindings) {
+    if (/^\s*INSERT\s+(?:OR\s+\w+\s+)?INTO\s+asset_sets\b/i.test(this.sourceSQL)) {
+      inserts.push(bindings);
+    }
+    return run.apply(this, bindings);
+  });
+  return inserts;
+}
+
 afterEach(() => {
+  vi.restoreAllMocks();
   while (dbs.length > 0) {
     dbs.pop()!.close();
   }
@@ -289,7 +304,30 @@ describe("listing asset sets service", () => {
     expect(ids[2]).not.toBe(ids[4]);
   });
 
-  it("backfills partially missing asset_sets on GET and reports accurate upgrade target and duplicate flags", () => {
+  it("saves a complete listing without inserting asset sets and reads it without a write transaction", () => {
+    const { db, actorUserId, listing } = createTestEnv();
+    const image = seedImageAsset(db, "complete-set-image");
+    const initial = getListingAssetSets(db, listing.id);
+    const inserts = trackAssetSetInserts(db);
+    const transaction = vi.spyOn(db, "transaction");
+
+    const saved = replaceListingAssetSet(db, actorUserId, listing.id, "carousel", [
+      { assetVersionId: image.versionId }
+    ]);
+    expect(inserts).toEqual([]);
+    expect(saved.sets.carousel.id).toBe(initial.sets.carousel.id);
+    expect(saved.sets.carousel.items[0]?.assetVersionId).toBe(image.versionId);
+    expect(saved.sets.detail).toEqual(initial.sets.detail);
+    expect(saved.sets.sku).toEqual(initial.sets.sku);
+    expect(saved.sets.video).toEqual(initial.sets.video);
+
+    transaction.mockClear();
+    expect(getListingAssetSets(db, listing.id)).toEqual(saved);
+    expect(transaction).not.toHaveBeenCalled();
+    expect(inserts).toEqual([]);
+  });
+
+  it.each(["GET", "save"])("backfills only missing asset sets on %s and preserves existing sets and items", (operation) => {
     const { db, actorUserId, listing } = createTestEnv();
     const multi = seedImageAsset(db, "multi-ver");
     const v2Id = appendAssetVersion(db, multi.assetId, 2, "multi-ver", { setCurrent: true });
@@ -306,14 +344,26 @@ describe("listing asset sets service", () => {
       .prepare("UPDATE assets SET current_version_id = ? WHERE id = ?")
       .run(multi.versionId, multi.assetId);
 
+    db.raw.prepare("UPDATE asset_sets SET updated_at = ? WHERE listing_id = ?")
+      .run("2020-01-01T00:00:00.000Z", listing.id);
+    const initial = getListingAssetSets(db, listing.id);
+
     // Delete 2 of 4 asset_sets rows to simulate partial legacy state
     db.raw
       .prepare("DELETE FROM asset_sets WHERE listing_id = ? AND kind IN ('detail', 'video')")
       .run(listing.id);
 
-    const setsResp = getListingAssetSets(db, listing.id);
-    expect(Object.keys(setsResp.sets).sort()).toEqual(["carousel", "detail", "sku", "video"]);
-    expect(setsResp.sets.carousel.items).toHaveLength(3);
+    const inserts = trackAssetSetInserts(db);
+    const setsResp = operation === "GET"
+      ? getListingAssetSets(db, listing.id)
+      : replaceListingAssetSet(db, actorUserId, listing.id, "detail", []);
+    expect(inserts).toEqual([
+      [setsResp.sets.detail.id, listing.id, "detail", setsResp.sets.detail.updatedAt],
+      [setsResp.sets.video.id, listing.id, "video", setsResp.sets.video.updatedAt]
+    ]);
+    expect(Object.keys(setsResp.sets)).toEqual(["carousel", "detail", "sku", "video"]);
+    expect(setsResp.sets.carousel).toEqual(initial.sets.carousel);
+    expect(setsResp.sets.sku).toEqual(initial.sets.sku);
 
     const [slot0, slot1, slot2] = setsResp.sets.carousel.items;
     expect(slot0?.versionNo).toBe(1);
@@ -340,6 +390,7 @@ describe("listing asset sets service", () => {
 
     // Remove asset_sets to simulate legacy listing; stale expectedItemIds must fail with 409 and roll back init
     db.raw.prepare("DELETE FROM asset_sets WHERE listing_id = ?").run(listing.id);
+    const inserts = trackAssetSetInserts(db);
     expectAppError(
       () =>
         replaceListingAssetSet(
@@ -357,9 +408,11 @@ describe("listing asset sets service", () => {
     const setCountAfterConflict = db.raw
       .prepare("SELECT COUNT(*) AS cnt FROM asset_sets WHERE listing_id = ?")
       .get(listing.id) as { cnt: number };
+    expect(inserts.map((bindings) => bindings[2])).toEqual(["carousel", "detail", "sku", "video"]);
     expect(setCountAfterConflict.cnt).toBe(0);
 
     // Succeeds when expectedItemIds matches current empty set
+    inserts.length = 0;
     const firstSave = replaceListingAssetSet(
       db,
       actorUserId,
@@ -367,6 +420,12 @@ describe("listing asset sets service", () => {
       "carousel",
       [{ assetVersionId: img1.versionId }],
       []
+    );
+    expect(inserts).toEqual(
+      (["carousel", "detail", "sku", "video"] as const).map((kind) => {
+        const set = firstSave.sets[kind];
+        return [set.id, listing.id, kind, set.updatedAt];
+      })
     );
     const firstItemId = firstSave.sets.carousel.items[0]!.id;
 

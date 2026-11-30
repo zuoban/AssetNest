@@ -22,25 +22,43 @@ function ensureActiveListing(db: AppDatabase, listingId: string): void {
   }
 }
 
+interface AssetSetRow {
+  id: string;
+  kind: AssetSetKind;
+  updated_at: string;
+}
+
+function readAssetSetRows(db: AppDatabase, listingId: string): AssetSetRow[] {
+  return db.raw
+    .prepare("SELECT id, kind, updated_at FROM asset_sets WHERE listing_id = ? ORDER BY kind ASC")
+    .all(listingId) as unknown as AssetSetRow[];
+}
+
+function ensureAssetSetRowsInTx(db: AppDatabase, listingId: string, now: string): AssetSetRow[] {
+  const rows = readAssetSetRows(db, listingId);
+  if (rows.length === ASSET_SET_KINDS.length) return rows;
+
+  const existingKinds = new Set(rows.map((row) => row.kind));
+  const insertStmt = db.raw.prepare(
+    `INSERT INTO asset_sets (id, listing_id, kind, updated_at)
+     VALUES (?, ?, ?, ?)`
+  );
+  for (const kind of ASSET_SET_KINDS) {
+    if (existingKinds.has(kind)) continue;
+    const id = crypto.randomUUID();
+    insertStmt.run(id, listingId, kind, now);
+    rows.push({ id, kind, updated_at: now });
+  }
+  return rows.sort((a, b) => a.kind.localeCompare(b.kind));
+}
+
 export function ensureListingAssetSetsInTx(
   db: AppDatabase,
   listingId: string,
   now: string
 ): Record<AssetSetKind, string> {
-  const insertStmt = db.raw.prepare(
-    `INSERT OR IGNORE INTO asset_sets (id, listing_id, kind, updated_at)
-     VALUES (?, ?, ?, ?)`
-  );
-  for (const kind of ASSET_SET_KINDS) {
-    insertStmt.run(crypto.randomUUID(), listingId, kind, now);
-  }
-
-  const rows = db.raw
-    .prepare("SELECT id, kind FROM asset_sets WHERE listing_id = ?")
-    .all(listingId) as Array<{ id: string; kind: AssetSetKind }>;
-
   const map = {} as Record<AssetSetKind, string>;
-  for (const row of rows) {
+  for (const row of ensureAssetSetRowsInTx(db, listingId, now)) {
     map[row.kind] = row.id;
   }
   return map;
@@ -81,7 +99,7 @@ interface SetItemJoinedRow {
 function buildListingAssetSetsFromRows(
   db: AppDatabase,
   listingId: string,
-  setRows: Array<{ id: string; kind: AssetSetKind; updated_at: string }>
+  setRows: AssetSetRow[]
 ): ListingAssetSetsResponse {
   const itemRows = db.raw
     .prepare(
@@ -176,38 +194,18 @@ function buildListingAssetSetsFromRows(
   return { listingId, sets };
 }
 
-function buildListingAssetSetsInTx(
-  db: AppDatabase,
-  listingId: string,
-  now: string
-): ListingAssetSetsResponse {
-  let setRows = db.raw
-    .prepare("SELECT id, kind, updated_at FROM asset_sets WHERE listing_id = ?")
-    .all(listingId) as Array<{ id: string; kind: AssetSetKind; updated_at: string }>;
-
-  if (setRows.length < ASSET_SET_KINDS.length) {
-    ensureListingAssetSetsInTx(db, listingId, now);
-    setRows = db.raw
-      .prepare("SELECT id, kind, updated_at FROM asset_sets WHERE listing_id = ?")
-      .all(listingId) as Array<{ id: string; kind: AssetSetKind; updated_at: string }>;
-  }
-
-  return buildListingAssetSetsFromRows(db, listingId, setRows);
-}
-
 export function getListingAssetSets(
   db: AppDatabase,
   listingId: string
 ): ListingAssetSetsResponse {
   ensureActiveListing(db, listingId);
-  const setRows = db.raw
-    .prepare("SELECT id, kind, updated_at FROM asset_sets WHERE listing_id = ?")
-    .all(listingId) as Array<{ id: string; kind: AssetSetKind; updated_at: string }>;
+  const setRows = readAssetSetRows(db, listingId);
 
   if (setRows.length < ASSET_SET_KINDS.length) {
     return db.transaction(() => {
       ensureActiveListing(db, listingId);
-      return buildListingAssetSetsInTx(db, listingId, new Date().toISOString());
+      const completeRows = ensureAssetSetRowsInTx(db, listingId, new Date().toISOString());
+      return buildListingAssetSetsFromRows(db, listingId, completeRows);
     });
   }
 
@@ -385,6 +383,6 @@ export function replaceListingAssetSet(
       details: { listingId, kind, itemCount: normalizedItems.length }
     });
 
-    return buildListingAssetSetsInTx(db, listingId, now);
+    return buildListingAssetSetsFromRows(db, listingId, readAssetSetRows(db, listingId));
   });
 }
