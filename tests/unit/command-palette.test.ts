@@ -230,6 +230,7 @@ describe("commandPalette utilities", () => {
         "/listings/list-99?tab=assets&assetGroup=video",
         "/listings/list-99?tab=skus",
         "/listings/list-99?tab=pdp",
+        "/listings/list-99?tab=preview",
         "/listings/list-99?tab=release"
       ]);
     });

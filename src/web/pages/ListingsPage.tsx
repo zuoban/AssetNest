@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   Copy,
+  Eye,
   Images,
   Info,
   Layers,
@@ -783,6 +784,14 @@ export function ListingsPage() {
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
+                      <Link
+                        to={`/listings/${item.id}?tab=preview`}
+                        title="预览商品页效果"
+                        className="inline-flex items-center gap-1 rounded-md border border-gray-200 px-2 py-1 text-[11px] font-medium text-gray-700 hover:bg-gray-100"
+                      >
+                        <Eye className="h-3 w-3" />
+                        预览
+                      </Link>
                       <Link
                         to={`/listings/${item.id}`}
                         className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700"

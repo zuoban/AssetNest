@@ -329,6 +329,13 @@ export function getContextualCommands(pathname: string): ContextualCommandDef[] 
         keywords: ["pdp", "copy", "title", "description", "文案", "标题", "长描述"]
       },
       {
+        id: "ctx-listing-preview",
+        title: "当前上架 · 效果预览",
+        subtitle: "模拟手机端与桌面端预览轮播图、SKU 图、文案与详情图",
+        to: `/listings/${id}?tab=preview`,
+        keywords: ["preview", "mobile", "desktop", "预览", "商品页", "效果"]
+      },
+      {
         id: "ctx-listing-release",
         title: "当前上架 · 校验与发布导出",
         subtitle: "执行上架前校验、生成不可变 Release 与导出包",

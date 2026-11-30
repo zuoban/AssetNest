@@ -4,6 +4,7 @@ import type { DictionariesResponse, ListingPdpResponse, ListingSummary, PdpConte
 import { api } from "../api/client";
 import { countCodePoints, formatDateTime } from "../utils/format";
 import type { ConfirmDialogState } from "./ConfirmDialog";
+import type { LivePdpDraftPreview } from "./listingPreview";
 import {
   buildFullPdpText,
   countUtf8Bytes,
@@ -21,6 +22,7 @@ interface ListingPdpPanelProps {
   otherSiblings: ListingSummary[];
   dictionaries: DictionariesResponse | null;
   onPdpChange: (pdp: ListingPdpResponse) => void;
+  onDraftPreviewChange?: (draft: LivePdpDraftPreview) => void;
   pdpRequests: PdpRequestGuard;
   setError: (error: string | null) => void;
   flashNotice: (notice: string) => void;
@@ -30,7 +32,7 @@ interface ListingPdpPanelProps {
 }
 
 export function ListingPdpPanel({
-  active, pdp, otherSiblings, dictionaries, onPdpChange, pdpRequests, setError, flashNotice,
+  active, pdp, otherSiblings, dictionaries, onPdpChange, onDraftPreviewChange, pdpRequests, setError, flashNotice,
   setConfirmDialog, setConfirmBusy, modalCovered
 }: ListingPdpPanelProps) {
   const [localDraft, setLocalDraft] = useState(() => createPdpDraftState(pdp));
@@ -54,6 +56,16 @@ export function ListingPdpPanel({
   const [copyKeepTargetLang, setCopyKeepTargetLang] = useState(true);
   const [copyError, setCopyError] = useState<string | null>(null);
   const copyingPdp = operation === "copy";
+
+  useEffect(() => {
+    onDraftPreviewChange?.({
+      listingId: pdp.listingId,
+      language: pdpLang,
+      title: pdpContent.title,
+      fullDescription: pdpContent.fullDescription,
+      dirty
+    });
+  }, [onDraftPreviewChange, pdp.listingId, pdpLang, pdpContent.title, pdpContent.fullDescription, dirty]);
 
   useEffect(() => {
     if (!active) {

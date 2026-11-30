@@ -25,6 +25,7 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  Eye,
   FileText,
   Film,
   GripVertical,
@@ -70,6 +71,8 @@ import {
 } from "../components/listingWorkbenchAssetSets";
 import { ListingPdpPanel } from "../components/ListingPdpPanel";
 import { PdpRequestGuard } from "../components/listingPdp";
+import { ListingPreviewPanel } from "../components/ListingPreviewPanel";
+import type { LivePdpDraftPreview } from "../components/listingPreview";
 import { ListingReleasePanel } from "../components/ListingReleasePanel";
 import {
   formatAspectRatio,
@@ -91,7 +94,7 @@ function findReplacementTarget(items: AssetSetItemRecord[], original: AssetSetIt
     ?? (sameVersion.length === 1 && !original.isDuplicateVersion ? sameVersion[0] : undefined);
 }
 
-type WorkbenchTab = "assets" | "skus" | "pdp" | "release";
+type WorkbenchTab = "assets" | "skus" | "pdp" | "preview" | "release";
 
 interface SortableCardProps {
   item: AssetSetItemRecord;
@@ -328,7 +331,7 @@ export function ListingWorkbenchPage() {
 }
 
 function parseWorkbenchTab(raw: string | null): WorkbenchTab | null {
-  if (raw === "assets" || raw === "skus" || raw === "pdp" || raw === "release") {
+  if (raw === "assets" || raw === "skus" || raw === "pdp" || raw === "preview" || raw === "release") {
     return raw;
   }
   return null;
@@ -366,6 +369,7 @@ function ListingWorkbench({ id }: { id?: string }) {
   const [dictionaries, setDictionaries] = useState<DictionariesResponse | null>(null);
   const [assetSets, setAssetSets] = useState<ListingAssetSetsResponse | null>(null);
   const [pdp, setPdp] = useState<ListingPdpResponse | null>(null);
+  const [livePdpDraft, setLivePdpDraft] = useState<LivePdpDraftPreview | null>(null);
 
   // Header metadata form
   const [metaName, setMetaName] = useState("");
@@ -580,6 +584,21 @@ function ListingWorkbench({ id }: { id?: string }) {
       jumpToDetailPreview(detailPreviewId, false);
     }
   }, [detailPreviewId, activeTab, activeSetKind, jumpToDetailPreview]);
+
+  const handleJumpToAssetGroup = useCallback(
+    (kind: AssetSetKind) => {
+      setActiveTab("assets");
+      setActiveSetKind(kind);
+      setFixTarget(null);
+      setMissingSkuOnly(false);
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.set("tab", "assets");
+      nextParams.set("assetGroup", kind);
+      nextParams.delete("missingSku");
+      setSearchParams(nextParams, { replace: true });
+    },
+    [searchParams, setSearchParams]
+  );
 
   const handleFixAsset = (target: AssetTarget) => {
     setActiveTab("assets");
@@ -1110,6 +1129,18 @@ function ListingWorkbench({ id }: { id?: string }) {
         <div className="flex items-center gap-2">
           <button
             type="button"
+            onClick={() => handleTabChange("preview")}
+            className={`inline-flex items-center gap-1 rounded-lg border px-3 py-1.5 text-xs font-medium ${
+              activeTab === "preview"
+                ? "border-blue-600 bg-blue-50 text-blue-700"
+                : "border-gray-200 bg-white text-gray-700 hover:bg-gray-50"
+            }`}
+          >
+            <Eye className="h-3.5 w-3.5" />
+            效果预览
+          </button>
+          <button
+            type="button"
             onClick={() => void loadAll()}
             disabled={loading}
             aria-busy={loading}
@@ -1344,6 +1375,18 @@ function ListingWorkbench({ id }: { id?: string }) {
         >
           <FileText className="h-4 w-4" />
           PDP 多语言文案 ({pdp?.versions.length ?? 0} 个历史版本)
+        </button>
+        <button
+          type="button"
+          onClick={() => handleTabChange("preview")}
+          className={`inline-flex items-center gap-1.5 border-b-2 px-3.5 py-2 text-sm font-medium ${
+            activeTab === "preview"
+              ? "border-blue-600 text-blue-700"
+              : "border-transparent text-gray-600 hover:text-gray-900"
+          }`}
+        >
+          <Eye className="h-4 w-4" />
+          效果预览
         </button>
         <button
           type="button"
@@ -1887,12 +1930,30 @@ function ListingWorkbench({ id }: { id?: string }) {
           otherSiblings={otherSiblings}
           dictionaries={dictionaries}
           onPdpChange={setPdp}
+          onDraftPreviewChange={setLivePdpDraft}
           pdpRequests={pdpRequests}
           setError={setError}
           flashNotice={flashNotice}
           setConfirmDialog={setConfirmDialog}
           setConfirmBusy={setConfirmBusy}
           modalCovered={Boolean(confirmDialog || upload || pickerOpen || dupOpen)}
+        />
+      )}
+
+      {activeTab === "preview" && (
+        <ListingPreviewPanel
+          key={listing.id}
+          listing={listing}
+          assetSets={assetSets}
+          pdp={pdp}
+          livePdpDraft={livePdpDraft}
+          dictionaries={dictionaries}
+          modalCovered={Boolean(confirmDialog || upload || pickerOpen || dupOpen)}
+          onJumpToAssets={handleJumpToAssetGroup}
+          onJumpToSkus={() => handleTabChange("skus")}
+          onJumpToPdp={() => handleTabChange("pdp")}
+          onJumpToRelease={() => handleTabChange("release")}
+          setError={setError}
         />
       )}
 

@@ -8,6 +8,7 @@ import {
   Copy,
   Edit3,
   ExternalLink,
+  Eye,
   Image as ImageIcon,
   Layers,
   Lock,
@@ -1982,12 +1983,21 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
                         <Copy className="h-3.5 w-3.5" />
                         <span>复制独立草稿</span>
                       </button>
-                      <Link
-                        to={`/listings/${item.id}`}
-                        className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-blue-700"
-                      >
-                        <span>打开上架工作台</span>
-                      </Link>
+                      <div className="flex items-center gap-2">
+                        <Link
+                          to={`/listings/${item.id}?tab=preview`}
+                          className="inline-flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-gray-700 hover:bg-gray-50"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>预览</span>
+                        </Link>
+                        <Link
+                          to={`/listings/${item.id}`}
+                          className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-blue-700"
+                        >
+                          <span>打开上架工作台</span>
+                        </Link>
+                      </div>
                     </div>
                   </div>
                 );
