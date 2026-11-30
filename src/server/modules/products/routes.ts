@@ -12,6 +12,7 @@ import {
 import {
   createProduct,
   createSku,
+  createSkusBatch,
   deleteSku,
   getProductDetail,
   listProducts,
@@ -112,6 +113,10 @@ const createSkuSchema = z.object({
   status: z.enum(["active", "inactive"]).optional()
 });
 
+const batchCreateSkusSchema = z.object({
+  items: z.array(createSkuSchema).min(1, "请至少提供一个 SKU").max(200, "单次最多批量创建 200 个 SKU")
+});
+
 const updateSkuSchema = z.object({
   code: z.string().trim().min(1).max(80).optional(),
   name: z.string().trim().min(1).max(200).optional(),
@@ -174,6 +179,13 @@ export function registerProductRoutes(
     const body = createSkuSchema.parse(request.body);
     const sku = createSku(db, request.authUser!.id, id, body);
     return reply.status(201).send(sku);
+  });
+
+  app.post("/api/v1/products/:id/skus/batch", { preHandler: requireAuth }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = batchCreateSkusSchema.parse(request.body);
+    const items = createSkusBatch(db, request.authUser!.id, id, body.items);
+    return reply.status(201).send({ items });
   });
 
   app.patch(

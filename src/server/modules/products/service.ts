@@ -61,7 +61,7 @@ export interface UpdateProductInput extends Partial<ProductCostInputs & ProductS
 export interface CreateSkuInput {
   code: string;
   name: string;
-  attributes: Record<string, string>;
+  attributes?: Record<string, string>;
   extraSpecs?: Array<{ specKey: string; specValue: string; unit?: string }>;
   primaryAssetVersionId?: string | null;
   status?: SkuStatus;
@@ -171,9 +171,13 @@ function safeJsonParse<T>(raw: string, fallback: T): T {
   }
 }
 
+function storedAttributesCanonical(skuId: string, canonical: string): string {
+  return canonical === "[]" ? `empty:${skuId}` : canonical;
+}
+
 function skuAttributePairSignature(canonical: string): string | undefined {
   const pairs = safeJsonParse<unknown>(canonical, null);
-  if (!Array.isArray(pairs)) {
+  if (!Array.isArray(pairs) || pairs.length === 0) {
     return undefined;
   }
 
@@ -757,98 +761,149 @@ export function softDeleteProduct(
   });
 }
 
+function insertSkuInTx(
+  db: AppDatabase,
+  productId: string,
+  input: CreateSkuInput,
+  now: string
+): SkuRecord {
+  const skuId = crypto.randomUUID();
+  const code = input.code.trim();
+  const name = input.name.trim();
+  if (!code) {
+    throw new AppError(400, "VALIDATION_ERROR", "SKU 编码不能为空");
+  }
+  if (!name) {
+    throw new AppError(400, "VALIDATION_ERROR", "SKU 名称不能为空");
+  }
+
+  const { normalized, canonical } = canonicalizeSkuAttributes(input.attributes ?? {});
+  const storedCanonical = storedAttributesCanonical(skuId, canonical);
+
+  let primaryAssetVersionId: string | null = null;
+  if (input.primaryAssetVersionId !== undefined && input.primaryAssetVersionId !== null) {
+    const trimmedVersionId = input.primaryAssetVersionId.trim();
+    if (!trimmedVersionId) {
+      throw new AppError(400, "VALIDATION_ERROR", "SKU 主图素材版本 ID 不能为空");
+    }
+    ensureActiveAssetVersionExists(
+      db,
+      trimmedVersionId,
+      404,
+      "NOT_FOUND",
+      "指定的 SKU 主图素材版本不存在或已移入回收站"
+    );
+    primaryAssetVersionId = trimmedVersionId;
+  }
+
+  try {
+    db.raw
+      .prepare(
+        `INSERT INTO skus (
+           id, product_id, code, name, attributes_json, attributes_canonical,
+           extra_specs_json, primary_asset_version_id, status, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        skuId,
+        productId,
+        code,
+        name,
+        JSON.stringify(normalized),
+        storedCanonical,
+        JSON.stringify(input.extraSpecs ?? []),
+        primaryAssetVersionId,
+        input.status ?? "active",
+        now,
+        now
+      );
+  } catch (err) {
+    if (isUniqueConstraintError(err)) {
+      const message = err instanceof Error ? err.message : "";
+      if (message.includes("skus.code")) {
+        throw new AppError(409, "CONFLICT", `SKU 编码 "${code}" 全局已存在`);
+      }
+      throw new AppError(409, "CONFLICT", "当前商品下已存在相同规格组合的 SKU");
+    }
+    throw err;
+  }
+
+  ensureUniqueSkuAttributePairs(db, productId, skuId, skuAttributePairSignature(storedCanonical));
+
+  const row = db.raw
+    .prepare("SELECT * FROM skus WHERE id = ?")
+    .get(skuId) as unknown as SkuRow;
+  return mapSkuRow(row);
+}
+
 export function createSku(
   db: AppDatabase,
   actorUserId: string,
   productId: string,
   input: CreateSkuInput
 ): SkuRecord {
-  const skuId = crypto.randomUUID();
   const now = new Date().toISOString();
 
-  try {
-    return db.transaction(() => {
-      const product = db.raw
-        .prepare("SELECT id, spu FROM products WHERE id = ? AND deleted_at IS NULL")
-        .get(productId) as { id: string; spu: string } | undefined;
+  return db.transaction(() => {
+    const product = db.raw
+      .prepare("SELECT id, spu FROM products WHERE id = ? AND deleted_at IS NULL")
+      .get(productId) as { id: string; spu: string } | undefined;
 
-      if (!product) {
-        throw new AppError(404, "NOT_FOUND", "所属商品不存在或已删除");
-      }
-
-      const code = input.code.trim();
-      const name = input.name.trim();
-      if (!code) {
-        throw new AppError(400, "VALIDATION_ERROR", "SKU 编码不能为空");
-      }
-      if (!name) {
-        throw new AppError(400, "VALIDATION_ERROR", "SKU 名称不能为空");
-      }
-
-      const { normalized, canonical } = canonicalizeSkuAttributes(input.attributes);
-
-      let primaryAssetVersionId: string | null = null;
-      if (input.primaryAssetVersionId !== undefined && input.primaryAssetVersionId !== null) {
-        const trimmedVersionId = input.primaryAssetVersionId.trim();
-        if (!trimmedVersionId) {
-          throw new AppError(400, "VALIDATION_ERROR", "SKU 主图素材版本 ID 不能为空");
-        }
-        ensureActiveAssetVersionExists(
-          db,
-          trimmedVersionId,
-          404,
-          "NOT_FOUND",
-          "指定的 SKU 主图素材版本不存在或已移入回收站"
-        );
-        primaryAssetVersionId = trimmedVersionId;
-      }
-
-      db.raw
-        .prepare(
-          `INSERT INTO skus (
-             id, product_id, code, name, attributes_json, attributes_canonical,
-             extra_specs_json, primary_asset_version_id, status, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          skuId,
-          productId,
-          code,
-          name,
-          JSON.stringify(normalized),
-          canonical,
-          JSON.stringify(input.extraSpecs ?? []),
-          primaryAssetVersionId,
-          input.status ?? "active",
-          now,
-          now
-        );
-
-      ensureUniqueSkuAttributePairs(db, productId, skuId, skuAttributePairSignature(canonical));
-      rebuildProductSearchDocument(db, productId);
-      recordActivity(db, {
-        actorUserId,
-        action: "sku.create",
-        objectType: "sku",
-        objectId: skuId,
-        details: { productId, code }
-      });
-
-      const row = db.raw
-        .prepare("SELECT * FROM skus WHERE id = ?")
-        .get(skuId) as unknown as SkuRow;
-      return mapSkuRow(row);
-    });
-  } catch (err) {
-    if (isUniqueConstraintError(err)) {
-      const message = err instanceof Error ? err.message : "";
-      if (message.includes("skus.code")) {
-        throw new AppError(409, "CONFLICT", `SKU 编码 "${input.code.trim()}" 全局已存在`);
-      }
-      throw new AppError(409, "CONFLICT", "当前商品下已存在相同规格组合的 SKU");
+    if (!product) {
+      throw new AppError(404, "NOT_FOUND", "所属商品不存在或已删除");
     }
-    throw err;
+
+    const created = insertSkuInTx(db, productId, input, now);
+    rebuildProductSearchDocument(db, productId);
+    recordActivity(db, {
+      actorUserId,
+      action: "sku.create",
+      objectType: "sku",
+      objectId: created.id,
+      details: { productId, code: created.code }
+    });
+    return created;
+  });
+}
+
+export function createSkusBatch(
+  db: AppDatabase,
+  actorUserId: string,
+  productId: string,
+  items: CreateSkuInput[]
+): SkuRecord[] {
+  if (items.length === 0) {
+    throw new AppError(400, "VALIDATION_ERROR", "请至少选择一个待创建的 SKU 组合");
   }
+  if (items.length > 200) {
+    throw new AppError(400, "VALIDATION_ERROR", "单次最多批量创建 200 个 SKU");
+  }
+
+  const now = new Date().toISOString();
+  return db.transaction(() => {
+    const product = db.raw
+      .prepare("SELECT id, spu FROM products WHERE id = ? AND deleted_at IS NULL")
+      .get(productId) as { id: string; spu: string } | undefined;
+
+    if (!product) {
+      throw new AppError(404, "NOT_FOUND", "所属商品不存在或已删除");
+    }
+
+    const created: SkuRecord[] = [];
+    for (const item of items) {
+      created.push(insertSkuInTx(db, productId, item, now));
+    }
+
+    rebuildProductSearchDocument(db, productId);
+    recordActivity(db, {
+      actorUserId,
+      action: "sku.batch_create",
+      objectType: "product",
+      objectId: productId,
+      details: { productId, count: created.length, codes: created.map((s) => s.code) }
+    });
+    return created;
+  });
 }
 
 export function updateSku(
@@ -927,13 +982,14 @@ export function updateSku(
       }
       if (input.attributes !== undefined) {
         const { normalized, canonical } = canonicalizeSkuAttributes(input.attributes);
+        const storedCanonical = storedAttributesCanonical(skuId, canonical);
         const nextAttributesJson = JSON.stringify(normalized);
         sets.push("attributes_json = ?");
         params.push(nextAttributesJson);
         const nextSignature = skuAttributePairSignature(canonical);
         if (nextSignature !== skuAttributePairSignature(existing.attributes_canonical)) {
           sets.push("attributes_canonical = ?");
-          params.push(canonical);
+          params.push(storedCanonical);
           changedAttributeSignature = nextSignature;
         }
         if (nextAttributesJson !== existing.attributes_json) {

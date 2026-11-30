@@ -40,6 +40,7 @@ import { BatchAssetUpload, type PreparedUploadOptions } from "../components/Batc
 import { ConfirmDialog, type ConfirmDialogState } from "../components/ConfirmDialog";
 import { ProductCostFields } from "../components/ProductCostFields";
 import { ProductShippingFields } from "../components/ProductShippingFields";
+import { ProductSkuVariationsPanel } from "../components/ProductSkuVariationsPanel";
 import { parseProductCostDraft, toProductCostDraft } from "../utils/productCosts";
 import { parseProductShippingDraft, toProductShippingDraft } from "../utils/productShipping";
 import { recordRecentVisit } from "../utils/commandPalette";
@@ -232,13 +233,14 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
-  // SKU modal state
+  // SKU variation builder & edit modal state
+  const [variationBuilderOpen, setVariationBuilderOpen] = useState(false);
   const [skuModalOpen, setSkuModalOpen] = useState(false);
   const [editingSku, setEditingSku] = useState<SkuRecord | null>(null);
   const [skuCode, setSkuCode] = useState("");
   const [skuName, setSkuName] = useState("");
   const [skuStatus, setSkuStatus] = useState<SkuStatus>("active");
-  const [skuAttrs, setSkuAttrs] = useState<AttrRow[]>([{ key: "颜色", value: "" }]);
+  const [skuAttrs, setSkuAttrs] = useState<AttrRow[]>([{ key: "", value: "" }]);
   const [skuSaving, setSkuSaving] = useState(false);
   const [skuError, setSkuError] = useState<string | null>(null);
 
@@ -280,7 +282,6 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
   const [createListingOpen, setCreateListingOpen] = useState(false);
   const [newListingStoreId, setNewListingStoreId] = useState("");
   const [newListingName, setNewListingName] = useState("");
-  const [newListingLanguage, setNewListingLanguage] = useState("");
   const [newListingSkuIds, setNewListingSkuIds] = useState<string[]>([]);
   const [listingSubmitting, setListingSubmitting] = useState(false);
   const [listingFormError, setListingFormError] = useState<string | null>(null);
@@ -615,16 +616,6 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
     }
   };
 
-  const openCreateSku = () => {
-    setEditingSku(null);
-    setSkuCode(product ? `${product.spu}-` : "");
-    setSkuName("");
-    setSkuStatus("active");
-    setSkuAttrs([{ key: "颜色", value: "" }]);
-    setSkuError(null);
-    setSkuModalOpen(true);
-  };
-
   const openEditSku = (sku: SkuRecord) => {
     setEditingSku(sku);
     setSkuCode(sku.code);
@@ -634,7 +625,7 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
     setSkuAttrs(
       entries.length > 0
         ? entries.map(([key, value]) => ({ key, value }))
-        : [{ key: "颜色", value: "" }]
+        : [{ key: "", value: "" }]
     );
     setSkuError(null);
     setSkuModalOpen(true);
@@ -642,7 +633,7 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
 
   const handleSaveSku = async (event: FormEvent) => {
     event.preventDefault();
-    if (!id) return;
+    if (!id || !editingSku) return;
     const attributes: Record<string, string> = {};
     for (const row of skuAttrs) {
       const k = row.key.trim();
@@ -655,30 +646,17 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
       setSkuError("请填写 SKU 编码和名称");
       return;
     }
-    if (Object.keys(attributes).length === 0) {
-      setSkuError("请至少填写一项有效的规格属性（如 颜色 / 容量）");
-      return;
-    }
     setSkuSaving(true);
     setSkuError(null);
     try {
-      if (editingSku) {
-        await api.updateSku(id, editingSku.id, {
-          code: skuCode.trim(),
-          name: skuName.trim(),
-          status: skuStatus,
-          attributes
-        });
-      } else {
-        await api.createSku(id, {
-          code: skuCode.trim(),
-          name: skuName.trim(),
-          status: skuStatus,
-          attributes
-        });
-      }
+      await api.updateSku(id, editingSku.id, {
+        code: skuCode.trim(),
+        name: skuName.trim(),
+        status: skuStatus,
+        attributes
+      });
       setSkuModalOpen(false);
-      setNotice(editingSku ? "SKU 已更新" : "SKU 已创建");
+      setNotice("SKU 已更新");
       await loadAll();
     } catch (err) {
       setSkuError(err instanceof ApiClientError ? err.message : "保存 SKU 失败");
@@ -835,7 +813,6 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
     const activeStores = stores.filter((s) => s.status === "active");
     const firstStore = activeStores[0] ?? stores[0];
     setNewListingStoreId(firstStore?.id ?? "");
-    setNewListingLanguage(firstStore?.defaultLanguage ?? "en");
     setNewListingName(
       product && firstStore
         ? `${product.nameZh} - ${firstStore.name}`
@@ -864,7 +841,6 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
         productId: id,
         storeId: newListingStoreId,
         displayName: newListingName.trim(),
-        language: newListingLanguage.trim() || undefined,
         skuIds: newListingSkuIds
       });
       setCreateListingOpen(false);
@@ -1287,26 +1263,53 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
       )}
 
       {tab === "skus" && (
-        <div className="space-y-3">
-          <div className="flex items-center justify-between">
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs text-gray-500">
-              SKU 编码全局唯一；同一商品下不可存在完全相同的规格属性组合。
+              通过「变体与选项」批量生成 SKU 组合（类似 Shopee 规格配置）；SKU 编码全局唯一。
             </p>
-            <button
-              type="button"
-              onClick={openCreateSku}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>新增 SKU</span>
-            </button>
+            {product.skus.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setVariationBuilderOpen((prev) => !prev)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+                  variationBuilderOpen
+                    ? "border border-gray-200 bg-white text-gray-700 hover:bg-gray-50"
+                    : "bg-blue-600 text-white hover:bg-blue-700"
+                }`}
+              >
+                {variationBuilderOpen ? (
+                  <>
+                    <X className="h-3.5 w-3.5" />
+                    <span>收起变体配置</span>
+                  </>
+                ) : (
+                  <>
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>通过变体添加 SKU</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
 
-          {product.skus.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-gray-300 bg-white py-12 text-center text-xs text-gray-400">
-              暂无 SKU 变体，点击右上角「新增 SKU」添加颜色、尺寸或套装规格
-            </div>
-          ) : (
+          {(product.skus.length === 0 || variationBuilderOpen) && (
+            <ProductSkuVariationsPanel
+              key={product.id}
+              productId={product.id}
+              productSpu={product.spu}
+              existingSkus={product.skus}
+              canCollapse={product.skus.length > 0}
+              onCollapse={() => setVariationBuilderOpen(false)}
+              onCreated={async (createdCount) => {
+                setVariationBuilderOpen(false);
+                setNotice(`已通过变体组合创建 ${createdCount} 个 SKU`);
+                await loadAll();
+              }}
+            />
+          )}
+
+          {product.skus.length > 0 && (
             <div className="overflow-x-auto rounded-xl border border-gray-200 bg-white">
               <table className="w-full border-collapse text-left text-xs">
                 <thead>
@@ -1327,16 +1330,20 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
                       </td>
                       <td className="px-4 py-2.5 text-gray-800">{sku.name}</td>
                       <td className="px-4 py-2.5">
-                        <div className="flex flex-wrap gap-1.5">
-                          {Object.entries(sku.attributes).map(([k, v]) => (
-                            <span
-                              key={k}
-                              className="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] text-gray-700"
-                            >
-                              {k}: {v}
-                            </span>
-                          ))}
-                        </div>
+                        {Object.keys(sku.attributes).length > 0 ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {Object.entries(sku.attributes).map(([k, v]) => (
+                              <span
+                                key={k}
+                                className="rounded bg-gray-100 px-1.5 py-0.5 text-[11px] text-gray-700"
+                              >
+                                {k}: {v}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-gray-400">-</span>
+                        )}
                       </td>
                       <td className="px-4 py-2.5">
                         <span
@@ -2145,7 +2152,7 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
 
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
-                  <label className="font-medium text-gray-700">规格属性组合</label>
+                  <label className="font-medium text-gray-700">规格属性组合（选填）</label>
                   <button
                     type="button"
                     onClick={() => setSkuAttrs((prev) => [...prev, { key: "", value: "" }])}
@@ -2466,44 +2473,31 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
                   <span>{listingFormError}</span>
                 </div>
               )}
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block font-medium text-gray-700">
-                    目标店铺 <span className="text-rose-500">*</span>
-                  </label>
-                  <select
-                    value={newListingStoreId}
-                    onChange={(e) => {
-                      const sid = e.target.value;
-                      setNewListingStoreId(sid);
-                      const found = stores.find((s) => s.id === sid);
-                      if (found) {
-                        setNewListingLanguage(found.defaultLanguage);
-                        setNewListingName(`${product.nameZh} - ${found.name}`);
-                      }
-                    }}
-                    className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 focus:border-blue-500 focus:outline-none"
-                  >
-                    <option value="">请选择店铺</option>
-                    {stores
-                      .filter((s) => s.status === "active")
-                      .map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.name} ({s.platform} / {s.market})
-                        </option>
-                      ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block font-medium text-gray-700">文案语言</label>
-                  <input
-                    type="text"
-                    value={newListingLanguage}
-                    onChange={(e) => setNewListingLanguage(e.target.value)}
-                    placeholder="如 en / th / zh-CN"
-                    className="w-full rounded-lg border border-gray-200 px-3 py-2 focus:border-blue-500 focus:outline-none"
-                  />
-                </div>
+              <div>
+                <label className="mb-1 block font-medium text-gray-700">
+                  目标店铺 <span className="text-rose-500">*</span>
+                </label>
+                <select
+                  value={newListingStoreId}
+                  onChange={(e) => {
+                    const sid = e.target.value;
+                    setNewListingStoreId(sid);
+                    const found = stores.find((s) => s.id === sid);
+                    if (found) {
+                      setNewListingName(`${product.nameZh} - ${found.name}`);
+                    }
+                  }}
+                  className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 focus:border-blue-500 focus:outline-none"
+                >
+                  <option value="">请选择店铺</option>
+                  {stores
+                    .filter((s) => s.status === "active")
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.platform} / {s.market})
+                      </option>
+                    ))}
+                </select>
               </div>
               <div>
                 <label className="mb-1 block font-medium text-gray-700">

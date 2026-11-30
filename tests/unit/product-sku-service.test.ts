@@ -12,6 +12,7 @@ import {
   canonicalizeSkuAttributes,
   createProduct,
   createSku,
+  createSkusBatch,
   softDeleteProduct,
   updateProduct,
   updateSku
@@ -583,6 +584,69 @@ describe("product and SKU service hardening", () => {
     });
     expect(badProtoRes.statusCode).toBe(400);
     expect(badProtoRes.json().error.code).toBe("VALIDATION_ERROR");
+
+    // Multiple SKUs with omitted or empty attributes succeed over HTTP
+    const emptyRes1 = await runtime.app.inject({
+      method: "POST",
+      url: `/api/v1/products/${productId}/skus`,
+      headers,
+      payload: {
+        code: "SKU-HTTP-EMPTY-1",
+        name: "无属性 1"
+      }
+    });
+    expect(emptyRes1.statusCode).toBe(201);
+    expect(emptyRes1.json().attributes).toEqual({});
+
+    const emptyRes2 = await runtime.app.inject({
+      method: "POST",
+      url: `/api/v1/products/${productId}/skus`,
+      headers,
+      payload: {
+        code: "SKU-HTTP-EMPTY-2",
+        name: "无属性 2",
+        attributes: {}
+      }
+    });
+    expect(emptyRes2.statusCode).toBe(201);
+    expect(emptyRes2.json().attributes).toEqual({});
+
+    // Batch create endpoint creates multiple variation combinations atomically
+    const batchRes = await runtime.app.inject({
+      method: "POST",
+      url: `/api/v1/products/${productId}/skus/batch`,
+      headers,
+      payload: {
+        items: [
+          { code: "SKU-BATCH-WHT-S", name: "白 / S", attributes: { 颜色: "白", 尺码: "S" } },
+          { code: "SKU-BATCH-WHT-M", name: "白 / M", attributes: { 颜色: "白", 尺码: "M" }, status: "inactive" }
+        ]
+      }
+    });
+    expect(batchRes.statusCode).toBe(201);
+    expect(batchRes.json().items).toHaveLength(2);
+    expect(batchRes.json().items[1].status).toBe("inactive");
+
+    // Batch create rolls back completely when any item conflicts on SKU code
+    const batchConflictRes = await runtime.app.inject({
+      method: "POST",
+      url: `/api/v1/products/${productId}/skus/batch`,
+      headers,
+      payload: {
+        items: [
+          { code: "SKU-BATCH-ROLLBACK", name: "黑 / S", attributes: { 颜色: "黑", 尺码: "S" } },
+          { code: "SKU-BATCH-WHT-S", name: "重复编码", attributes: { 颜色: "黑", 尺码: "M" } }
+        ]
+      }
+    });
+    expect(batchConflictRes.statusCode).toBe(409);
+    const detailAfterRollback = await runtime.app.inject({
+      method: "GET",
+      url: `/api/v1/products/${productId}`,
+      headers
+    });
+    const codesAfterRollback = (detailAfterRollback.json().skus as Array<{ code: string }>).map((s) => s.code);
+    expect(codesAfterRollback).not.toContain("SKU-BATCH-ROLLBACK");
   });
 
   it("rolls back softDeleteProduct atomically when activity logging fails", () => {
@@ -620,5 +684,91 @@ describe("product and SKU service hardening", () => {
     expect(deleted.impact.skuCount).toBe(1);
     expect(deleted.impact.warning).toContain("1 个 SKU");
     expect(searchEntityIds(db, "product", "SPU-DEL-ATOMIC")).not.toContain(product.id);
+  });
+
+  it("allows multiple SKUs with empty or omitted attributes on the same product while keeping non-empty combinations unique", () => {
+    const { db, actorUserId } = createTestEnv();
+    const product = createProduct(db, actorUserId, {
+      spu: "SPU-EMPTY-ATTRS",
+      nameZh: "无规格属性测试商品"
+    });
+
+    const skuA = createSku(db, actorUserId, product.id, {
+      code: "SPU-EMPTY-ATTRS-1",
+      name: "象牙白"
+    });
+    const skuB = createSku(db, actorUserId, product.id, {
+      code: "SPU-EMPTY-ATTRS-2",
+      name: "曜石黑",
+      attributes: {}
+    });
+    expect(skuA.attributes).toEqual({});
+    expect(skuB.attributes).toEqual({});
+
+    // Simulate a legacy row storing attributes_canonical = '[]' and ensure another empty-attribute SKU still succeeds
+    db.raw.prepare("UPDATE skus SET attributes_canonical = '[]' WHERE id = ?").run(skuA.id);
+    const skuC = createSku(db, actorUserId, product.id, {
+      code: "SPU-EMPTY-ATTRS-3",
+      name: "樱花粉",
+      attributes: {}
+    });
+    expect(skuC.attributes).toEqual({});
+
+    // Updating an empty-attribute SKU to a non-empty combination still enforces uniqueness
+    const colored = updateSku(db, actorUserId, product.id, skuB.id, {
+      attributes: { 颜色: "曜石黑" }
+    });
+    expect(colored.attributes).toEqual({ 颜色: "曜石黑" });
+    expectAppError(
+      () =>
+        updateSku(db, actorUserId, product.id, skuC.id, {
+          attributes: { 颜色: "曜石黑" }
+        }),
+      409,
+      "CONFLICT",
+      "相同规格组合"
+    );
+
+    // Clearing attributes back to empty allows another SKU to take the freed combination and coexists with other empty SKUs
+    const cleared = updateSku(db, actorUserId, product.id, skuB.id, {
+      attributes: {}
+    });
+    expect(cleared.attributes).toEqual({});
+    const reused = updateSku(db, actorUserId, product.id, skuC.id, {
+      attributes: { 颜色: "曜石黑" }
+    });
+    expect(reused.attributes).toEqual({ 颜色: "曜石黑" });
+  });
+
+  it("creates variation SKUs atomically in createSkusBatch and rolls back all rows on conflict", () => {
+    const { db, actorUserId } = createTestEnv();
+    const product = createProduct(db, actorUserId, {
+      spu: "SPU-BATCH-VAR",
+      nameZh: "批量变体商品"
+    });
+
+    const created = createSkusBatch(db, actorUserId, product.id, [
+      { code: "SPU-BATCH-VAR-01", name: "红 / S", attributes: { 颜色: "红", 尺码: "S" } },
+      { code: "SPU-BATCH-VAR-02", name: "红 / M", attributes: { 颜色: "红", 尺码: "M" } }
+    ]);
+    expect(created).toHaveLength(2);
+    expect(matchProductFtsIds(db, "SPU-BATCH-VAR-02")).toContain(product.id);
+
+    // Duplicate attribute combination within the same batch rolls back the entire batch
+    expectAppError(
+      () =>
+        createSkusBatch(db, actorUserId, product.id, [
+          { code: "SPU-BATCH-VAR-03", name: "蓝 / S", attributes: { 颜色: "蓝", 尺码: "S" } },
+          { code: "SPU-BATCH-VAR-04", name: "蓝 / S 重复", attributes: { 颜色: "蓝", 尺码: "s" } }
+        ]),
+      409,
+      "CONFLICT",
+      "相同规格组合"
+    );
+
+    const remainingCount = db.raw
+      .prepare("SELECT COUNT(*) AS count FROM skus WHERE product_id = ?")
+      .get(product.id) as { count: number };
+    expect(Number(remainingCount.count)).toBe(2);
   });
 });

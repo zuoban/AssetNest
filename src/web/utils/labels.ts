@@ -16,6 +16,7 @@ export const ACTIVITY_ACTION_LABELS: Record<string, string> = {
   "product.master_image.set_primary": "设为主参考母图",
   "product.master_image.unlock": "解锁商品母图",
   "sku.create": "新建 SKU 变体",
+  "sku.batch_create": "批量新建 SKU 变体",
   "sku.update": "更新 SKU 变体",
   "sku.delete": "删除 SKU 变体",
   "folder.create": "新建素材文件夹",

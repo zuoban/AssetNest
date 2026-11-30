@@ -396,13 +396,27 @@ export const api = {
     payload: {
       code: string;
       name: string;
-      attributes: Record<string, string>;
+      attributes?: Record<string, string>;
       status?: SkuStatus;
     }
   ): Promise<SkuRecord> {
     return requestJson(`/api/v1/products/${productId}/skus`, {
       method: "POST",
       body: JSON.stringify(payload)
+    });
+  },
+  createSkusBatch(
+    productId: string,
+    items: Array<{
+      code: string;
+      name: string;
+      attributes?: Record<string, string>;
+      status?: SkuStatus;
+    }>
+  ): Promise<{ items: SkuRecord[] }> {
+    return requestJson(`/api/v1/products/${productId}/skus/batch`, {
+      method: "POST",
+      body: JSON.stringify({ items })
     });
   },
   updateSku(

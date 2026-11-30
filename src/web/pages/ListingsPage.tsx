@@ -123,7 +123,6 @@ export function ListingsPage() {
   const [customDisplayName, setCustomDisplayName] = useState<string | null>(null);
   const newStore = stores.find((store) => store.id === newStoreId);
   const newDisplayName = customDisplayName ?? (newProduct && newStore ? `${newProduct.nameZh} · ${newStore.name}` : "");
-  const [newLanguage, setNewLanguage] = useState("");
   const [newExternalId, setNewExternalId] = useState("");
   const [newExternalUrl, setNewExternalUrl] = useState("");
   const [newStatus, setNewStatus] = useState<ListingStatus>("draft");
@@ -274,7 +273,6 @@ export function ListingsPage() {
     setNewProduct(selectedProduct ?? null);
     setNewStoreId(selectedStore?.id ?? "");
     setCustomDisplayName(null);
-    setNewLanguage(selectedStore?.defaultLanguage ?? "en");
     setNewExternalId("");
     setNewExternalUrl("");
     setNewStatus("draft");
@@ -366,7 +364,6 @@ export function ListingsPage() {
     setNewStoreId(storeId);
     const store = stores.find((item) => item.id === storeId);
     if (store) {
-      setNewLanguage(store.defaultLanguage);
       if (!customDisplayName?.trim()) setCustomDisplayName(null);
     }
   };
@@ -384,7 +381,6 @@ export function ListingsPage() {
         productId: newProductId,
         storeId: newStoreId,
         displayName: newDisplayName.trim(),
-        language: newLanguage || undefined,
         externalId: newExternalId.trim() || null,
         externalUrl: newExternalUrl.trim() || null,
         status: newStatus,
@@ -908,40 +904,21 @@ export function ListingsPage() {
                   <p role="status" className="mt-1 text-gray-600">没有匹配的商品</p>
                 )}
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block font-medium text-gray-700">目标店铺 *</label>
-                  <select
-                    required
-                    value={newStoreId}
-                    onChange={(e) => handleStoreChangeInCreate(e.target.value)}
-                    className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2"
-                  >
-                    <option value="">请选择店铺</option>
-                    {stores.map((st) => (
-                      <option key={st.id} value={st.id}>
-                        {st.name} ({st.platform}/{st.market})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block font-medium text-gray-700">文案语言</label>
-                  <select
-                    value={newLanguage}
-                    onChange={(e) => setNewLanguage(e.target.value)}
-                    className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2"
-                  >
-                    {newLanguage && !dictionaries?.languages.some((lang) => lang.code === newLanguage) && (
-                      <option value={newLanguage}>{newLanguage}</option>
-                    )}
-                    {dictionaries?.languages.map((lang) => (
-                      <option key={lang.code} value={lang.code}>
-                        {lang.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+              <div>
+                <label className="mb-1 block font-medium text-gray-700">目标店铺 *</label>
+                <select
+                  required
+                  value={newStoreId}
+                  onChange={(e) => handleStoreChangeInCreate(e.target.value)}
+                  className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2"
+                >
+                  <option value="">请选择店铺</option>
+                  {stores.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {st.name} ({st.platform}/{st.market})
+                    </option>
+                  ))}
+                </select>
               </div>
               <div>
                 <label className="mb-1 block font-medium text-gray-700">上架展示名称 *</label>
