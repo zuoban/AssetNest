@@ -41,7 +41,7 @@ import { StorageRegistry } from "../storage/registry.js";
 import { AppError, registerErrorHandler } from "./errors.js";
 import { verifyCsrfHeaderAndOrigin } from "./security.js";
 
-export const APP_VERSION = "0.3.0";
+export const APP_VERSION = "0.4.0";
 
 function extractRequestPathname(rawUrl: string): string {
   const endIndex = rawUrl.search(/[?#]/);
