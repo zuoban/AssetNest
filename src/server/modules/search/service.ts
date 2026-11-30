@@ -7,6 +7,13 @@ type SearchWriteOptions = {
   insertOnlyFts?: boolean;
 };
 
+const UPSERT_SEARCH_DOCUMENT = `INSERT INTO search_documents (entity_type, entity_id, search_text, updated_at)
+  VALUES (?, ?, ?, ?)
+  ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+    search_text = excluded.search_text,
+    updated_at = excluded.updated_at`;
+const INSERT_SEARCH_FTS = "INSERT INTO search_fts (entity_type, entity_id, search_text) VALUES (?, ?, ?)";
+
 function normalizeSearchText(searchText: string): string {
   return searchText.replace(/\s+/g, " ").trim();
 }
@@ -69,13 +76,31 @@ interface ListingSearchSource {
   language: string;
   external_id: string | null;
   notes: string;
-  spu: string;
-  name_zh: string;
-  name_en: string;
-  store_name: string;
-  platform: string;
-  market: string;
+  spu: string | null;
+  name_zh: string | null;
+  name_en: string | null;
+  store_name: string | null;
+  platform: string | null;
+  market: string | null;
   content_json: string | null;
+}
+
+function listingSearchQuery(linkJoin: "JOIN" | "LEFT JOIN" = "JOIN"): string {
+  return `SELECT
+    l.id, l.display_name, l.language, l.external_id, l.notes, l.deleted_at,
+    p.spu, p.name_zh, p.name_en,
+    s.name AS store_name, s.platform, s.market,
+    d.content_json, (p.id IS NOT NULL AND s.id IS NOT NULL) AS has_links
+  FROM listings l
+  ${linkJoin} products p ON p.id = l.product_id
+  ${linkJoin} stores s ON s.id = l.store_id
+  LEFT JOIN listing_pdp_drafts d ON d.listing_id = l.id`;
+}
+
+function hasListingsTable(db: AppDatabase): boolean {
+  return db.raw
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'listings'")
+    .get() !== undefined;
 }
 
 function formatProductSearchText(
@@ -191,13 +216,7 @@ export function upsertSearchDocument(
   const now = new Date().toISOString();
 
   db.raw
-    .prepare(
-      `INSERT INTO search_documents (entity_type, entity_id, search_text, updated_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(entity_type, entity_id) DO UPDATE SET
-         search_text = excluded.search_text,
-         updated_at = excluded.updated_at`
-    )
+    .prepare(UPSERT_SEARCH_DOCUMENT)
     .run(entityType, entityId, normalized, now);
 
   if (!options?.insertOnlyFts) {
@@ -208,7 +227,7 @@ export function upsertSearchDocument(
 
   if (normalized.length > 0) {
     db.raw
-      .prepare("INSERT INTO search_fts (entity_type, entity_id, search_text) VALUES (?, ?, ?)")
+      .prepare(INSERT_SEARCH_FTS)
       .run(entityType, entityId, normalized);
   }
 }
@@ -368,37 +387,47 @@ export function rebuildProductLinkedAssetSearchDocuments(db: AppDatabase, produc
   }
 }
 
-export function rebuildProductLinkedListingSearchDocuments(
-  db: AppDatabase,
-  productId: string
-): void {
-  const exists = db.raw
-    .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'listings'")
-    .get() as { ok: number } | undefined;
-  if (!exists) {
-    return;
-  }
-  const rows = db.raw
-    .prepare("SELECT id FROM listings WHERE product_id = ? AND deleted_at IS NULL")
-    .all(productId) as Array<{ id: string }>;
-  for (const row of rows) {
-    rebuildListingSearchDocument(db, row.id);
-  }
+export function rebuildProductLinkedListingSearchDocuments(db: AppDatabase, productId: string): void {
+  rebuildLinkedListingSearchDocuments(db, "product_id", productId);
 }
 
 export function rebuildStoreLinkedListingSearchDocuments(db: AppDatabase, storeId: string): void {
-  const exists = db.raw
-    .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'listings'")
-    .get() as { ok: number } | undefined;
-  if (!exists) {
-    return;
-  }
-  const rows = db.raw
-    .prepare("SELECT id FROM listings WHERE store_id = ? AND deleted_at IS NULL")
-    .all(storeId) as Array<{ id: string }>;
-  for (const row of rows) {
-    rebuildListingSearchDocument(db, row.id);
-  }
+  rebuildLinkedListingSearchDocuments(db, "store_id", storeId);
+}
+
+function rebuildLinkedListingSearchDocuments(
+  db: AppDatabase,
+  linkColumn: "product_id" | "store_id",
+  linkId: string
+): void {
+  if (!hasListingsTable(db)) return;
+
+  db.transaction(() => {
+    const scope = `l.${linkColumn} = ? AND l.deleted_at IS NULL`;
+    const liveListings = `FROM listings l WHERE ${scope}`;
+    // FTS IDs are unindexed. Skip the scan for an empty scope and build the ID set once otherwise.
+    if (!db.raw.prepare(`SELECT 1 ${liveListings} LIMIT 1`).get(linkId)) return;
+    db.raw.prepare(
+      `DELETE FROM search_fts
+       WHERE entity_type = 'listing' AND entity_id IN (SELECT l.id ${liveListings})`
+    ).run(linkId);
+
+    const upsertDoc = db.raw.prepare(UPSERT_SEARCH_DOCUMENT);
+    const insertFts = db.raw.prepare(INSERT_SEARCH_FTS);
+    const deleteDoc = db.raw.prepare("DELETE FROM search_documents WHERE entity_type = 'listing' AND entity_id = ?");
+    const listings = db.raw.prepare(`${listingSearchQuery("LEFT JOIN")} WHERE ${scope}`);
+    const now = new Date().toISOString();
+    for (const row of listings.iterate(linkId) as IterableIterator<ListingSearchSource & { has_links: number }>) {
+      // Older databases can contain live listings with dangling foreign keys.
+      if (!row.has_links) {
+        deleteDoc.run(row.id);
+        continue;
+      }
+      const text = normalizeSearchText(formatListingSearchText(row));
+      upsertDoc.run("listing", row.id, text, now);
+      if (text.length > 0) insertFts.run("listing", row.id, text);
+    }
+  });
 }
 
 export function rebuildListingSearchDocument(
@@ -406,43 +435,11 @@ export function rebuildListingSearchDocument(
   listingId: string,
   options?: SearchWriteOptions
 ): void {
-  const exists = db.raw
-    .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'listings'")
-    .get() as { ok: number } | undefined;
-  if (!exists) {
-    return;
-  }
+  if (!hasListingsTable(db)) return;
 
   const row = db.raw
-    .prepare(
-      `SELECT
-         l.id, l.display_name, l.language, l.external_id, l.notes, l.deleted_at,
-         p.spu, p.name_zh, p.name_en,
-         s.name AS store_name, s.platform, s.market,
-         d.content_json
-       FROM listings l
-       JOIN products p ON p.id = l.product_id
-       JOIN stores s ON s.id = l.store_id
-       LEFT JOIN listing_pdp_drafts d ON d.listing_id = l.id
-       WHERE l.id = ?`
-    )
-    .get(listingId) as
-    | {
-        id: string;
-        display_name: string;
-        language: string;
-        external_id: string | null;
-        notes: string;
-        deleted_at: string | null;
-        spu: string;
-        name_zh: string;
-        name_en: string;
-        store_name: string;
-        platform: string;
-        market: string;
-        content_json: string | null;
-      }
-    | undefined;
+    .prepare(`${listingSearchQuery()} WHERE l.id = ?`)
+    .get(listingId) as (ListingSearchSource & { deleted_at: string | null }) | undefined;
 
   if (!row || row.deleted_at !== null) {
     removeSearchDocument(db, "listing", listingId);
@@ -749,23 +746,9 @@ export function rebuildAllSearchDocuments(db: AppDatabase): {
       productsByAssetCursor?.close();
     }
 
-    const listingsTableExists = db.raw
-      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'listings'")
-      .get() as { ok: number } | undefined;
     let listingCount = 0;
-    if (listingsTableExists) {
-      const listingStmt = db.raw.prepare(
-        `SELECT
-           l.id, l.display_name, l.language, l.external_id, l.notes,
-           p.spu, p.name_zh, p.name_en,
-           s.name AS store_name, s.platform, s.market,
-           d.content_json
-         FROM listings l
-         JOIN products p ON p.id = l.product_id
-         JOIN stores s ON s.id = l.store_id
-         LEFT JOIN listing_pdp_drafts d ON d.listing_id = l.id
-         WHERE l.deleted_at IS NULL`
-      );
+    if (hasListingsTable(db)) {
+      const listingStmt = db.raw.prepare(`${listingSearchQuery()} WHERE l.deleted_at IS NULL`);
 
       for (const listing of listingStmt.iterate() as IterableIterator<ListingSearchSource>) {
         writeSearchDoc("listing", listing.id, formatListingSearchText(listing));

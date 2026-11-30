@@ -1,19 +1,23 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import type { StatementSync } from "node:sqlite";
+import { afterEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { loadConfig } from "../../src/server/config/loader.js";
+import { openDatabase } from "../../src/server/db/database.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
 import { AppError } from "../../src/server/http/errors.js";
 import { batchOperateAssets, updateAsset } from "../../src/server/modules/assets/service.js";
 import { createListing, softDeleteListing, updateListing } from "../../src/server/modules/listings/service.js";
 import { createStore, listStores, updateStore } from "../../src/server/modules/listings/stores.js";
-import type { UpdateProductInput } from "../../src/server/modules/products/service.js";
+import { createProduct, softDeleteProduct, updateProduct, type UpdateProductInput } from "../../src/server/modules/products/service.js";
 import {
   rebuildAllSearchDocuments,
   rebuildAssetSearchDocument,
   rebuildListingSearchDocument,
+  rebuildProductLinkedListingSearchDocuments,
   rebuildProductSearchDocument,
+  rebuildStoreLinkedListingSearchDocuments,
   type SearchEntityType
 } from "../../src/server/modules/search/service.js";
 import {
@@ -363,6 +367,127 @@ describe("Listing search index synchronization & app lifecycle", () => {
     expect(new Set(await queryListings("SPU-NEW-LANTERN"))).toEqual(
       new Set([activeListingId, trashedListingId])
     );
+  });
+
+  it("batches linked listing FTS updates and preserves listings outside each live scope", async () => {
+    const { runtime: { db } } = await bootApp();
+    const { id: actorId } = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
+    const product = createProduct(db, actorId, { spu: "ScopeProductOld", nameZh: "主商品" });
+    const otherProduct = createProduct(db, actorId, { spu: "ScopeProductOther", nameZh: "其他商品" });
+    const addStore = (name: string) => createStore(db, actorId, {
+      name, platform: "shopee", market: "PH", defaultLanguage: "en"
+    }).id;
+    const storeId = addStore("ScopeStoreOld");
+    const otherStoreId = addStore("ScopeStoreOther");
+    const addListing = (displayName: string, productId = product.id, shopId = storeId) =>
+      createListing(db, actorId, { displayName, productId, storeId: shopId }).id;
+    const common = addListing("SharedScope");
+    const productOnly = addListing("ProductOnly", product.id, otherStoreId);
+    const storeOnly = addListing("StoreOnly", otherProduct.id);
+    const trashed = addListing("TrashedScope");
+    const missingStore = addListing("MissingScopeStore");
+    const missingProduct = addListing("MissingScopeProduct");
+    softDeleteProduct(db, actorId, otherProduct.id);
+
+    // Preserve stale index rows to verify that the batch skips soft-deleted listings and cleans live orphans.
+    db.raw.prepare("UPDATE listings SET deleted_at = 'trashed' WHERE id = ?").run(trashed);
+    db.raw.exec("PRAGMA foreign_keys = OFF");
+    try {
+      db.raw.prepare("UPDATE listings SET store_id = 'missing' WHERE id = ?").run(missingStore);
+      db.raw.prepare("UPDATE listings SET product_id = 'missing' WHERE id = ?").run(missingProduct);
+    } finally {
+      db.raw.exec("PRAGMA foreign_keys = ON");
+    }
+
+    const runUpdate = (update: () => unknown, expectedFtsDeletes: number) => {
+      const prepare = db.raw.prepare.bind(db.raw);
+      const deletes: MockInstance<StatementSync["run"]>[] = [];
+      const spy = vi.spyOn(db.raw, "prepare").mockImplementation((sql) => {
+        const stmt = prepare(sql);
+        if (/^DELETE FROM search_fts\b/.test(sql)) deletes.push(vi.spyOn(stmt, "run"));
+        return stmt;
+      });
+      try {
+        update();
+        const statements = spy.mock.calls.map(([sql]) => sql);
+        expect(statements.filter((sql) => /sqlite_master.*'listings'/.test(sql))).toHaveLength(1);
+        expect(statements.filter((sql) => /FROM listings l\s+(?:LEFT )?JOIN products/.test(sql))).toHaveLength(1);
+        expect(statements.filter((sql) => /^DELETE FROM search_fts\b/.test(sql))).toHaveLength(expectedFtsDeletes);
+        expect(deletes.map((run) => run.mock.calls.length)).toEqual(Array(expectedFtsDeletes).fill(1));
+      } finally {
+        spy.mockRestore();
+        for (const run of deletes) run.mockRestore();
+      }
+    };
+    const match = db.raw.prepare(
+      "SELECT entity_id FROM search_fts WHERE entity_type = 'listing' AND search_fts MATCH ? ORDER BY entity_id"
+    );
+    const hits = (term: string) => match.all(term).map((row) => row.entity_id);
+    const docs = db.raw.prepare(
+      "SELECT entity_id, search_text, updated_at FROM search_documents WHERE entity_type = 'listing' ORDER BY entity_id"
+    );
+    const fts = db.raw.prepare(
+      "SELECT rowid, entity_id, search_text FROM search_fts WHERE entity_type = 'listing' ORDER BY entity_id, rowid"
+    );
+    const markDocs = db.raw.prepare("UPDATE search_documents SET updated_at = 'marker' WHERE entity_type = 'listing'");
+    db.raw.prepare("INSERT INTO search_fts (entity_type, entity_id, search_text) VALUES ('listing', ?, ?)")
+      .run(common, "DuplicateLegacyIndex");
+    expect(hits("DuplicateLegacyIndex")).toEqual([common]);
+    let previousFtsRows = fts.all();
+    const previousDocs = docs.all();
+
+    db.raw.exec(`CREATE TEMP TRIGGER fail_listing_search_write BEFORE UPDATE ON search_documents
+      WHEN NEW.entity_type = 'listing'
+      BEGIN SELECT RAISE(ABORT, 'listing index write failed'); END;`);
+    try {
+      expect(() => rebuildStoreLinkedListingSearchDocuments(db, storeId)).toThrow("listing index write failed");
+      expect(docs.all()).toEqual(previousDocs);
+      expect(fts.all()).toEqual(previousFtsRows);
+    } finally {
+      db.raw.exec("DROP TRIGGER fail_listing_search_write");
+    }
+    const checkDocs = (untouched: string[]) => {
+      const rows = docs.all();
+      const ftsRows = fts.all();
+      expect(rows.filter((row) => row.updated_at === "marker").map((row) => row.entity_id)).toEqual(untouched.sort());
+      expect(ftsRows.map(({ entity_id, search_text }) => ({ entity_id, search_text })))
+        .toEqual(rows.map(({ entity_id, search_text }) => ({ entity_id, search_text })));
+      const untouchedFts = (row: { entity_id?: unknown }) => untouched.includes(String(row.entity_id));
+      expect(ftsRows.filter(untouchedFts)).toEqual(previousFtsRows.filter(untouchedFts));
+      previousFtsRows = ftsRows;
+    };
+
+    markDocs.run();
+    runUpdate(() => updateProduct(db, actorId, product.id, { spu: "ScopeProductNew" }), 2);
+    expect(hits("ScopeProductNew")).toEqual([common, productOnly].sort());
+    expect(hits("ScopeProductOld")).toEqual([trashed, missingProduct].sort());
+    expect(hits("MissingScopeStore")).toEqual([]);
+    expect(hits("DuplicateLegacyIndex")).toEqual([]);
+    checkDocs([storeOnly, trashed, missingProduct]);
+
+    markDocs.run();
+    runUpdate(() => updateStore(db, actorId, storeId, { name: "ScopeStoreNew" }), 1);
+    expect(hits("ScopeStoreNew")).toEqual([common, storeOnly].sort());
+    expect(hits("ScopeStoreOld")).toEqual([trashed]);
+    expect(hits("MissingScopeProduct")).toEqual([]);
+    expect(hits("ScopeProductOther")).toEqual([storeOnly]);
+    checkDocs([productOnly, trashed]);
+  });
+
+  it("skips linked listing rebuilds without a listings table or any live matches", () => {
+    const db = openDatabase({ dbPath: ":memory:" });
+    const rebuild = () => {
+      rebuildProductLinkedListingSearchDocuments(db, "product");
+      rebuildStoreLinkedListingSearchDocuments(db, "store");
+    };
+    try {
+      rebuild();
+      db.raw.exec(`CREATE TABLE listings (id TEXT, product_id TEXT, store_id TEXT, deleted_at TEXT);
+        INSERT INTO listings VALUES ('trashed', 'product', 'store', 'deleted');`);
+      rebuild();
+    } finally {
+      db.close();
+    }
   });
 
   it("allows GET/HEAD /healthz with query params during maintenance mode while blocking other routes with 503", async () => {
