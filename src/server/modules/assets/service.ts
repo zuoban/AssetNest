@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import path from "node:path";
 import type {
   AssetDetail,
@@ -26,11 +25,13 @@ import {
 } from "../media/detect.js";
 import {
   buildThumbnailRelPath,
+  createAbortError,
   generateThumbnailFromFile,
   generateThumbnailFromStream,
   inspectImageDimensions,
   isValidThumbnailFile,
-  resolveThumbnailAbsPath
+  resolveThumbnailAbsPath,
+  type ThumbnailGenerationResult
 } from "../media/thumbnail.js";
 import { buildEntitySearchClause, rebuildAssetSearchDocument } from "../search/service.js";
 import { recordActivity } from "../system/activity.js";
@@ -1339,48 +1340,180 @@ export function resolveAssetVersionFile(
   };
 }
 
+type InFlightThumbnailResult = ThumbnailGenerationResult & { preserveCachedThumbnail?: boolean };
+
+interface InFlightThumbnailGeneration {
+  storageId: string;
+  objectKey: string;
+  forceRegenerate: boolean;
+  controller: AbortController;
+  activeWaiters: number;
+  promise: Promise<InFlightThumbnailResult>;
+}
+
+const inFlightThumbnailGenerations = new Map<string, InFlightThumbnailGeneration>();
+
+function removeThumbnailGeneration(key: string, entry: InFlightThumbnailGeneration): void {
+  if (inFlightThumbnailGenerations.get(key) === entry) {
+    inFlightThumbnailGenerations.delete(key);
+  }
+}
+
+function waitForThumbnailGeneration(
+  entry: InFlightThumbnailGeneration,
+  callerSignal?: AbortSignal,
+  join = true
+): Promise<InFlightThumbnailResult> {
+  if (join) entry.activeWaiters += 1;
+  return new Promise((resolve, reject) => {
+    let waiting = true;
+    function release() {
+      if (!waiting) return false;
+      waiting = false;
+      callerSignal?.removeEventListener("abort", onAbort);
+      if (join) entry.activeWaiters -= 1;
+      return true;
+    }
+    function onAbort() {
+      if (!release()) return;
+      if (join && entry.activeWaiters === 0) {
+        entry.controller.abort(callerSignal?.reason);
+      }
+      reject(createAbortError(callerSignal?.reason));
+    }
+
+    if (callerSignal?.aborted) {
+      onAbort();
+      return;
+    }
+    callerSignal?.addEventListener("abort", onAbort, { once: true });
+    void entry.promise.then(
+      (result) => {
+        if (release()) resolve(result);
+      },
+      (err: unknown) => {
+        if (release()) reject(err);
+      }
+    );
+  });
+}
+
 export async function ensureThumbnailReady(
   db: AppDatabase,
   config: ResolvedAppConfig,
   storageRegistry: StorageRegistry,
   versionInfo: ResolvedAssetVersionFile,
-  forceRegenerate = false
+  forceRegenerate = false,
+  options?: { signal?: AbortSignal }
 ): Promise<{ absPath: string; thumbStatus: ThumbStatus; regenerated: boolean }> {
   if (!isRasterImageMime(versionInfo.mimeType)) {
     throw new AppError(404, "NOT_FOUND", "当前文件类型不支持位图缩略图");
   }
+  const signal = options?.signal;
+  if (signal?.aborted) throw createAbortError(signal.reason);
 
-  const relKey = versionInfo.thumbKey || buildThumbnailRelPath(versionInfo.sha256);
-  const absPath = resolveThumbnailAbsPath(config.cache.path, relKey);
-
-  if (!forceRegenerate && (await isValidThumbnailFile(absPath))) {
-    return { absPath, thumbStatus: "ready", regenerated: false };
+  function updateThumbnail({ thumbStatus, thumbKey }: ThumbnailGenerationResult) {
+    db.transaction(() => {
+      db.raw
+        .prepare(`UPDATE asset_versions SET thumb_status = ?, thumb_key = ?
+                  WHERE id = ? AND (thumb_status IS NOT ? OR thumb_key IS NOT ?)`)
+        .run(thumbStatus, thumbKey, versionInfo.versionId, thumbStatus, thumbKey);
+    });
   }
 
-  if (forceRegenerate) {
-    await fsp.rm(absPath, { force: true }).catch(() => {});
+  const canonicalRelKey = buildThumbnailRelPath(versionInfo.sha256);
+  const absPath = resolveThumbnailAbsPath(config.cache.path, canonicalRelKey);
+  const targetKey = path.resolve(absPath);
+  let entry: InFlightThumbnailGeneration;
+
+  while (true) {
+    if (signal?.aborted) throw createAbortError(signal.reason);
+    let existing = inFlightThumbnailGenerations.get(targetKey);
+    if (!forceRegenerate && (!existing || existing.forceRegenerate)) {
+      const cached = await isValidThumbnailFile(absPath);
+      if (signal?.aborted) throw createAbortError(signal.reason);
+      existing = inFlightThumbnailGenerations.get(targetKey);
+      if ((!existing || existing.forceRegenerate) && cached) {
+        updateThumbnail({ thumbStatus: "ready", thumbKey: canonicalRelKey });
+        return { absPath, thumbStatus: "ready", regenerated: false };
+      }
+    }
+
+    if (existing) {
+      if (!forceRegenerate && !existing.controller.signal.aborted &&
+          existing.storageId === versionInfo.storageId && existing.objectKey === versionInfo.objectKey) {
+        entry = existing;
+        break;
+      }
+      // A conflicting request waits without keeping the current generation alive.
+      await waitForThumbnailGeneration(existing, signal, false).catch(() => {
+        if (signal?.aborted) throw createAbortError(signal.reason);
+      });
+      continue;
+    }
+
+    const controller = new AbortController();
+    const generation: InFlightThumbnailGeneration = {
+      storageId: versionInfo.storageId,
+      objectKey: versionInfo.objectKey,
+      forceRegenerate,
+      controller,
+      activeWaiters: 0,
+      promise: Promise.resolve().then(async () => {
+        const generationSignal = controller.signal;
+        if (generationSignal.aborted) throw createAbortError(generationSignal.reason);
+        const provider = storageRegistry.require(versionInfo.storageId);
+        const readRes = await provider.get(versionInfo.objectKey, { signal: generationSignal });
+        const generated = await generateThumbnailFromStream(
+          readRes.stream,
+          versionInfo.mimeType,
+          versionInfo.sha256,
+          config.cache.path,
+          config.cache.maxSizeMB,
+          generationSignal
+        );
+        // Check the fallback while this generation still owns the target.
+        if (forceRegenerate && !generationSignal.aborted &&
+            (generated.thumbStatus !== "ready" || !generated.thumbKey)) {
+          return { ...generated, preserveCachedThumbnail: await isValidThumbnailFile(absPath) };
+        }
+        return generated;
+      }).finally(() => removeThumbnailGeneration(targetKey, generation))
+    };
+    inFlightThumbnailGenerations.set(targetKey, generation);
+    entry = generation;
+    break;
   }
 
-  const provider = storageRegistry.require(versionInfo.storageId);
-  const readRes = await provider.get(versionInfo.objectKey);
-  const generated = await generateThumbnailFromStream(
-    readRes.stream,
-    versionInfo.mimeType,
-    versionInfo.sha256,
-    config.cache.path,
-    config.cache.maxSizeMB
-  );
-
-  db.transaction(() => {
-    db.raw
-      .prepare("UPDATE asset_versions SET thumb_status = ?, thumb_key = ? WHERE id = ?")
-      .run(generated.thumbStatus, generated.thumbKey, versionInfo.versionId);
-  });
+  let generated: InFlightThumbnailResult;
+  try {
+    generated = await waitForThumbnailGeneration(entry, signal);
+  } catch (err) {
+    if (signal?.aborted) throw createAbortError(signal.reason);
+    if (await isValidThumbnailFile(absPath)) {
+      if (signal?.aborted) throw createAbortError(signal.reason);
+      updateThumbnail({ thumbStatus: "ready", thumbKey: canonicalRelKey });
+      if (!forceRegenerate) {
+        return { absPath, thumbStatus: "ready", regenerated: false };
+      }
+    }
+    throw err;
+  }
+  if (signal?.aborted) throw createAbortError(signal.reason);
 
   if (generated.thumbStatus !== "ready" || !generated.thumbKey) {
+    if (generated.preserveCachedThumbnail) {
+      updateThumbnail({ thumbStatus: "ready", thumbKey: canonicalRelKey });
+      if (!forceRegenerate) {
+        return { absPath, thumbStatus: "ready", regenerated: false };
+      }
+    } else {
+      updateThumbnail(generated);
+    }
     throw new AppError(500, "INTERNAL_ERROR", "缩略图生成失败，原图可能已损坏或超像素限制");
   }
 
+  updateThumbnail({ thumbStatus: "ready", thumbKey: generated.thumbKey });
   return {
     absPath: resolveThumbnailAbsPath(config.cache.path, generated.thumbKey),
     thumbStatus: "ready",

@@ -113,6 +113,101 @@ describe("Media detection and thumbnail generation", () => {
     expect(fs.readdirSync(path.dirname(targetPath))).toEqual([path.basename(targetPath)]);
   });
 
+  it.each(["before generation", "during piping"])("cleans up when cancelled %s", async (timing) => {
+    const cacheDir = makeTempDir();
+    const sha = "a".repeat(64);
+    const targetPath = resolveThumbnailAbsPath(cacheDir, buildThumbnailRelPath(sha));
+    const input = new PassThrough();
+    const controller = new AbortController();
+    const reason = new Error("request cancelled");
+    const closed = new Promise<void>((resolve) => input.once("close", resolve));
+    const reading = new Promise<void>((resolve) => input.once("resume", resolve));
+    if (timing === "before generation") controller.abort(reason);
+
+    const generation = generateThumbnailFromStream(input, "image/png", sha, cacheDir, 50, controller.signal);
+    const rejection = expect(generation).rejects.toMatchObject({ name: "AbortError", cause: reason });
+    if (timing === "during piping") {
+      input.write(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      await reading;
+      controller.abort(reason);
+    }
+
+    await rejection;
+    expect(input.destroyed).toBe(true);
+    await closed;
+    expect(fs.existsSync(targetPath)).toBe(false);
+    const parentDir = path.dirname(targetPath);
+    expect(fs.existsSync(parentDir) ? fs.readdirSync(parentDir) : []).toEqual([]);
+  });
+
+  it("treats an upstream AbortError as a generation failure when the caller is still active", async () => {
+    const controller = new AbortController();
+    const input = new PassThrough();
+    const generation = generateThumbnailFromStream(input, "image/png", "a".repeat(64), makeTempDir(), 50,
+      controller.signal);
+    input.once("resume", () => input.destroy(Object.assign(new Error("upstream stopped"), { name: "AbortError" })));
+
+    await expect(generation).resolves.toEqual({ thumbStatus: "failed", thumbKey: null });
+    expect(controller.signal.aborted).toBe(false);
+    expect(input.destroyed).toBe(true);
+  });
+
+  it("keeps a published thumbnail and stops further eviction when cancelled during eviction", async () => {
+    const cacheDir = makeTempDir();
+    const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: "blue" } }).png().toBuffer();
+    const sha = "a".repeat(64);
+    const thumbKey = buildThumbnailRelPath(sha);
+    const targetPath = resolveThumbnailAbsPath(cacheDir, thumbKey);
+    const oldest = path.join(path.dirname(targetPath), "oldest.webp");
+    const newer = path.join(path.dirname(targetPath), "newer.webp");
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(oldest, Buffer.alloc(1024));
+    fs.writeFileSync(newer, Buffer.alloc(1024));
+    fs.utimesSync(oldest, 1, 1);
+    fs.utimesSync(newer, 2, 2);
+
+    const controller = new AbortController();
+    const rm = fsp.rm;
+    const eviction = vi.spyOn(fsp, "rm").mockImplementation(async (filePath, options) => {
+      await rm(filePath, options);
+      controller.abort();
+    });
+    try {
+      const result = await generateThumbnailFromStream(Readable.from([png]), "image/png", sha, cacheDir, 0,
+        controller.signal);
+
+      expect(result).toEqual({ thumbStatus: "ready", thumbKey });
+      expect(controller.signal.aborted).toBe(true);
+      expect(eviction).toHaveBeenCalledExactlyOnceWith(oldest, { force: true });
+      expect(fs.existsSync(oldest)).toBe(false);
+      expect(fs.existsSync(newer)).toBe(true);
+      expect(await isValidThumbnailFile(targetPath)).toBe(true);
+    } finally {
+      eviction.mockRestore();
+    }
+  });
+
+  it.each(["file", "stream"])("keeps a published %s thumbnail when eviction throws", async (source) => {
+    const cacheDir = makeTempDir();
+    const sourcePath = path.join(cacheDir, "source.png");
+    const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: "blue" } }).png().toBuffer();
+    fs.writeFileSync(sourcePath, png);
+    const sha = "a".repeat(64);
+    const thumbKey = buildThumbnailRelPath(sha);
+    const listing = vi.spyOn(fsp, "readdir").mockRejectedValueOnce(new Error("cache listing failed"));
+    try {
+      const result = source === "file"
+        ? await generateThumbnailFromFile(sourcePath, "image/png", sha, cacheDir, 50)
+        : await generateThumbnailFromStream(Readable.from([png]), "image/png", sha, cacheDir, 50);
+
+      expect(listing).toHaveBeenCalledOnce();
+      expect(result).toEqual({ thumbStatus: "ready", thumbKey });
+      expect(await isValidThumbnailFile(resolveThumbnailAbsPath(cacheDir, thumbKey))).toBe(true);
+    } finally {
+      listing.mockRestore();
+    }
+  });
+
   it("destroys and closes an unsupported stream without reading it to the end", async () => {
     const input = new PassThrough();
     const closed = new Promise<void>((resolve) => input.once("close", resolve));

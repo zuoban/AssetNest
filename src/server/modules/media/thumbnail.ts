@@ -129,6 +129,17 @@ export async function clearThumbnailCacheFiles(cacheDir: string, uploadsTempDir:
   return { clearedFiles, freedBytes };
 }
 
+function isAbortError(error: unknown): error is Error {
+  return error instanceof Error && error.name === "AbortError";
+}
+
+export function createAbortError(reason?: unknown): Error {
+  if (isAbortError(reason)) return reason;
+  const error = new Error("The operation was aborted", reason === undefined ? undefined : { cause: reason });
+  error.name = "AbortError";
+  return error;
+}
+
 function destroyStreamSafely(stream: Readable): void {
   function ignoreDestroyError() {}
   function detachErrorListener() {
@@ -156,7 +167,13 @@ function destroyStreamSafely(stream: Readable): void {
   }
 }
 
-async function enforceCacheLimit(cacheDir: string, maxSizeMB: number, protectedPath?: string): Promise<void> {
+async function enforceCacheLimit(
+  cacheDir: string,
+  maxSizeMB: number,
+  protectedPath?: string,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) return;
   const thumbsRoot = path.join(path.resolve(cacheDir), "thumbs");
   const protectedAbsPath = protectedPath === undefined ? undefined : path.resolve(protectedPath);
   const protectedStat = protectedAbsPath
@@ -170,8 +187,10 @@ async function enforceCacheLimit(cacheDir: string, maxSizeMB: number, protectedP
   let totalBytes = 0;
 
   async function walk(dir: string): Promise<void> {
+    if (signal?.aborted) return;
     const items = await fsp.readdir(dir, { withFileTypes: true });
     for (const item of items) {
+      if (signal?.aborted) return;
       const fullPath = path.join(dir, item.name);
       if (item.isDirectory()) {
         await walk(fullPath);
@@ -193,6 +212,7 @@ async function enforceCacheLimit(cacheDir: string, maxSizeMB: number, protectedP
   }
 
   await walk(thumbsRoot);
+  if (signal?.aborted) return;
   if (totalBytes <= maxBytes) {
     return;
   }
@@ -207,6 +227,7 @@ async function enforceCacheLimit(cacheDir: string, maxSizeMB: number, protectedP
     if (totalBytes <= targetBytes) {
       break;
     }
+    if (signal?.aborted) return;
     const removed = await fsp
       .rm(entry.filePath, { force: true })
       .then(() => true)
@@ -247,7 +268,7 @@ export async function generateThumbnailFromFile(
       .toFile(tempPath);
 
     await fsp.rename(tempPath, targetPath);
-    await enforceCacheLimit(cacheDir, maxCacheSizeMB, targetPath);
+    await enforceCacheLimit(cacheDir, maxCacheSizeMB, targetPath).catch(() => {});
     return { thumbStatus: "ready", thumbKey };
   } catch {
     await fsp.rm(tempPath, { force: true }).catch(() => {});
@@ -260,8 +281,13 @@ export async function generateThumbnailFromStream(
   mimeType: string,
   sha256: string,
   cacheDir: string,
-  maxCacheSizeMB: number
+  maxCacheSizeMB: number,
+  signal?: AbortSignal
 ): Promise<ThumbnailGenerationResult> {
+  if (signal?.aborted) {
+    destroyStreamSafely(stream);
+    throw createAbortError(signal.reason);
+  }
   if (!isRasterImageMime(mimeType)) {
     destroyStreamSafely(stream);
     return { thumbStatus: "unsupported", thumbKey: null };
@@ -277,6 +303,7 @@ export async function generateThumbnailFromStream(
     const parentDir = path.dirname(targetPath);
     tempPath = path.join(parentDir, `.${crypto.randomUUID()}.webp.tmp`);
     await fsp.mkdir(parentDir, { recursive: true });
+    if (signal?.aborted) throw createAbortError(signal.reason);
     if (stream.errored) {
       throw stream.errored;
     }
@@ -291,16 +318,20 @@ export async function generateThumbnailFromStream(
       })
       .webp({ quality: 82 });
 
-    await pipeline(stream, transformer, fs.createWriteStream(tempPath));
+    await pipeline(stream, transformer, fs.createWriteStream(tempPath), signal ? { signal } : {});
 
+    if (signal?.aborted) throw createAbortError(signal.reason);
+    // Renaming publishes the thumbnail. Eviction is best-effort after this point.
     await fsp.rename(tempPath, targetPath);
-    await enforceCacheLimit(cacheDir, maxCacheSizeMB, targetPath);
+    tempPath = undefined;
+    await enforceCacheLimit(cacheDir, maxCacheSizeMB, targetPath, signal).catch(() => {});
     return { thumbStatus: "ready", thumbKey };
   } catch {
     destroyStreamSafely(stream);
     if (tempPath !== undefined) {
       await fsp.rm(tempPath, { force: true }).catch(() => {});
     }
+    if (signal?.aborted) throw createAbortError(signal.reason);
     return { thumbStatus: "failed", thumbKey: null };
   } finally {
     stream.off("error", ignoreSetupError);

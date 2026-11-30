@@ -1,12 +1,15 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import sharp from "sharp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
+import { AppError } from "../../src/server/http/errors.js";
+import { ensureThumbnailReady, resolveAssetVersionFile } from "../../src/server/modules/assets/service.js";
 import {
   buildThumbnailRelPath,
   resolveThumbnailAbsPath
@@ -91,6 +94,41 @@ function seedVideoContent(runtime: AppRuntime): string {
     VALUES ('video-v1', 'video', 'video-file', 1, 'video.mp4', CURRENT_TIMESTAMP);
   `);
   return "/api/v1/assets/video/versions/video-v1/content";
+}
+
+async function seedThumbnailVersions(runtime: AppRuntime) {
+  const png = await sharp({ create: { width: 16, height: 16, channels: 3, background: "blue" } })
+    .png()
+    .toBuffer();
+  const sha256 = crypto.createHash("sha256").update(png).digest("hex");
+  const { raw } = runtime.db;
+  raw.prepare(`
+    INSERT INTO files (id, storage_id, object_key, sha256, size_bytes, mime_type, ext, state, created_at, updated_at)
+    VALUES ('thumb-file', 'local', 'originals/thumb.png', ?, ?, 'image/png', 'png', 'ready', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+  `).run(sha256, png.length);
+  raw.exec(`
+    INSERT INTO assets (id, name, original_filename, asset_type, created_at, updated_at)
+    VALUES ('thumb', 'Thumbnail', 'thumb.png', 'image', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+    INSERT INTO asset_versions (id, asset_id, file_id, version_no, original_filename, created_at)
+    VALUES ('thumb-v1', 'thumb', 'thumb-file', 1, 'thumb.png', CURRENT_TIMESTAMP),
+           ('thumb-v2', 'thumb', 'thumb-file', 2, 'thumb.png', CURRENT_TIMESTAMP);
+  `);
+  const thumbKey = buildThumbnailRelPath(sha256);
+  const versionIds = ["thumb-v1", "thumb-v2"] as const;
+  const versions = versionIds.map((id) => resolveAssetVersionFile(runtime.db, "thumb", id));
+  const states = () => raw.prepare("SELECT thumb_status, thumb_key FROM asset_versions ORDER BY version_no").all();
+  const url = (versionId: string) => `/api/v1/assets/thumb/versions/${versionId}/thumbnail`;
+  return { png, thumbKey, versionIds, versions, states, url };
+}
+
+function trackThumbnailWaiters() {
+  const listeners = vi.spyOn(AbortSignal.prototype, "addEventListener");
+  return {
+    count: () => listeners.mock.calls.filter(([event, listener]) =>
+      event === "abort" && typeof listener === "function" && listener.name === "onAbort"
+    ).length,
+    restore: () => listeners.mockRestore()
+  };
 }
 
 afterEach(async () => {
@@ -712,6 +750,283 @@ describe("M1 API integration (Products, SKUs, Assets, Deduplication, Search, Sec
     }
   });
 
+  it("shares uncached WebP generation across concurrent GETs and updates both version records", async () => {
+    const { runtime, cookie } = await bootAuthedApp();
+    const { png, thumbKey, versionIds, states, url } = await seedThumbnailVersions(runtime);
+    const ready = { thumb_status: "ready", thumb_key: thumbKey };
+    runtime.db.raw.prepare("UPDATE asset_versions SET thumb_key = ? WHERE id = ?")
+      .run("thumbs/stale.webp", versionIds[1]);
+    const waiters = trackThumbnailWaiters();
+    let releaseGet!: () => void;
+    const barrier = new Promise<void>((resolve) => { releaseGet = resolve; });
+    const get = vi.spyOn(runtime.storageRegistry.require("local"), "get").mockImplementation(async () => {
+      await barrier;
+      return { stream: Readable.from([png]) };
+    });
+    const requests = Promise.all(versionIds.map((id) => runtime.app.inject({ url: url(id), headers: { cookie } })));
+
+    try {
+      await vi.waitFor(() => expect(waiters.count()).toBe(2));
+      expect(get).toHaveBeenCalledTimes(1);
+      releaseGet();
+      for (const response of await requests) {
+        expect(response.statusCode).toBe(200);
+        expect(response.headers["content-type"]).toBe("image/webp");
+        expect((await sharp(response.rawPayload).metadata()).format).toBe("webp");
+      }
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(states()).toEqual([ready, ready]);
+
+      runtime.db.raw.prepare("UPDATE asset_versions SET thumb_status = 'pending', thumb_key = NULL WHERE id = ?")
+        .run(versionIds[1]);
+      const cached = await runtime.app.inject({ url: url(versionIds[1]), headers: { cookie } });
+      expect(cached.statusCode).toBe(200);
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(states()).toEqual([ready, ready]);
+    } finally {
+      releaseGet();
+      await requests;
+      waiters.restore();
+      get.mockRestore();
+    }
+  });
+
+  it("serializes a forced POST behind a failing GET for the same thumbnail", async () => {
+    const { runtime, config, cookie } = await bootAuthedApp();
+    const { png, thumbKey, versionIds, states, url } = await seedThumbnailVersions(runtime);
+    const waiters = trackThumbnailWaiters();
+    const older = new PassThrough();
+    const newer = new PassThrough();
+    const get = vi.spyOn(runtime.storageRegistry.require("local"), "get")
+      .mockResolvedValueOnce({ stream: older })
+      .mockResolvedValueOnce({ stream: newer });
+    const thumbnailUrl = url(versionIds[0]);
+    const oldRequest = Promise.resolve(runtime.app.inject({ url: thumbnailUrl, headers: { cookie } }));
+    let newRequest: typeof oldRequest | undefined;
+
+    try {
+      await vi.waitFor(() => expect(older.readableFlowing).toBe(true));
+      newRequest = Promise.resolve(runtime.app.inject({
+        method: "POST",
+        url: thumbnailUrl.replace(/thumbnail$/, "regenerate-thumbnail"),
+        headers: { cookie, "x-assetnest-request": "1" },
+        payload: {}
+      }));
+      await vi.waitFor(() => expect(waiters.count()).toBe(2));
+      expect(get).toHaveBeenCalledTimes(1);
+
+      older.end("not an image");
+      expect((await oldRequest).statusCode).toBe(500);
+      await vi.waitFor(() => expect(newer.readableFlowing).toBe(true));
+      expect(get).toHaveBeenCalledTimes(2);
+      expect(states()[0]).toEqual({ thumb_status: "failed", thumb_key: null });
+
+      newer.end(png);
+      const response = await newRequest;
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({ thumbStatus: "ready", regenerated: true });
+      expect(states()[0]).toEqual({ thumb_status: "ready", thumb_key: thumbKey });
+      const thumbnail = await sharp(resolveThumbnailAbsPath(config.cache.path, thumbKey)).metadata();
+      expect(thumbnail).toMatchObject({ format: "webp", width: 16, height: 16 });
+    } finally {
+      older.destroy();
+      newer.destroy();
+      await Promise.all([oldRequest, newRequest]);
+      waiters.restore();
+      get.mockRestore();
+    }
+  });
+
+  it.each([false, true])("protects shared thumbnail generation when callers cancel (cancel all: %s)", async (cancelAll) => {
+    const { runtime, config } = await bootAuthedApp();
+    const { png, thumbKey, versions, states } = await seedThumbnailVersions(runtime);
+    const pending = { thumb_status: "pending", thumb_key: null };
+    const stream = new PassThrough();
+    const get = vi.spyOn(runtime.storageRegistry.require("local"), "get").mockResolvedValue({ stream });
+    const first = new AbortController();
+    const second = new AbortController();
+    const firstWaiter = vi.spyOn(first.signal, "addEventListener");
+    const secondWaiter = vi.spyOn(second.signal, "addEventListener");
+    const firstResult = ensureThumbnailReady(runtime.db, config, runtime.storageRegistry, versions[0]!, false, {
+      signal: first.signal
+    }).catch((err: unknown) => err);
+    const secondResult = ensureThumbnailReady(runtime.db, config, runtime.storageRegistry, versions[1]!, false, {
+      signal: second.signal
+    }).catch((err: unknown) => err);
+
+    try {
+      await vi.waitFor(() => {
+        expect(stream.readableFlowing).toBe(true);
+        expect(firstWaiter).toHaveBeenCalledWith("abort", expect.any(Function), { once: true });
+        expect(secondWaiter).toHaveBeenCalledWith("abort", expect.any(Function), { once: true });
+      });
+      expect(get).toHaveBeenCalledTimes(1);
+      const upstream = get.mock.calls[0]?.[1]?.signal;
+      first.abort("first caller left");
+      expect(await firstResult).toMatchObject({ name: "AbortError", cause: "first caller left" });
+      expect(upstream?.aborted).toBe(false);
+      expect(stream.destroyed).toBe(false);
+
+      if (cancelAll) {
+        second.abort("last caller left");
+        expect(await secondResult).toMatchObject({ name: "AbortError", cause: "last caller left" });
+        expect(upstream?.aborted).toBe(true);
+        expect(upstream?.reason).toBe("last caller left");
+        await vi.waitFor(() => expect(stream.closed).toBe(true));
+        expect(stream.destroyed).toBe(true);
+        expect(states()).toEqual([pending, pending]);
+      } else {
+        stream.end(png);
+        expect(await secondResult).toEqual({
+          absPath: resolveThumbnailAbsPath(config.cache.path, thumbKey),
+          thumbStatus: "ready",
+          regenerated: true
+        });
+        expect(upstream?.aborted).toBe(false);
+        expect(states()).toEqual([pending, { thumb_status: "ready", thumb_key: thumbKey }]);
+      }
+    } finally {
+      first.abort();
+      second.abort();
+      stream.destroy();
+      await Promise.all([firstResult, secondResult]);
+      get.mockRestore();
+    }
+  });
+
+  it.each(["GET", "POST"])("aborts thumbnail generation on a real %s disconnect", async (method) => {
+    const { runtime, cookie } = await bootAuthedApp();
+    const { versionIds, states, url } = await seedThumbnailVersions(runtime);
+    const stream = new PassThrough();
+    const get = vi.spyOn(runtime.storageRegistry.require("local"), "get").mockResolvedValue({ stream });
+    const client = new AbortController();
+    const address = await runtime.app.listen({ host: "127.0.0.1", port: 0 });
+    const thumbnailUrl = url(versionIds[0]);
+    const requestUrl = method === "POST" ? `${address}${thumbnailUrl.replace(/thumbnail$/, "regenerate-thumbnail")}`
+      : `${address}${thumbnailUrl}`;
+    const request = fetch(requestUrl, {
+      method,
+      headers: { cookie, "x-assetnest-request": "1" },
+      signal: AbortSignal.any([client.signal, AbortSignal.timeout(5000)])
+    }).catch((err: unknown) => err);
+
+    try {
+      await vi.waitFor(() => expect(stream.readableFlowing).toBe(true));
+      expect(get).toHaveBeenCalledTimes(1);
+      const upstream = get.mock.calls[0]?.[1]?.signal;
+      expect(upstream?.aborted).toBe(false);
+      client.abort();
+      expect(await request).toMatchObject({ name: "AbortError" });
+      await vi.waitFor(() => {
+        expect(upstream?.aborted).toBe(true);
+        expect(stream.destroyed).toBe(true);
+        expect(stream.closed).toBe(true);
+      });
+      expect(states()).toEqual(Array(2).fill({ thumb_status: "pending", thumb_key: null }));
+    } finally {
+      client.abort();
+      stream.destroy();
+      await request;
+      get.mockRestore();
+      runtime.app.server.closeAllConnections();
+      await runtime.close();
+    }
+  });
+
+  it("closes the thumbnail file stream when the client disconnects after receiving bytes", async () => {
+    const { runtime, config, cookie } = await bootAuthedApp();
+    const { png, thumbKey, versionIds, url } = await seedThumbnailVersions(runtime);
+    const absPath = resolveThumbnailAbsPath(config.cache.path, thumbKey);
+    const webp = await sharp(png).webp().toBuffer();
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    fs.writeFileSync(absPath, webp);
+
+    const client = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    let fileStream: fs.ReadStream | undefined;
+    let responseHandle: fsp.FileHandle | undefined;
+    const originalOpen = fsp.open;
+    const open = vi.spyOn(fsp, "open").mockImplementation(async (...args) => {
+      const handle = await originalOpen(...args);
+      if (args[0] === absPath) {
+        const createReadStream = handle.createReadStream.bind(handle);
+        handle.createReadStream = (options) => {
+          responseHandle = handle;
+          const stream = createReadStream({ ...options, highWaterMark: 16 });
+          fileStream = stream;
+          // Keep the real file stream open after the first chunk until the client disconnects.
+          const read = stream._read.bind(stream);
+          vi.spyOn(stream, "_read").mockImplementation(() => {}).mockImplementationOnce(read);
+          return stream;
+        };
+      }
+      return handle;
+    });
+
+    try {
+      const address = await runtime.app.listen({ host: "127.0.0.1", port: 0 });
+      const response = await fetch(`${address}${url(versionIds[0])}`, {
+        headers: { cookie },
+        signal: AbortSignal.any([client.signal, AbortSignal.timeout(5000)])
+      });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-length")).toBe(String(webp.length));
+      reader = response.body!.getReader();
+      const chunk = await reader.read();
+      expect(chunk.done).toBe(false);
+      expect(Buffer.from(chunk.value!)).toEqual(webp.subarray(0, 16));
+      expect(fileStream?.destroyed).toBe(false);
+
+      client.abort();
+      await expect(reader.read()).rejects.toMatchObject({ name: "AbortError" });
+      await vi.waitFor(() => {
+        expect(fileStream?.destroyed).toBe(true);
+        expect(fileStream?.closed).toBe(true);
+        expect(responseHandle?.fd).toBe(-1);
+      });
+      expect(fileStream?.readableEnded).toBe(false);
+      expect(fileStream?.listeners("error").map((listener) => listener.name)).not.toContain("ignoreStreamError");
+    } finally {
+      client.abort();
+      await reader?.cancel().catch(() => {});
+      reader?.releaseLock();
+      fileStream?.destroy();
+      open.mockRestore();
+      runtime.app.server.closeAllConnections();
+      await runtime.close();
+    }
+  });
+
+  it.each([false, true])("retries a thumbnail open once after eviction (evict twice: %s)", async (evictTwice) => {
+    const { runtime, config, cookie } = await bootAuthedApp();
+    const { png, thumbKey, versionIds, url } = await seedThumbnailVersions(runtime);
+    const absPath = resolveThumbnailAbsPath(config.cache.path, thumbKey);
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    fs.writeFileSync(absPath, await sharp(png).webp().toBuffer());
+
+    const get = vi.spyOn(runtime.storageRegistry.require("local"), "get")
+      .mockImplementation(async () => ({ stream: Readable.from([png]) }));
+    const originalOpen = fsp.open;
+    let targetOpens = 0;
+    const open = vi.spyOn(fsp, "open").mockImplementation(async (...args) => {
+      if (args[0] === absPath) {
+        targetOpens += 1;
+        if (targetOpens === 2 || (evictTwice && targetOpens === 3)) fs.unlinkSync(absPath);
+      }
+      return originalOpen(...args);
+    });
+    try {
+      const response = await runtime.app.inject({ url: url(versionIds[0]), headers: { cookie } });
+      expect(response.statusCode).toBe(evictTwice ? 500 : 200);
+      expect(get).toHaveBeenCalledOnce();
+      expect(targetOpens).toBe(3);
+      if (!evictTwice) expect((await sharp(response.rawPayload).metadata()).format).toBe("webp");
+    } finally {
+      open.mockRestore();
+      get.mockRestore();
+    }
+  });
+
   it("enforces secure preview/download headers (Range 206, SVG/HTML sandbox, plain text, PSD/ZIP) and recovers corrupted thumbnails", async () => {
     const { config, runtime, cookie } = await bootAuthedApp();
     const authHeaders = { cookie, "x-assetnest-request": "1" };
@@ -830,6 +1145,72 @@ describe("M1 API integration (Products, SKUs, Assets, Deduplication, Search, Sec
     });
     expect(regenRes.statusCode).toBe(200);
     expect(regenRes.json().thumbStatus).toBe("ready");
-    expect(fs.existsSync(thumbAbs)).toBe(true);
+    const previousThumbnail = fs.readFileSync(thumbAbs);
+
+    const canonicalKey = buildThumbnailRelPath(pngItem.sha256);
+    const corrupt = new PassThrough();
+    let releaseCorrupt!: () => void;
+    const corruptGate = new Promise<void>((resolve) => { releaseCorrupt = resolve; });
+    const get = vi.spyOn(runtime.storageRegistry.require("local"), "get")
+      .mockRejectedValueOnce(new AppError(503, "STORAGE_OFFLINE", "存储暂时离线"))
+      .mockImplementationOnce(async () => {
+        await corruptGate;
+        corrupt.end("not an image");
+        return { stream: corrupt };
+      });
+    try {
+      // 1. Storage rejection during forced regenerate heals stale DB metadata when valid cache exists
+      runtime.db.raw
+        .prepare("UPDATE asset_versions SET thumb_status = 'pending', thumb_key = 'thumbs/legacy.webp' WHERE id = ?")
+        .run(pngItem.currentVersionId);
+      const offlineFailed = await runtime.app.inject({
+        method: "POST",
+        url: `/api/v1/assets/${pngItem.id}/versions/${pngItem.currentVersionId}/regenerate-thumbnail`,
+        headers: authHeaders,
+        payload: {}
+      });
+      expect(offlineFailed.statusCode).toBe(503);
+      expect(fs.readFileSync(thumbAbs)).toEqual(previousThumbnail);
+      expect(
+        runtime.db.raw.prepare("SELECT thumb_status, thumb_key FROM asset_versions WHERE id = ?")
+          .get(pngItem.currentVersionId)
+      ).toEqual({ thumb_status: "ready", thumb_key: canonicalKey });
+
+      // 2. Decode failure during forced regenerate still heals stale DB metadata AND concurrent GET serves valid cache
+      runtime.db.raw
+        .prepare("UPDATE asset_versions SET thumb_status = 'pending', thumb_key = 'thumbs/legacy.webp' WHERE id = ?")
+        .run(pngItem.currentVersionId);
+      const failedPost = runtime.app.inject({
+        method: "POST",
+        url: `/api/v1/assets/${pngItem.id}/versions/${pngItem.currentVersionId}/regenerate-thumbnail`,
+        headers: authHeaders,
+        payload: {}
+      });
+      await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2), { timeout: 5000 });
+      const concurrentGet = await runtime.app.inject({
+        method: "GET",
+        url: `/api/v1/assets/${pngItem.id}/versions/${pngItem.currentVersionId}/thumbnail`,
+        headers: { cookie }
+      });
+      expect(concurrentGet.statusCode).toBe(200);
+      expect(concurrentGet.rawPayload).toEqual(previousThumbnail);
+
+      // Re-seed stale DB metadata after concurrent GET so the assertion proves the failing POST branch heals it
+      runtime.db.raw
+        .prepare("UPDATE asset_versions SET thumb_status = 'pending', thumb_key = 'thumbs/legacy.webp' WHERE id = ?")
+        .run(pngItem.currentVersionId);
+
+      releaseCorrupt();
+      const failed = await failedPost;
+      expect(failed.statusCode).toBe(500);
+      expect(fs.readFileSync(thumbAbs)).toEqual(previousThumbnail);
+      const state = runtime.db.raw.prepare("SELECT thumb_status, thumb_key FROM asset_versions WHERE id = ?")
+        .get(pngItem.currentVersionId);
+      expect(state).toEqual({ thumb_status: "ready", thumb_key: canonicalKey });
+    } finally {
+      releaseCorrupt();
+      corrupt.destroy();
+      get.mockRestore();
+    }
   });
 });
