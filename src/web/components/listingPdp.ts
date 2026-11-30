@@ -14,33 +14,10 @@ export function countUtf8Bytes(text: string): number {
   return utf8Encoder.encode(text).length;
 }
 
-export function buildBulletsText(bullets: string[]): string {
-  return bullets
-    .filter((b) => b.trim())
-    .map((b) => `• ${b}`)
-    .join("\n");
-}
-
-export function buildFullPdpText(content: PdpContent): string {
+export function buildFullPdpText(content: Pick<PdpContent, "title" | "fullDescription">): string {
   const lines: string[] = [];
   if (content.title) lines.push(`【Title】\n${content.title}`);
-  if (content.shortDescription) lines.push(`【Short Description】\n${content.shortDescription}`);
-  const bulletsText = buildBulletsText(content.bullets);
-  if (bulletsText) {
-    lines.push(`【Highlights】\n${bulletsText}`);
-  }
   if (content.fullDescription) lines.push(`【Description】\n${content.fullDescription}`);
-  const nonEmptySpecs = content.specs.filter((s) => s.specKey.trim());
-  if (nonEmptySpecs.length > 0) {
-    lines.push(
-      `【Specifications】\n${nonEmptySpecs
-        .map((s) => `${s.specKey}: ${s.specValue}${s.unit ? ` ${s.unit}` : ""}`)
-        .join("\n")}`
-    );
-  }
-  if (content.packageList) lines.push(`【Package List】\n${content.packageList}`);
-  if (content.usageInstructions) lines.push(`【Usage】\n${content.usageInstructions}`);
-  if (content.seoKeywords) lines.push(`【SEO Keywords】\n${content.seoKeywords}`);
   return lines.join("\n\n");
 }
 

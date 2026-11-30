@@ -74,11 +74,13 @@ describe("PDP draft", () => {
     expect(shouldSaveDraftBeforeCopy(true, "version-1")).toBe(false);
   });
 
-  it("formats multilingual clipboard text in section order and counts UTF-8 bytes", () => {
+  it("formats multilingual clipboard text with title and full description and counts UTF-8 bytes", () => {
     const { draft } = makeSource("listing-1", 1, "A中ก😀");
+    draft.content.shortDescription = "短描述不应出现在复制结果中";
+    draft.content.fullDescription = "第一段长描述\n第二段长描述";
     expect(countUtf8Bytes(draft.content.title)).toBe(11);
     expect(buildFullPdpText(draft.content)).toBe(
-      "【Title】\nA中ก😀\n\n【Highlights】\n• 防晒\n\n【Specifications】\n宽度: 5 cm"
+      "【Title】\nA中ก😀\n\n【Description】\n第一段长描述\n第二段长描述"
     );
   });
 });

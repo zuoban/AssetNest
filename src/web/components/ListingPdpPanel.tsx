@@ -1,11 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, CheckCircle2, Copy, History, Plus, RotateCcw, Save, Trash2, X } from "lucide-react";
+import { Check, CheckCircle2, Copy, History, RotateCcw, Save, X } from "lucide-react";
 import type { DictionariesResponse, ListingPdpResponse, ListingSummary, PdpContent, PdpVersionRecord } from "../../shared/types";
 import { api } from "../api/client";
 import { countCodePoints, formatDateTime } from "../utils/format";
 import type { ConfirmDialogState } from "./ConfirmDialog";
 import {
-  buildBulletsText,
   buildFullPdpText,
   countUtf8Bytes,
   createPdpDraftState,
@@ -156,31 +155,6 @@ export function ListingPdpPanel({
     });
   };
 
-  const handleImportProductSpecs = () => {
-    if (pdp.productSpecs.length === 0) return;
-    const applySpecs = () => {
-      setLocalDraft((current) => ({
-        ...current,
-        content: { ...current.content, specs: pdp.productSpecs.map((s) => ({ ...s })) }
-      }));
-      flashNotice("已从商品公共规格导入到草稿，请确认后点击「保存草稿」");
-    };
-    if (pdpContent.specs.length > 0) {
-      setConfirmDialog({
-        title: "导入商品公共规格",
-        description: "确认用商品当前公共规格覆盖草稿中的规格表吗？（未保存草稿前仍可放弃修改）",
-        confirmLabel: "覆盖规格表",
-        tone: "warning",
-        onConfirm: () => {
-          applySpecs();
-          setConfirmDialog(null);
-        }
-      });
-      return;
-    }
-    applySpecs();
-  };
-
   const handleCopyPdpToTarget = (e: React.FormEvent) => {
     e.preventDefault();
     if (!copyTargetListingId) return;
@@ -205,37 +179,6 @@ export function ListingPdpPanel({
     <>
       <fieldset disabled={operation !== null} className="grid min-w-0 grid-cols-1 gap-5 lg:grid-cols-12">
         <div className="space-y-4 lg:col-span-8">
-          {pdp.specDiff.length > 0 && (
-            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-semibold">
-                  <AlertTriangle className="h-4 w-4 text-amber-600" />
-                  检测到商品公共规格与当前 PDP 规格存在 {pdp.specDiff.length} 处差异（系统不会自动覆盖文案）
-                </div>
-                <button
-                  type="button"
-                  onClick={handleImportProductSpecs}
-                  className="rounded-md border border-amber-300 bg-white px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100"
-                >
-                  手动导入商品公共规格
-                </button>
-              </div>
-              <ul className="mt-2 space-y-1 text-[11px]">
-                {pdp.specDiff.slice(0, 5).map((diff) => (
-                  <li key={diff.specKey}>
-                    <span className="font-medium">{diff.specKey}</span>：
-                    {diff.kind === "added_in_product" &&
-                      `商品新增「${diff.productValue}${diff.productUnit ? ` ${diff.productUnit}` : ""}」`}
-                    {diff.kind === "changed_in_product" &&
-                      `商品为「${diff.productValue}${diff.productUnit ? ` ${diff.productUnit}` : ""}」，草稿为「${diff.pdpValue}${diff.pdpUnit ? ` ${diff.pdpUnit}` : ""}」`}
-                    {diff.kind === "only_in_pdp" &&
-                      `仅存在于草稿「${diff.pdpValue}${diff.pdpUnit ? ` ${diff.pdpUnit}` : ""}」`}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
           <div className="space-y-4 rounded-xl border border-gray-200 bg-white p-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-100 pb-3">
               <div className="flex items-center gap-2.5">
@@ -325,89 +268,6 @@ export function ListingPdpPanel({
 
             <div>
               <div className="mb-1 flex items-center justify-between text-xs">
-                <label className="font-medium text-gray-700">短描述 (Short Description)</label>
-                <button
-                  type="button"
-                  onClick={() => void copyToClipboard("short", pdpContent.shortDescription)}
-                  className="text-[11px] text-blue-600 hover:underline"
-                >
-                  {copiedKey === "short" ? "已复制" : "复制"}
-                </button>
-              </div>
-              <textarea
-                rows={2}
-                value={pdpContent.shortDescription}
-                onChange={(e) =>
-                  setPdpContent({ ...pdpContent, shortDescription: e.target.value })
-                }
-                className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs focus:border-blue-500 focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <div className="mb-1.5 flex items-center justify-between text-xs">
-                <label className="font-medium text-gray-700">核心卖点 (Bullet Points)</label>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => void copyToClipboard("bullets", buildBulletsText(pdpContent.bullets))}
-                    className="text-[11px] text-blue-600 hover:underline"
-                  >
-                    {copiedKey === "bullets" ? "已复制" : "复制卖点"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPdpContent({ ...pdpContent, bullets: [...pdpContent.bullets, ""] })
-                    }
-                    className="inline-flex items-center gap-0.5 rounded border border-gray-200 px-2 py-0.5 text-[11px] text-gray-700 hover:bg-gray-50"
-                  >
-                    <Plus className="h-3 w-3" />
-                    添加卖点
-                  </button>
-                </div>
-              </div>
-              <div className="space-y-2">
-                {pdpContent.bullets.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-gray-200 px-3 py-2 text-xs text-gray-400">
-                    暂无卖点，点击右上角「添加卖点」
-                  </div>
-                ) : (
-                  pdpContent.bullets.map((bullet, idx) => (
-                    <div key={idx} className="flex items-center gap-2">
-                      <span className="w-5 text-center font-mono-tabular text-[11px] text-gray-400">
-                        {idx + 1}
-                      </span>
-                      <input
-                        type="text"
-                        value={bullet}
-                        onChange={(e) => {
-                          const next = [...pdpContent.bullets];
-                          next[idx] = e.target.value;
-                          setPdpContent({ ...pdpContent, bullets: next });
-                        }}
-                        className="flex-1 rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs focus:border-blue-500 focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPdpContent({
-                            ...pdpContent,
-                            bullets: pdpContent.bullets.filter((_, i) => i !== idx)
-                          })
-                        }
-                        className="rounded p-1 text-rose-500 hover:bg-rose-50"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-
-            <div>
-              <div className="mb-1 flex items-center justify-between text-xs">
                 <label className="font-medium text-gray-700">长描述 (Full Description)</label>
                 <button
                   type="button"
@@ -418,169 +278,13 @@ export function ListingPdpPanel({
                 </button>
               </div>
               <textarea
-                rows={5}
+                rows={10}
                 value={pdpContent.fullDescription}
                 onChange={(e) =>
                   setPdpContent({ ...pdpContent, fullDescription: e.target.value })
                 }
                 className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs focus:border-blue-500 focus:outline-none"
               />
-            </div>
-
-            <div>
-              <div className="mb-1.5 flex items-center justify-between text-xs">
-                <label className="font-medium text-gray-700">规格参数表 (Specs)</label>
-                <div className="flex items-center gap-2">
-                  {pdp.productSpecs.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleImportProductSpecs}
-                      className="rounded border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] text-blue-700 hover:bg-blue-100"
-                    >
-                      导入商品公共规格 ({pdp.productSpecs.length})
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPdpContent({
-                        ...pdpContent,
-                        specs: [...pdpContent.specs, { specKey: "", specValue: "", unit: "" }]
-                      })
-                    }
-                    className="inline-flex items-center gap-0.5 rounded border border-gray-200 px-2 py-0.5 text-[11px] text-gray-700 hover:bg-gray-50"
-                  >
-                    <Plus className="h-3 w-3" />
-                    添加规格行
-                  </button>
-                </div>
-              </div>
-              <div className="space-y-2">
-                {pdpContent.specs.map((spec, idx) => (
-                  <div key={idx} className="grid grid-cols-12 gap-2">
-                    <input
-                      type="text"
-                      placeholder="参数名"
-                      value={spec.specKey}
-                      onChange={(e) => {
-                        const next = [...pdpContent.specs];
-                        next[idx] = { ...spec, specKey: e.target.value };
-                        setPdpContent({ ...pdpContent, specs: next });
-                      }}
-                      className="col-span-4 rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs"
-                    />
-                    <input
-                      type="text"
-                      placeholder="参数值"
-                      value={spec.specValue}
-                      onChange={(e) => {
-                        const next = [...pdpContent.specs];
-                        next[idx] = { ...spec, specValue: e.target.value };
-                        setPdpContent({ ...pdpContent, specs: next });
-                      }}
-                      className="col-span-5 rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs"
-                    />
-                    <input
-                      type="text"
-                      placeholder="单位"
-                      value={spec.unit}
-                      onChange={(e) => {
-                        const next = [...pdpContent.specs];
-                        next[idx] = { ...spec, unit: e.target.value };
-                        setPdpContent({ ...pdpContent, specs: next });
-                      }}
-                      className="col-span-2 rounded-lg border border-gray-200 px-2.5 py-1.5 text-xs"
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPdpContent({
-                          ...pdpContent,
-                          specs: pdpContent.specs.filter((_, i) => i !== idx)
-                        })
-                      }
-                      className="col-span-1 flex items-center justify-center rounded text-rose-500 hover:bg-rose-50"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              <div>
-                <div className="mb-1 flex items-center justify-between text-xs">
-                  <label className="font-medium text-gray-700">包装清单 (Package List)</label>
-                  <button
-                    type="button"
-                    onClick={() => void copyToClipboard("pkg", pdpContent.packageList)}
-                    className="text-[11px] text-blue-600 hover:underline"
-                  >
-                    {copiedKey === "pkg" ? "已复制" : "复制"}
-                  </button>
-                </div>
-                <textarea
-                  rows={3}
-                  value={pdpContent.packageList}
-                  onChange={(e) =>
-                    setPdpContent({ ...pdpContent, packageList: e.target.value })
-                  }
-                  className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs"
-                />
-              </div>
-              <div>
-                <div className="mb-1 flex items-center justify-between text-xs">
-                  <label className="font-medium text-gray-700">使用说明 / 注意事项</label>
-                  <button
-                    type="button"
-                    onClick={() => void copyToClipboard("usage", pdpContent.usageInstructions)}
-                    className="text-[11px] text-blue-600 hover:underline"
-                  >
-                    {copiedKey === "usage" ? "已复制" : "复制"}
-                  </button>
-                </div>
-                <textarea
-                  rows={3}
-                  value={pdpContent.usageInstructions}
-                  onChange={(e) =>
-                    setPdpContent({ ...pdpContent, usageInstructions: e.target.value })
-                  }
-                  className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              <div>
-                <div className="mb-1 flex items-center justify-between text-xs">
-                  <label className="font-medium text-gray-700">SEO 关键词</label>
-                  <button
-                    type="button"
-                    onClick={() => void copyToClipboard("seo", pdpContent.seoKeywords)}
-                    className="text-[11px] text-blue-600 hover:underline"
-                  >
-                    {copiedKey === "seo" ? "已复制" : "复制"}
-                  </button>
-                </div>
-                <input
-                  type="text"
-                  value={pdpContent.seoKeywords}
-                  onChange={(e) =>
-                    setPdpContent({ ...pdpContent, seoKeywords: e.target.value })
-                  }
-                  className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-gray-700">内部备注</label>
-                <input
-                  type="text"
-                  value={pdpContent.notes}
-                  onChange={(e) => setPdpContent({ ...pdpContent, notes: e.target.value })}
-                  className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs"
-                />
-              </div>
             </div>
           </div>
         </div>
@@ -704,22 +408,6 @@ export function ListingPdpPanel({
                   {previewVersion.content.title || "—"}
                 </div>
               </div>
-              <div>
-                <div className="text-[11px] font-medium text-gray-500">短描述</div>
-                <div className="mt-0.5 whitespace-pre-wrap rounded-lg bg-gray-50 p-2.5 text-gray-800">
-                  {previewVersion.content.shortDescription || "—"}
-                </div>
-              </div>
-              {previewVersion.content.bullets.length > 0 && (
-                <div>
-                  <div className="text-[11px] font-medium text-gray-500">卖点</div>
-                  <ul className="mt-0.5 list-disc space-y-1 rounded-lg bg-gray-50 py-2.5 pr-3 pl-7 text-gray-800">
-                    {previewVersion.content.bullets.map((b, i) => (
-                      <li key={i}>{b}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
               <div>
                 <div className="text-[11px] font-medium text-gray-500">长描述</div>
                 <div className="mt-0.5 whitespace-pre-wrap rounded-lg bg-gray-50 p-2.5 text-gray-800">

@@ -324,9 +324,9 @@ export function getContextualCommands(pathname: string): ContextualCommandDef[] 
       {
         id: "ctx-listing-pdp",
         title: "当前上架 · PDP 文案编辑",
-        subtitle: "编辑标题、卖点、描述与规格文案",
+        subtitle: "编辑标题与长描述文案",
         to: `/listings/${id}?tab=pdp`,
-        keywords: ["pdp", "copy", "title", "description", "文案", "标题", "卖点"]
+        keywords: ["pdp", "copy", "title", "description", "文案", "标题", "长描述"]
       },
       {
         id: "ctx-listing-release",
