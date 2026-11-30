@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { addAbortListener } from "node:events";
 import { Readable } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { AppError } from "../http/errors.js";
@@ -60,6 +61,77 @@ async function discardResponseBody(response: Response): Promise<void> {
   await response.body?.cancel().catch(() => {});
 }
 
+async function readResponseTextWithAbort(response: Response, signal: AbortSignal): Promise<string> {
+  if (!response.body) {
+    return "";
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const abortSub = addAbortListener(signal, () => {
+    void reader.cancel(signal.reason).catch(() => {});
+  });
+  let text = "";
+  try {
+    if (signal.aborted) {
+      await reader.cancel(signal.reason).catch(() => {});
+      throw createAbortError(signal.reason);
+    }
+    while (true) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) {
+        await reader.cancel(signal.reason).catch(() => {});
+        throw createAbortError(signal.reason);
+      }
+      if (done) {
+        break;
+      }
+      if (value) {
+        text += decoder.decode(value, { stream: true });
+      }
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    abortSub[Symbol.dispose]();
+    reader.releaseLock();
+  }
+}
+
+function createAbortError(reason?: unknown): Error {
+  if (reason instanceof Error && reason.name === "AbortError") {
+    return reason;
+  }
+  const err = new Error("WebDAV 存储操作已取消", reason !== undefined ? { cause: reason } : undefined);
+  err.name = "AbortError";
+  return err;
+}
+
+function destroyReadableSafely(stream: Readable): void {
+  function ignoreDestroyError() {}
+  function detach() {
+    stream.off("error", ignoreDestroyError);
+    stream.off("close", detach);
+  }
+
+  const alreadyClosed = stream.closed;
+  const emitsClose =
+    (stream as { _readableState?: { emitClose?: boolean } })._readableState?.emitClose !== false;
+  if (!alreadyClosed && emitsClose) {
+    stream.on("error", ignoreDestroyError);
+    stream.once("close", detach);
+  } else {
+    stream.once("error", ignoreDestroyError);
+  }
+
+  if (!stream.destroyed) {
+    stream.destroy();
+  }
+
+  if (stream.closed) {
+    setImmediate(detach);
+  }
+}
+
 export class WebDavStorageProvider implements StorageProvider {
   public readonly id: string;
   public readonly name: string;
@@ -114,34 +186,110 @@ export class WebDavStorageProvider implements StorageProvider {
     return this.buildUrlForSegments(key.split("/"), false);
   }
 
-  private buildSignal(signal?: AbortSignal): AbortSignal {
-    const timeoutSignal = AbortSignal.timeout(this.requestTimeoutMs);
-    return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  private createRequestSignal(
+    callerSignal?: AbortSignal,
+    applyTimeout = true
+  ): {
+    signal?: AbortSignal;
+    isCallerAbort: () => boolean;
+    cleanup: () => void;
+  } {
+    if (!callerSignal && !applyTimeout) {
+      return { signal: undefined, isCallerAbort: () => false, cleanup: () => {} };
+    }
+
+    const controller = new AbortController();
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    let abortOrigin: "caller" | "timeout" | null = null;
+    let callerSub: Disposable | undefined;
+
+    const onCallerAbort = () => {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+        timeoutId = undefined;
+      }
+      if (!controller.signal.aborted) {
+        abortOrigin = "caller";
+        controller.abort(callerSignal?.reason);
+      }
+    };
+
+    if (callerSignal?.aborted) {
+      abortOrigin = "caller";
+      controller.abort(callerSignal.reason);
+      return { signal: controller.signal, isCallerAbort: () => true, cleanup: () => {} };
+    }
+
+    if (callerSignal) {
+      callerSub = addAbortListener(callerSignal, onCallerAbort);
+    }
+    if (applyTimeout) {
+      timeoutId = setTimeout(() => {
+        timeoutId = undefined;
+        if (!controller.signal.aborted) {
+          abortOrigin = "timeout";
+          controller.abort(new DOMException("WebDAV request timed out", "TimeoutError"));
+        }
+      }, this.requestTimeoutMs);
+      timeoutId.unref?.();
+    }
+
+    const cleanup = () => {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId);
+        timeoutId = undefined;
+      }
+      callerSub?.[Symbol.dispose]();
+      callerSub = undefined;
+    };
+
+    return {
+      signal: controller.signal,
+      isCallerAbort: () => abortOrigin === "caller",
+      cleanup
+    };
   }
 
   private async safeFetch(
     url: string,
     init: RequestInit & { duplex?: "half" },
-    signal?: AbortSignal,
-    allowTrailingSlashRedirect = true
+    options?: {
+      signal?: AbortSignal;
+      allowTrailingSlashRedirect?: boolean;
+      applyTimeout?: boolean;
+      cancelMessage?: string;
+    }
   ): Promise<Response> {
+    const allowTrailingSlashRedirect = options?.allowTrailingSlashRedirect ?? true;
+    const applyTimeout = options?.applyTimeout ?? true;
     const headers = new Headers(init.headers);
     headers.set("Authorization", this.authHeader);
 
+    const { signal, isCallerAbort, cleanup } = this.createRequestSignal(options?.signal, applyTimeout);
     let response: Response;
     try {
       response = await fetch(url, {
         ...init,
         headers,
         redirect: "manual",
-        signal: this.buildSignal(signal)
+        ...(signal ? { signal } : {})
       });
     } catch (err) {
+      if (isCallerAbort()) {
+        throw new AppError(503, "STORAGE_OFFLINE", options?.cancelMessage ?? "WebDAV 请求已取消");
+      }
       const e = err as { name?: string; message?: string };
       if (e?.name === "TimeoutError" || e?.name === "AbortError") {
-        throw new AppError(503, "STORAGE_OFFLINE", "WebDAV 请求超时或已取消");
+        throw new AppError(503, "STORAGE_OFFLINE", "WebDAV 请求超时");
       }
       throw new AppError(503, "STORAGE_OFFLINE", `WebDAV 网络请求失败：${e?.message ?? "未知错误"}`);
+    } finally {
+      cleanup();
+    }
+
+    if (options?.signal?.aborted) {
+      await discardResponseBody(response);
+      throw new AppError(503, "STORAGE_OFFLINE", options.cancelMessage ?? "WebDAV 请求已取消");
     }
 
     if (response.status >= 300 && response.status < 400) {
@@ -166,13 +314,20 @@ export class WebDavStorageProvider implements StorageProvider {
         );
       }
 
-      return this.safeFetch(target.toString(), init, signal, false);
+      return this.safeFetch(target.toString(), init, {
+        ...options,
+        allowTrailingSlashRedirect: false
+      });
     }
 
     return response;
   }
 
-  private async ensureParentDirectories(key: string, signal?: AbortSignal): Promise<void> {
+  private async ensureParentDirectories(
+    key: string,
+    signal?: AbortSignal,
+    cancelMessage = "WebDAV 请求已取消"
+  ): Promise<void> {
     const segments = key.split("/");
     const parentSegments = segments.slice(0, -1);
 
@@ -184,7 +339,7 @@ export class WebDavStorageProvider implements StorageProvider {
     for (let index = 0; index < this.rootSegments.length; index += 1) {
       currentRootSegments.push(this.rootSegments[index]!);
       const dirUrl = this.buildUrlFromAbsoluteSegments(currentRootSegments, true);
-      let res = await this.safeFetch(dirUrl, { method: "MKCOL" }, signal);
+      let res = await this.safeFetch(dirUrl, { method: "MKCOL" }, { signal, cancelMessage });
       await discardResponseBody(res);
       if (res.status === 409 && index === 0 && this.endpointSegments.length > 0) {
         const epWalk: string[] = [];
@@ -193,11 +348,11 @@ export class WebDavStorageProvider implements StorageProvider {
           const endpointRes = await this.safeFetch(
             this.buildUrlFromAbsoluteSegments(epWalk, true),
             { method: "MKCOL" },
-            signal
+            { signal, cancelMessage }
           );
           await discardResponseBody(endpointRes);
         }
-        res = await this.safeFetch(dirUrl, { method: "MKCOL" }, signal);
+        res = await this.safeFetch(dirUrl, { method: "MKCOL" }, { signal, cancelMessage });
         await discardResponseBody(res);
       }
       if (!mkcolOk(res.status)) {
@@ -214,7 +369,7 @@ export class WebDavStorageProvider implements StorageProvider {
     for (const part of parentSegments) {
       prefixParts.push(part);
       const dirUrl = this.buildUrlForSegments(prefixParts, true);
-      const res = await this.safeFetch(dirUrl, { method: "MKCOL" }, signal);
+      const res = await this.safeFetch(dirUrl, { method: "MKCOL" }, { signal, cancelMessage });
       await discardResponseBody(res);
       if (mkcolOk(res.status)) {
         continue;
@@ -225,44 +380,104 @@ export class WebDavStorageProvider implements StorageProvider {
   }
 
   public async put(key: string, body: Readable, options?: PutOptions): Promise<void> {
-    const objectUrl = this.buildObjectUrl(key);
-    await this.ensureParentDirectories(key, options?.signal);
-
-    const headers: Record<string, string> = {
-      "Content-Type": options?.contentType || "application/octet-stream"
-    };
-    if (options?.contentLength !== undefined && Number.isFinite(options.contentLength)) {
-      headers["Content-Length"] = String(options.contentLength);
+    const callerSignal = options?.signal;
+    let setupError: unknown = null;
+    const mkcolAbort = new AbortController();
+    function onSetupError(err: unknown) {
+      setupError ??= err;
+      if (!mkcolAbort.signal.aborted) {
+        mkcolAbort.abort(err);
+      }
     }
+    body.on("error", onSetupError);
+    try {
+      const objectUrl = this.buildObjectUrl(key);
+      if (callerSignal?.aborted) {
+        throw new AppError(503, "STORAGE_OFFLINE", "WebDAV 上传已取消");
+      }
+      const mkcolCallerSub = callerSignal
+        ? addAbortListener(callerSignal, () => {
+            if (!mkcolAbort.signal.aborted) {
+              mkcolAbort.abort(callerSignal.reason);
+            }
+          })
+        : undefined;
+      try {
+        await this.ensureParentDirectories(key, mkcolAbort.signal, "WebDAV 上传已取消");
+      } catch (mkcolErr) {
+        if (setupError !== null) {
+          throw setupError;
+        }
+        throw mkcolErr;
+      } finally {
+        mkcolCallerSub?.[Symbol.dispose]();
+      }
 
-    const webStream = Readable.toWeb(body) as unknown as BodyInit;
-    const response = await this.safeFetch(
-      objectUrl,
-      {
-        method: "PUT",
-        headers,
-        body: webStream,
-        duplex: "half"
-      },
-      options?.signal,
-      false
-    );
-    await discardResponseBody(response);
+      if (callerSignal?.aborted) {
+        throw new AppError(503, "STORAGE_OFFLINE", "WebDAV 上传已取消");
+      }
+      if (setupError !== null) {
+        throw setupError;
+      }
+      if (body.errored) {
+        throw body.errored;
+      }
 
-    if (!response.ok) {
-      const mapped = mapHttpStatusToError(response.status);
-      throw new AppError(503, "STORAGE_OFFLINE", mapped.message);
+      const headers: Record<string, string> = {
+        "Content-Type": options?.contentType || "application/octet-stream"
+      };
+      if (options?.contentLength !== undefined && Number.isFinite(options.contentLength)) {
+        headers["Content-Length"] = String(options.contentLength);
+      }
+
+      body.off("error", onSetupError);
+      const webStream = Readable.toWeb(body) as unknown as BodyInit;
+      const response = await this.safeFetch(
+        objectUrl,
+        {
+          method: "PUT",
+          headers,
+          body: webStream,
+          duplex: "half"
+        },
+        {
+          signal: callerSignal,
+          allowTrailingSlashRedirect: false,
+          applyTimeout: false,
+          cancelMessage: "WebDAV 上传已取消"
+        }
+      );
+      await discardResponseBody(response);
+
+      if (!response.ok) {
+        const mapped = mapHttpStatusToError(response.status);
+        throw new AppError(503, "STORAGE_OFFLINE", mapped.message);
+      }
+    } catch (err) {
+      destroyReadableSafely(body);
+      throw err;
+    } finally {
+      body.off("error", onSetupError);
     }
   }
 
   public async get(key: string, options?: GetOptions): Promise<GetResult> {
+    const callerSignal = options?.signal;
     const objectUrl = this.buildObjectUrl(key);
+    if (callerSignal?.aborted) {
+      throw new AppError(503, "STORAGE_OFFLINE", "WebDAV 读取已取消");
+    }
+
     const response = await this.safeFetch(
       objectUrl,
       {
         method: "GET"
       },
-      options?.signal
+      {
+        signal: callerSignal,
+        applyTimeout: true,
+        cancelMessage: "WebDAV 读取已取消"
+      }
     );
 
     if (response.status === 404) {
@@ -275,6 +490,32 @@ export class WebDavStorageProvider implements StorageProvider {
       throw new AppError(503, "STORAGE_OFFLINE", mapped.message);
     }
 
+    const stream = Readable.fromWeb(response.body as unknown as WebReadableStream);
+    if (callerSignal?.aborted) {
+      destroyReadableSafely(stream);
+      throw new AppError(503, "STORAGE_OFFLINE", "WebDAV 读取已取消");
+    }
+
+    if (callerSignal) {
+      let abortSub: Disposable | undefined;
+      const cleanup = () => {
+        abortSub?.[Symbol.dispose]();
+        abortSub = undefined;
+        stream.off("end", cleanup);
+        stream.off("close", cleanup);
+      };
+      abortSub = addAbortListener(callerSignal, () => {
+        cleanup();
+        if (stream.destroyed) return;
+        if (stream.listenerCount("error") === 0) {
+          stream.once("error", () => {});
+        }
+        stream.destroy(createAbortError(callerSignal.reason));
+      });
+      stream.once("end", cleanup);
+      stream.once("close", cleanup);
+    }
+
     const contentLengthHeader = response.headers.get("content-length");
     const size =
       contentLengthHeader && /^\d+$/.test(contentLengthHeader)
@@ -282,7 +523,7 @@ export class WebDavStorageProvider implements StorageProvider {
         : undefined;
 
     return {
-      stream: Readable.fromWeb(response.body as unknown as WebReadableStream),
+      stream,
       size,
       contentType: response.headers.get("content-type") ?? undefined
     };
@@ -311,26 +552,53 @@ export class WebDavStorageProvider implements StorageProvider {
       throw new AppError(503, "STORAGE_OFFLINE", mapped.message);
     }
 
-    const propRes = await this.safeFetch(objectUrl, {
-      method: "PROPFIND",
-      headers: {
-        Depth: "0",
-        "Content-Type": "application/xml; charset=utf-8"
-      },
-      body: PROPFIND_BODY
-    });
+    const propAbort = new AbortController();
+    let propTimedOut = false;
+    const propTimer = setTimeout(() => {
+      propTimedOut = true;
+      propAbort.abort(new DOMException("WebDAV PROPFIND timed out", "TimeoutError"));
+    }, this.requestTimeoutMs);
+    propTimer.unref?.();
 
-    if (propRes.status === 404) {
-      await discardResponseBody(propRes);
-      throw new AppError(404, "STORAGE_OBJECT_NOT_FOUND", "WebDAV 存储对象不存在");
-    }
-    if (propRes.status !== 200 && propRes.status !== 207) {
-      await discardResponseBody(propRes);
-      const mapped = mapHttpStatusToError(propRes.status);
-      throw new AppError(503, "STORAGE_OFFLINE", mapped.message);
+    let xml: string;
+    try {
+      const propRes = await this.safeFetch(
+        objectUrl,
+        {
+          method: "PROPFIND",
+          headers: {
+            Depth: "0",
+            "Content-Type": "application/xml; charset=utf-8"
+          },
+          body: PROPFIND_BODY
+        },
+        {
+          signal: propAbort.signal,
+          applyTimeout: false,
+          cancelMessage: "WebDAV 请求超时"
+        }
+      );
+
+      if (propRes.status === 404) {
+        await discardResponseBody(propRes);
+        throw new AppError(404, "STORAGE_OBJECT_NOT_FOUND", "WebDAV 存储对象不存在");
+      }
+      if (propRes.status !== 200 && propRes.status !== 207) {
+        await discardResponseBody(propRes);
+        const mapped = mapHttpStatusToError(propRes.status);
+        throw new AppError(503, "STORAGE_OFFLINE", mapped.message);
+      }
+
+      xml = await readResponseTextWithAbort(propRes, propAbort.signal);
+    } catch (err) {
+      if (propTimedOut) {
+        throw new AppError(503, "STORAGE_OFFLINE", "WebDAV 请求超时");
+      }
+      throw err;
+    } finally {
+      clearTimeout(propTimer);
     }
 
-    const xml = await propRes.text();
     const lenText = extractXmlTag(xml, "getcontentlength");
     const etag = extractXmlTag(xml, "getetag")?.replace(/^"|"$/g, "");
     const lastModText = extractXmlTag(xml, "getlastmodified");
@@ -358,7 +626,11 @@ export class WebDavStorageProvider implements StorageProvider {
 
   public async delete(key: string): Promise<void> {
     const objectUrl = this.buildObjectUrl(key);
-    const response = await this.safeFetch(objectUrl, { method: "DELETE" }, undefined, false);
+    const response = await this.safeFetch(
+      objectUrl,
+      { method: "DELETE" },
+      { allowTrailingSlashRedirect: false }
+    );
     await discardResponseBody(response);
     if (response.status === 404) {
       return;
@@ -375,14 +647,37 @@ export class WebDavStorageProvider implements StorageProvider {
     const payload = crypto.randomBytes(64);
     const expectedHash = crypto.createHash("sha256").update(payload).digest("hex");
 
-    let probePutSucceeded = false;
+    let shouldCleanupProbe = false;
     try {
-      await this.put(probeKey, Readable.from([payload]), {
-        contentType: "application/octet-stream",
-        contentLength: payload.length,
-        sha256: expectedHash
-      });
-      probePutSucceeded = true;
+      const probePutAbort = new AbortController();
+      let probePutTimedOut = false;
+      const probePutTimer = setTimeout(() => {
+        probePutTimedOut = true;
+        probePutAbort.abort(new DOMException("WebDAV probe put timed out", "TimeoutError"));
+      }, this.requestTimeoutMs);
+      probePutTimer.unref?.();
+      try {
+        await this.put(probeKey, Readable.from([payload]), {
+          contentType: "application/octet-stream",
+          contentLength: payload.length,
+          sha256: expectedHash,
+          signal: probePutAbort.signal
+        });
+        shouldCleanupProbe = true;
+      } catch (putErr) {
+        if (probePutTimedOut) {
+          shouldCleanupProbe = true;
+          return {
+            ok: false,
+            latencyMs: Date.now() - startedAt,
+            code: "TIMEOUT",
+            message: "WebDAV 探针对象写入超时"
+          };
+        }
+        throw putErr;
+      } finally {
+        clearTimeout(probePutTimer);
+      }
 
       const info = await this.stat(probeKey);
       if (info.size !== payload.length) {
@@ -394,14 +689,36 @@ export class WebDavStorageProvider implements StorageProvider {
         };
       }
 
-      const readRes = await this.get(probeKey);
+      const probeReadAbort = new AbortController();
+      let probeReadTimedOut = false;
+      const probeReadTimer = setTimeout(() => {
+        probeReadTimedOut = true;
+        probeReadAbort.abort(new DOMException("WebDAV probe read timed out", "TimeoutError"));
+      }, this.requestTimeoutMs);
+      probeReadTimer.unref?.();
+
       const hash = crypto.createHash("sha256");
       try {
-        for await (const chunk of readRes.stream) {
-          hash.update(chunk as Buffer);
+        const readRes = await this.get(probeKey, { signal: probeReadAbort.signal });
+        try {
+          for await (const chunk of readRes.stream) {
+            hash.update(chunk as Buffer);
+          }
+        } finally {
+          destroyReadableSafely(readRes.stream);
         }
+      } catch (readErr) {
+        if (probeReadTimedOut) {
+          return {
+            ok: false,
+            latencyMs: Date.now() - startedAt,
+            code: "TIMEOUT",
+            message: "WebDAV 探针对象读取超时"
+          };
+        }
+        throw readErr;
       } finally {
-        readRes.stream.destroy();
+        clearTimeout(probeReadTimer);
       }
       const actualHash = hash.digest("hex");
       if (actualHash !== expectedHash) {
@@ -414,7 +731,7 @@ export class WebDavStorageProvider implements StorageProvider {
       }
 
       await this.delete(probeKey);
-      probePutSucceeded = false;
+      shouldCleanupProbe = false;
 
       return {
         ok: true,
@@ -442,7 +759,7 @@ export class WebDavStorageProvider implements StorageProvider {
         message
       };
     } finally {
-      if (probePutSucceeded) {
+      if (shouldCleanupProbe) {
         await this.delete(probeKey).catch(() => {});
       }
     }

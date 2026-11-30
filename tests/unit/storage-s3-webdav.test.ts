@@ -538,4 +538,287 @@ describe("WebDavStorageProvider (real HTTP WebDAV server)", () => {
     expect(authProbe.ok).toBe(false);
     expect(authProbe.code).toBe("AUTH_FAILED");
   });
+
+  it("isolates header timeout from slow streams, propagates put/get aborts past stopImmediatePropagation, and bounds PROPFIND/probe reads", async () => {
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    let requestCount = 0;
+    let releaseSlowBody!: () => void;
+    const slowBodyGate = new Promise<void>((resolve) => { releaseSlowBody = resolve; });
+    let inFlightPutStarted!: () => void;
+    const inFlightPutArrived = new Promise<void>((resolve) => { inFlightPutStarted = resolve; });
+    let inFlightPutAborted!: () => void;
+    const inFlightPutClosed = new Promise<void>((resolve) => { inFlightPutAborted = resolve; });
+
+    const server = http.createServer((req, res) => {
+      requestCount += 1;
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      if (req.method === "MKCOL") {
+        if (pathname.includes("/slow-mkcol/")) {
+          req.resume();
+          return;
+        }
+        req.resume();
+        req.once("end", () => {
+          res.statusCode = pathname.includes("/forbidden/") ? 403 : 201;
+          res.end();
+        });
+        return;
+      }
+      if (req.method === "PUT" && pathname === "/dav/originals/aa/inflight-put.bin") {
+        req.resume();
+        req.once("end", () => {
+          inFlightPutStarted();
+        });
+        res.once("close", () => {
+          if (!res.writableEnded) {
+            inFlightPutAborted();
+          }
+        });
+        return;
+      }
+      if (req.method === "PUT" && pathname === "/dav/originals/aa/slow-put.bin") {
+        req.resume();
+        req.once("end", () => {
+          res.statusCode = 201;
+          res.end();
+        });
+        return;
+      }
+      if (req.method === "GET" && pathname === "/dav/originals/aa/slow-body.bin") {
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.setHeader("Content-Length", "10");
+        res.write("hello");
+        void slowBodyGate.then(() => {
+          if (!res.destroyed) {
+            res.end("world");
+          }
+        });
+        return;
+      }
+      if (req.method === "GET" && pathname === "/dav/originals/aa/infinite.bin") {
+        res.statusCode = 200;
+        res.setHeader("Content-Type", "application/octet-stream");
+        res.write("chunk-1");
+        return;
+      }
+      if (req.method === "HEAD" && pathname === "/dav/originals/aa/stalled-propfind.bin") {
+        res.statusCode = 405;
+        res.end();
+        return;
+      }
+      if (req.method === "PROPFIND" && pathname === "/dav/originals/aa/stalled-propfind.bin") {
+        res.statusCode = 207;
+        res.setHeader("Content-Type", "application/xml");
+        res.write("<D:multistatus><D:response>");
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    cleanups.push(async () => {
+      releaseSlowBody();
+      for (const t of timers) clearTimeout(t);
+      await new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+        server.closeAllConnections();
+      });
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+
+    const provider = new WebDavStorageProvider({
+      id: "webdav_stream_test",
+      name: "Test WebDAV Stream",
+      endpoint: `http://127.0.0.1:${addr.port}/dav`,
+      username: "u",
+      password: "p",
+      requestTimeoutMs: 250
+    });
+
+    // 1. Pre-aborted put/get make 0 network requests and destroy put body
+    const preAbort = new AbortController();
+    preAbort.abort("cancelled");
+    const preBody = Readable.from([Buffer.from("pre")]);
+    await expect(
+      provider.put("originals/aa/pre.bin", preBody, { signal: preAbort.signal })
+    ).rejects.toMatchObject({ statusCode: 503, code: "STORAGE_OFFLINE", message: "WebDAV 上传已取消" });
+    expect(preBody.destroyed).toBe(true);
+
+    await expect(
+      provider.get("originals/aa/slow-body.bin", { signal: preAbort.signal })
+    ).rejects.toMatchObject({ statusCode: 503, code: "STORAGE_OFFLINE", message: "WebDAV 读取已取消" });
+    expect(requestCount).toBe(0);
+
+    // 2. MKCOL failure destroys put body, and source error during slow MKCOL aborts MKCOL immediately
+    const mkcolFailBody = Readable.from([Buffer.from("mkcol-fail")]);
+    await expect(provider.put("originals/forbidden/file.bin", mkcolFailBody)).rejects.toMatchObject({
+      statusCode: 503,
+      code: "STORAGE_OFFLINE"
+    });
+    expect(mkcolFailBody.destroyed).toBe(true);
+
+    const mkcolSourceErr = new Error("source failed during MKCOL");
+    const mkcolErrBody = new PassThrough();
+    const slowMkcolPut = provider.put("originals/slow-mkcol/file.bin", mkcolErrBody);
+    const errTimer = setTimeout(() => mkcolErrBody.emit("error", mkcolSourceErr), 25);
+    timers.push(errTimer);
+    await expect(slowMkcolPut).rejects.toBe(mkcolSourceErr);
+    expect(mkcolErrBody.destroyed).toBe(true);
+
+    // 3. In-flight PUT abort tears down request even with stopImmediatePropagation
+    const putAbort = new AbortController();
+    putAbort.signal.addEventListener("abort", (ev) => ev.stopImmediatePropagation());
+    const putBody = Readable.from([Buffer.from("inflight-dav-put")]);
+    const inFlightPut = provider.put("originals/aa/inflight-put.bin", putBody, {
+      signal: putAbort.signal,
+      contentLength: 16
+    });
+    await inFlightPutArrived;
+    putAbort.abort("cancel dav put");
+    await expect(inFlightPut).rejects.toMatchObject({
+      statusCode: 503,
+      code: "STORAGE_OFFLINE",
+      message: "WebDAV 上传已取消"
+    });
+    await inFlightPutClosed;
+    expect(putBody.destroyed).toBe(true);
+    expect(getEventListeners(putAbort.signal, "abort")).toHaveLength(1);
+
+    // 4. Slow streaming PUT (> requestTimeoutMs) succeeds without being killed by header timeout
+    const slowPutStream = new PassThrough();
+    const slowPutPromise = provider.put("originals/aa/slow-put.bin", slowPutStream);
+    slowPutStream.write(Buffer.from("part-a"));
+    const putDelay = setTimeout(() => slowPutStream.end(Buffer.from("part-b")), 320);
+    timers.push(putDelay);
+    await expect(slowPutPromise).resolves.toBeUndefined();
+
+    // 5. Slow streaming GET (> requestTimeoutMs after headers) succeeds and cleans up listener
+    const okAbort = new AbortController();
+    const slowRes = await provider.get("originals/aa/slow-body.bin", { signal: okAbort.signal });
+    expect(getEventListeners(okAbort.signal, "abort")).toHaveLength(1);
+    const getDelay = setTimeout(() => releaseSlowBody(), 320);
+    timers.push(getDelay);
+    expect((await readStream(slowRes.stream)).toString("utf8")).toBe("helloworld");
+    expect(getEventListeners(okAbort.signal, "abort")).toEqual([]);
+
+    // 6. Mid-stream GET abort bypasses stopImmediatePropagation and destroys returned stream
+    const midAbort = new AbortController();
+    midAbort.signal.addEventListener("abort", (ev) => ev.stopImmediatePropagation());
+    const abortReason = Object.assign(new Error("dav client left"), { name: "AbortError" });
+    const infRes = await provider.get("originals/aa/infinite.bin", { signal: midAbort.signal });
+    const closed = new Promise<void>((resolve) => infRes.stream.once("close", resolve));
+    try {
+      const iter = infRes.stream[Symbol.asyncIterator]();
+      const first = await iter.next();
+      expect(first.done).toBe(false);
+      midAbort.abort(abortReason);
+      await expect(iter.next()).rejects.toBe(abortReason);
+      await closed;
+      expect(infRes.stream.destroyed).toBe(true);
+      expect(getEventListeners(midAbort.signal, "abort")).toHaveLength(1);
+    } finally {
+      infRes.stream.destroy();
+    }
+
+    // 7. Stalled PROPFIND XML body times out promptly at requestTimeoutMs
+    const propStart = Date.now();
+    await expect(provider.stat("originals/aa/stalled-propfind.bin")).rejects.toMatchObject({
+      statusCode: 503,
+      code: "STORAGE_OFFLINE",
+      message: "WebDAV 请求超时"
+    });
+    expect(Date.now() - propStart).toBeLessThan(2000);
+  });
+
+  it("enforces probe write/read timeouts and cleans up orphaned remote probe objects in testConnection", async () => {
+    // 1. Real HTTP server: probe PUT saves object then stalls response -> TIMEOUT + DELETE cleanup
+    const stored = new Set<string>();
+    const deleted: string[] = [];
+    const stallPutServer = http.createServer((req, res) => {
+      const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+      if (req.method === "MKCOL") {
+        req.resume();
+        req.once("end", () => {
+          res.statusCode = 201;
+          res.end();
+        });
+        return;
+      }
+      if (req.method === "PUT") {
+        req.resume();
+        req.once("end", () => {
+          stored.add(pathname);
+          // Stall response so client hits probe PUT timeout after server saved object
+        });
+        return;
+      }
+      if (req.method === "DELETE") {
+        stored.delete(pathname);
+        deleted.push(pathname);
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+      res.statusCode = 404;
+      res.end();
+    });
+    stallPutServer.listen(0, "127.0.0.1");
+    await once(stallPutServer, "listening");
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          stallPutServer.close((err) => (err ? reject(err) : resolve()));
+          stallPutServer.closeAllConnections();
+        })
+    );
+    const stallAddr = stallPutServer.address();
+    if (!stallAddr || typeof stallAddr === "string") throw new Error("Expected TCP address");
+
+    const stallPutProvider = new WebDavStorageProvider({
+      id: "webdav_probe_put_timeout",
+      name: "Test WebDAV Probe PUT Timeout",
+      endpoint: `http://127.0.0.1:${stallAddr.port}/dav`,
+      username: "u",
+      password: "p",
+      requestTimeoutMs: 120
+    });
+    const putTimedOut = await stallPutProvider.testConnection();
+    expect(putTimedOut.ok).toBe(false);
+    expect(putTimedOut.code).toBe("TIMEOUT");
+    expect(deleted).toHaveLength(1);
+    expect(stored.size).toBe(0);
+
+    // 2. Real HTTP server: probe GET sends headers then stalls body -> TIMEOUT + DELETE cleanup
+    const davServer: TestWebDavServer = await startTestWebDavServer();
+    cleanups.push(() => davServer.close());
+
+    const provider = new WebDavStorageProvider({
+      id: "webdav_probe_timeout",
+      name: "Test WebDAV Probe Timeout",
+      endpoint: davServer.endpoint,
+      root: "/assets-root",
+      username: davServer.username,
+      password: davServer.password,
+      requestTimeoutMs: 120
+    });
+
+    const stalledStream = new PassThrough();
+    vi.spyOn(provider, "get").mockImplementationOnce(async (_key, opts) => {
+      opts?.signal?.addEventListener(
+        "abort",
+        () => stalledStream.destroy(new DOMException("Aborted", "AbortError")),
+        { once: true }
+      );
+      return { stream: stalledStream };
+    });
+
+    const timedOutProbe = await provider.testConnection();
+    expect(timedOutProbe.ok).toBe(false);
+    expect(timedOutProbe.code).toBe("TIMEOUT");
+    expect(stalledStream.destroyed).toBe(true);
+    expect(davServer.files.size).toBe(0);
+  });
 });
