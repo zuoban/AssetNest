@@ -193,6 +193,11 @@ describe("web asyncControl utilities & API AbortSignal support", () => {
     const opts = { signal: ac.signal };
 
     await api.listAssets({ folderId: "f1" }, opts);
+    await api.listStores({}, opts);
+    await api.listFolders(opts);
+    await api.listProducts({ q: "lamp" }, opts);
+    await api.listListings({ q: "lamp" }, opts);
+    await api.getDashboard(opts);
     await api.getAsset("a1", opts);
     await api.getProduct("p1", opts);
     await api.getListing("l1", opts);
@@ -205,7 +210,15 @@ describe("web asyncControl utilities & API AbortSignal support", () => {
     await api.listListingReleases("l1", opts);
     await api.getReleaseDetail("rel-1", opts);
 
-    expect(observedCalls).toHaveLength(12);
+    expect(observedCalls).toHaveLength(17);
+    expect(observedCalls.slice(0, 6)).toEqual([
+      { url: "/api/v1/assets?folderId=f1", signal: ac.signal },
+      { url: "/api/v1/stores", signal: ac.signal },
+      { url: "/api/v1/folders", signal: ac.signal },
+      { url: "/api/v1/products?q=lamp", signal: ac.signal },
+      { url: "/api/v1/listings?q=lamp", signal: ac.signal },
+      { url: "/api/v1/dashboard", signal: ac.signal }
+    ]);
     for (const call of observedCalls) {
       expect(call.signal).toBe(ac.signal);
     }
@@ -214,23 +227,43 @@ describe("web asyncControl utilities & API AbortSignal support", () => {
     const abortableFetch = vi.fn(
       (_input: string | URL | Request, init?: RequestInit) =>
         new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => {
+          const signal = init?.signal;
+          if (!signal) {
+            reject(new Error("Missing AbortSignal"));
+            return;
+          }
+          if (signal.aborted) {
             reject(new DOMException("Aborted", "AbortError"));
-          });
+            return;
+          }
+          signal.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("Aborted", "AbortError"));
+            },
+            { once: true }
+          );
         })
     );
     vi.stubGlobal("fetch", abortableFetch);
 
-    const abortCtrl = new AbortController();
-    const pending = api.listAssets({ q: "lamp" }, { signal: abortCtrl.signal });
-    abortCtrl.abort();
+    for (const invoke of [
+      (signal: AbortSignal) => api.listAssets({ q: "lamp" }, { signal }),
+      (signal: AbortSignal) => api.listProducts({ q: "lamp" }, { signal }),
+      (signal: AbortSignal) => api.listListings({ q: "lamp" }, { signal }),
+      (signal: AbortSignal) => api.getDashboard({ signal })
+    ]) {
+      const abortCtrl = new AbortController();
+      const pending = invoke(abortCtrl.signal);
+      abortCtrl.abort();
 
-    let caught: unknown = null;
-    try {
-      await pending;
-    } catch (err) {
-      caught = err;
+      let caught: unknown = null;
+      try {
+        await pending;
+      } catch (err) {
+        caught = err;
+      }
+      expect(isAbortError(caught)).toBe(true);
     }
-    expect(isAbortError(caught)).toBe(true);
   });
 });

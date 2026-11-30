@@ -47,6 +47,7 @@ import type {
   StoreRecord
 } from "../../shared/types";
 import { api } from "../api/client";
+import { LatestRequestController } from "../utils/asyncControl";
 import {
   buildFolderPathMap,
   clearRecentVisits,
@@ -75,6 +76,20 @@ export interface CommandPaletteProps {
   onClose: () => void;
   disableGlobalShortcuts?: boolean;
 }
+
+interface RemoteSearchResults {
+  key: string;
+  products: ProductSummary[];
+  listings: ListingSummary[];
+  assets: AssetListItem[];
+}
+
+const EMPTY_REMOTE_RESULTS: RemoteSearchResults = {
+  key: "",
+  products: [],
+  listings: [],
+  assets: []
+};
 
 interface ScopeTabDef {
   scope: CommandScope;
@@ -431,21 +446,33 @@ export function CommandPalette({
   const [initialListings, setInitialListings] = useState<ListingSummary[]>([]);
   const [initialAssets, setInitialAssets] = useState<AssetListItem[]>([]);
 
-  // Remote query results
-  const [remoteProducts, setRemoteProducts] = useState<ProductSummary[]>([]);
-  const [remoteListings, setRemoteListings] = useState<ListingSummary[]>([]);
-  const [remoteAssets, setRemoteAssets] = useState<AssetListItem[]>([]);
+  // Remote query results (tagged with scope + term so stale results never leak into a new query)
+  const [remoteResults, setRemoteResults] = useState<RemoteSearchResults>(EMPTY_REMOTE_RESULTS);
   const [searching, setSearching] = useState(false);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const lastNavSourceRef = useRef<"keyboard" | "mouse">("keyboard");
-  const reqSeqRef = useRef(0);
+  const [preloadReq] = useState(() => new LatestRequestController());
+  const [searchReq] = useState(() => new LatestRequestController());
 
   const parsed = useMemo(
     () => parseCommandQuery(rawQuery, explicitScope),
     [rawQuery, explicitScope]
   );
+
+  const needRemoteProducts = parsed.scope === "all" || parsed.scope === "product";
+  const needRemoteListings = parsed.scope === "all" || parsed.scope === "listing";
+  const needRemoteAssets = parsed.scope === "all" || parsed.scope === "asset";
+  const needsRemoteSearch =
+    parsed.term.length > 0 && (needRemoteProducts || needRemoteListings || needRemoteAssets);
+  const remoteSearchKey = needsRemoteSearch ? `${parsed.scope}\0${parsed.term}` : "";
+  const activeRemoteResults =
+    !searching && remoteSearchKey && remoteResults.key === remoteSearchKey
+      ? remoteResults
+      : EMPTY_REMOTE_RESULTS;
+  const isRemoteSearching =
+    open && needsRemoteSearch && (searching || remoteResults.key !== remoteSearchKey);
 
   // Global keyboard shortcuts: Cmd/Ctrl+K, `/`, and capture-phase Escape when open
   useEffect(() => {
@@ -492,7 +519,9 @@ export function CommandPalette({
   // Reset state, focus input, and preload session cache when opening
   useEffect(() => {
     if (!open) {
-      reqSeqRef.current += 1;
+      preloadReq.abort();
+      searchReq.abort();
+      setRemoteResults(EMPTY_REMOTE_RESULTS);
       setSearching(false);
       return;
     }
@@ -500,98 +529,97 @@ export function CommandPalette({
     setRawQuery("");
     setExplicitScope("all");
     setActiveIndex(0);
-    setRemoteProducts([]);
-    setRemoteListings([]);
-    setRemoteAssets([]);
+    setRemoteResults(EMPTY_REMOTE_RESULTS);
     setRecentVisits(loadRecentVisits());
 
     const frame = window.requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
 
-    let cancelled = false;
+    const req = preloadReq.next();
+    const opts = { signal: req.signal };
     void Promise.allSettled([
-      api.listStores(),
-      api.listFolders(),
-      api.listProducts({ page: 1, pageSize: 8 }),
-      api.listListings({ page: 1, pageSize: 8 }),
-      api.listAssets({ page: 1, pageSize: 8, sort: "newest" })
-    ]).then(([storesRes, foldersRes, productsRes, listingsRes, assetsRes]) => {
-      if (cancelled) return;
-      if (storesRes.status === "fulfilled") setStores(storesRes.value.items);
-      if (foldersRes.status === "fulfilled") setFolders(foldersRes.value.items);
-      if (productsRes.status === "fulfilled") setInitialProducts(productsRes.value.items);
-      if (listingsRes.status === "fulfilled") setInitialListings(listingsRes.value.items);
-      if (assetsRes.status === "fulfilled") setInitialAssets(assetsRes.value.items);
-    });
+      api.listStores({}, opts),
+      api.listFolders(opts),
+      api.listProducts({ page: 1, pageSize: 8 }, opts),
+      api.listListings({ page: 1, pageSize: 8 }, opts),
+      api.listAssets({ page: 1, pageSize: 8, sort: "newest" }, opts)
+    ])
+      .then(([storesRes, foldersRes, productsRes, listingsRes, assetsRes]) => {
+        if (!preloadReq.isCurrent(req.id)) return;
+        if (storesRes.status === "fulfilled") setStores(storesRes.value.items);
+        if (foldersRes.status === "fulfilled") setFolders(foldersRes.value.items);
+        if (productsRes.status === "fulfilled") setInitialProducts(productsRes.value.items);
+        if (listingsRes.status === "fulfilled") setInitialListings(listingsRes.value.items);
+        if (assetsRes.status === "fulfilled") setInitialAssets(assetsRes.value.items);
+      })
+      .finally(() => preloadReq.finish(req.id));
 
     return () => {
-      cancelled = true;
+      preloadReq.abort();
       window.cancelAnimationFrame(frame);
     };
-  }, [open]);
+  }, [open, preloadReq, searchReq]);
 
   // Debounced remote search based on active scope and query term
   useEffect(() => {
-    if (!open) return;
-
-    const term = parsed.term;
-    if (!term) {
-      reqSeqRef.current += 1;
-      setRemoteProducts([]);
-      setRemoteListings([]);
-      setRemoteAssets([]);
-      setSearching(false);
+    if (!open) {
+      searchReq.abort();
       return;
     }
 
-    const needProducts = parsed.scope === "all" || parsed.scope === "product";
-    const needListings = parsed.scope === "all" || parsed.scope === "listing";
-    const needAssets = parsed.scope === "all" || parsed.scope === "asset";
-
-    if (!needProducts && !needListings && !needAssets) {
-      reqSeqRef.current += 1;
-      setRemoteProducts([]);
-      setRemoteListings([]);
-      setRemoteAssets([]);
+    const term = parsed.term;
+    if (!needsRemoteSearch) {
+      searchReq.abort();
+      setRemoteResults(EMPTY_REMOTE_RESULTS);
       setSearching(false);
       return;
     }
 
     const pageSize = parsed.scope === "all" ? 6 : 12;
-    const seq = ++reqSeqRef.current;
+    const queryKey = remoteSearchKey;
+    searchReq.abort();
+    setRemoteResults(EMPTY_REMOTE_RESULTS);
     setSearching(true);
 
     const timer = window.setTimeout(() => {
-      const promises: [
-        Promise<ProductSummary[]>,
-        Promise<ListingSummary[]>,
-        Promise<AssetListItem[]>
-      ] = [
-        needProducts
-          ? api.listProducts({ q: term, page: 1, pageSize }).then((res) => res.items)
-          : Promise.resolve([]),
-        needListings
-          ? api.listListings({ q: term, page: 1, pageSize }).then((res) => res.items)
-          : Promise.resolve([]),
-        needAssets
-          ? api.listAssets({ q: term, page: 1, pageSize, sort: "newest" }).then((res) => res.items)
-          : Promise.resolve([])
-      ];
-
-      void Promise.allSettled(promises).then(([prodRes, listRes, assetRes]) => {
-        if (reqSeqRef.current !== seq) return;
-        setRemoteProducts(prodRes.status === "fulfilled" ? prodRes.value : []);
-        setRemoteListings(listRes.status === "fulfilled" ? listRes.value : []);
-        setRemoteAssets(assetRes.status === "fulfilled" ? assetRes.value : []);
-        setSearching(false);
-      });
+      const req = searchReq.next();
+      const opts = { signal: req.signal };
+      void Promise.allSettled([
+        needRemoteProducts ? api.listProducts({ q: term, page: 1, pageSize }, opts) : undefined,
+        needRemoteListings ? api.listListings({ q: term, page: 1, pageSize }, opts) : undefined,
+        needRemoteAssets
+          ? api.listAssets({ q: term, page: 1, pageSize, sort: "newest" }, opts)
+          : undefined
+      ])
+        .then(([prodRes, listRes, assetRes]) => {
+          if (!searchReq.isCurrent(req.id)) return;
+          setRemoteResults({
+            key: queryKey,
+            products: prodRes.status === "fulfilled" ? (prodRes.value?.items ?? []) : [],
+            listings: listRes.status === "fulfilled" ? (listRes.value?.items ?? []) : [],
+            assets: assetRes.status === "fulfilled" ? (assetRes.value?.items ?? []) : []
+          });
+          setSearching(false);
+        })
+        .finally(() => searchReq.finish(req.id));
     }, 150);
 
     return () => {
       window.clearTimeout(timer);
+      searchReq.abort();
     };
-  }, [open, parsed.term, parsed.scope]);
+  }, [
+    open,
+    parsed.term,
+    parsed.scope,
+    needsRemoteSearch,
+    needRemoteProducts,
+    needRemoteListings,
+    needRemoteAssets,
+    remoteSearchKey,
+    searchReq
+  ]);
 
   const folderPathMap = useMemo(() => buildFolderPathMap(folders), [folders]);
   const contextualCommands = useMemo(
@@ -889,7 +917,7 @@ export function CommandPalette({
       } else {
         const merged = new Map<string, { item: ProductSummary; fromRemote: boolean }>();
         for (const p of initialProducts) merged.set(p.id, { item: p, fromRemote: false });
-        for (const p of remoteProducts) merged.set(p.id, { item: p, fromRemote: true });
+        for (const p of activeRemoteResults.products) merged.set(p.id, { item: p, fromRemote: true });
 
         productsToShow = Array.from(merged.values())
           .map(({ item, fromRemote }) => {
@@ -928,7 +956,7 @@ export function CommandPalette({
       } else {
         const merged = new Map<string, { item: ListingSummary; fromRemote: boolean }>();
         for (const l of initialListings) merged.set(l.id, { item: l, fromRemote: false });
-        for (const l of remoteListings) merged.set(l.id, { item: l, fromRemote: true });
+        for (const l of activeRemoteResults.listings) merged.set(l.id, { item: l, fromRemote: true });
 
         listingsToShow = Array.from(merged.values())
           .map(({ item, fromRemote }) => {
@@ -1027,7 +1055,7 @@ export function CommandPalette({
       } else {
         const merged = new Map<string, { item: AssetListItem; fromRemote: boolean }>();
         for (const a of initialAssets) merged.set(a.id, { item: a, fromRemote: false });
-        for (const a of remoteAssets) merged.set(a.id, { item: a, fromRemote: true });
+        for (const a of activeRemoteResults.assets) merged.set(a.id, { item: a, fromRemote: true });
 
         assetsToShow = Array.from(merged.values())
           .map(({ item, fromRemote }) => {
@@ -1069,14 +1097,12 @@ export function CommandPalette({
     contextualCommands,
     recentVisits,
     initialProducts,
-    remoteProducts,
     initialListings,
-    remoteListings,
     stores,
     folders,
     folderPathMap,
     initialAssets,
-    remoteAssets
+    activeRemoteResults
   ]);
 
   const flatItems = useMemo(
@@ -1248,7 +1274,7 @@ export function CommandPalette({
             aria-label="搜索命令与跳转目标"
             className="min-w-0 flex-1 bg-transparent text-sm text-gray-900 placeholder:text-gray-400 focus:outline-none"
           />
-          {searching && (
+          {isRemoteSearching && (
             <Loader2 className="h-4 w-4 shrink-0 animate-spin text-blue-500" aria-hidden="true" />
           )}
           {rawQuery && (
@@ -1305,7 +1331,7 @@ export function CommandPalette({
             <div className="flex flex-col items-center justify-center py-12 text-center">
               <Search className="h-7 w-7 text-gray-300" />
               <p className="mt-2.5 text-sm font-medium text-gray-700">
-                {searching ? "正在搜索..." : "未找到匹配的结果"}
+                {isRemoteSearching ? "正在搜索..." : "未找到匹配的结果"}
               </p>
               <p className="mt-1 text-xs text-gray-400">
                 可尝试更换关键词，或按{" "}

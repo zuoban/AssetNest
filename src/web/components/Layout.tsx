@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import type { AuthMeResponse, StorageProviderSummary } from "../../shared/types";
 import { api } from "../api/client";
+import { LatestRequestController } from "../utils/asyncControl";
 import { isCommandKShortcut, isEditableElement, isMacPlatform } from "../utils/commandPalette";
 import { RouteErrorBoundary } from "./RouteErrorBoundary";
 
@@ -79,10 +80,13 @@ export function Layout({ auth, onLogout, children }: LayoutProps) {
   const [offlineStorages, setOfflineStorages] = useState<StorageProviderSummary[]>([]);
   const [runningJobs, setRunningJobs] = useState(0);
   const [failedJobs, setFailedJobs] = useState(0);
+  const [dashboardReq] = useState(() => new LatestRequestController());
 
   const refreshSystemSignals = useCallback(async () => {
+    const req = dashboardReq.next();
     try {
-      const dash = await api.getDashboard();
+      const dash = await api.getDashboard({ signal: req.signal });
+      if (!dashboardReq.isCurrent(req.id)) return;
       setRunningJobs(dash.counts.runningJobs);
       setFailedJobs(dash.counts.failedJobs);
       setOfflineStorages(
@@ -92,12 +96,15 @@ export function Layout({ auth, onLogout, children }: LayoutProps) {
       );
     } catch {
       // Keep layout non-blocking if transient poll fails
+    } finally {
+      dashboardReq.finish(req.id);
     }
-  }, []);
+  }, [dashboardReq]);
 
   useEffect(() => {
     void refreshSystemSignals();
-  }, [location.pathname, refreshSystemSignals]);
+    return () => dashboardReq.abort();
+  }, [location.pathname, refreshSystemSignals, dashboardReq]);
 
   const pageMeta = resolvePageSection(location.pathname);
 
