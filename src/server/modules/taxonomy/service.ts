@@ -57,17 +57,13 @@ function getActiveFolderAssetIds(db: AppDatabase, folderIds: readonly string[]):
   return rows.map((row) => row.id);
 }
 
-export function listFolders(db: AppDatabase): FolderRecord[] {
-  const rows = db.raw
-    .prepare(
-      `SELECT f.id, f.parent_id, f.name, f.position, f.created_at, f.updated_at,
-              (SELECT COUNT(*) FROM assets a WHERE a.folder_id = f.id AND a.deleted_at IS NULL) AS asset_count
-       FROM folders f
-       ORDER BY f.position ASC, f.name ASC, f.id ASC`
-    )
-    .all() as unknown as FolderRow[];
+const folderSelectSql = `
+  SELECT f.id, f.parent_id, f.name, f.position, f.created_at, f.updated_at,
+         (SELECT COUNT(*) FROM assets a WHERE a.folder_id = f.id AND a.deleted_at IS NULL) AS asset_count
+  FROM folders f`;
 
-  return rows.map((row) => ({
+function toFolderRecord(row: FolderRow): FolderRecord {
+  return {
     id: row.id,
     parentId: row.parent_id,
     name: row.name,
@@ -75,7 +71,16 @@ export function listFolders(db: AppDatabase): FolderRecord[] {
     assetCount: Number(row.asset_count ?? 0),
     createdAt: row.created_at,
     updatedAt: row.updated_at
-  }));
+  };
+}
+
+export function listFolders(db: AppDatabase): FolderRecord[] {
+  const rows = db.raw
+    .prepare(`${folderSelectSql}
+       ORDER BY f.position ASC, f.name ASC, f.id ASC`)
+    .all() as unknown as FolderRow[];
+
+  return rows.map(toFolderRecord);
 }
 
 export function createFolder(
@@ -141,7 +146,7 @@ export function updateFolder(
 ): FolderRecord {
   const now = new Date().toISOString();
   try {
-    db.transaction(() => {
+    return db.transaction(() => {
       const existing = db.raw
         .prepare("SELECT id, parent_id, name, position FROM folders WHERE id = ?")
         .get(folderId) as
@@ -211,6 +216,11 @@ export function updateFolder(
         objectId: folderId,
         details: { name: input.name !== undefined ? nextName : undefined, parentId: nextParentId }
       });
+
+      const row = db.raw
+        .prepare(`${folderSelectSql} WHERE f.id = ?`)
+        .get(folderId) as unknown as FolderRow;
+      return toFolderRecord(row);
     });
   } catch (err) {
     if (isUniqueError(err)) {
@@ -218,8 +228,6 @@ export function updateFolder(
     }
     throw err;
   }
-
-  return listFolders(db).find((item) => item.id === folderId)!;
 }
 
 export function deleteFolder(
@@ -276,23 +284,16 @@ export function deleteFolder(
   return { deleted: true, id: folderId, deletedIds };
 }
 
-export function listTags(db: AppDatabase, dimension?: TagDimension): TagRecord[] {
-  const whereSql = dimension ? "WHERE t.dimension = ?" : "";
-  const params = dimension ? [dimension] : [];
-  const rows = db.raw
-    .prepare(
-      `SELECT t.id, t.dimension, t.parent_id, t.name, t.is_system, t.created_at, t.updated_at,
-              (SELECT COUNT(*)
-               FROM asset_tags at
-               JOIN assets a ON a.id = at.asset_id
-               WHERE at.tag_id = t.id AND a.deleted_at IS NULL) AS asset_count
-       FROM tags t
-       ${whereSql}
-       ORDER BY t.dimension ASC, t.is_system DESC, t.name ASC, t.id ASC`
-    )
-    .all(...params) as unknown as TagRow[];
+const tagSelectSql = `
+  SELECT t.id, t.dimension, t.parent_id, t.name, t.is_system, t.created_at, t.updated_at,
+         (SELECT COUNT(*)
+          FROM asset_tags at
+          JOIN assets a ON a.id = at.asset_id
+          WHERE at.tag_id = t.id AND a.deleted_at IS NULL) AS asset_count
+  FROM tags t`;
 
-  return rows.map((row) => ({
+function toTagRecord(row: TagRow): TagRecord {
+  return {
     id: row.id,
     dimension: row.dimension,
     parentId: row.parent_id,
@@ -301,7 +302,19 @@ export function listTags(db: AppDatabase, dimension?: TagDimension): TagRecord[]
     assetCount: Number(row.asset_count ?? 0),
     createdAt: row.created_at,
     updatedAt: row.updated_at
-  }));
+  };
+}
+
+export function listTags(db: AppDatabase, dimension?: TagDimension): TagRecord[] {
+  const whereSql = dimension ? "WHERE t.dimension = ?" : "";
+  const params = dimension ? [dimension] : [];
+  const rows = db.raw
+    .prepare(`${tagSelectSql}
+       ${whereSql}
+       ORDER BY t.dimension ASC, t.is_system DESC, t.name ASC, t.id ASC`)
+    .all(...params) as unknown as TagRow[];
+
+  return rows.map(toTagRecord);
 }
 
 export function createTag(
@@ -385,7 +398,7 @@ export function updateTag(
 ): TagRecord {
   const now = new Date().toISOString();
   try {
-    db.transaction(() => {
+    return db.transaction(() => {
       const existing = db.raw
         .prepare("SELECT id, dimension, parent_id, name FROM tags WHERE id = ?")
         .get(tagId) as
@@ -446,6 +459,11 @@ export function updateTag(
         objectId: tagId,
         details: { name: input.name !== undefined ? nextName : undefined, parentId: nextParentId }
       });
+
+      const row = db.raw
+        .prepare(`${tagSelectSql} WHERE t.id = ?`)
+        .get(tagId) as unknown as TagRow;
+      return toTagRecord(row);
     });
   } catch (err) {
     if (isUniqueError(err)) {
@@ -453,8 +471,6 @@ export function updateTag(
     }
     throw err;
   }
-
-  return listTags(db).find((item) => item.id === tagId)!;
 }
 
 export function deleteTag(

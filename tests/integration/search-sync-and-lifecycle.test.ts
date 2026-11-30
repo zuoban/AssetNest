@@ -917,6 +917,79 @@ describe("Listing search index synchronization & app lifecycle", () => {
     expect(hits("DestinationPath")).toEqual(["outside"]);
   });
 
+  it("reads the edited folder and tag by primary key with only active assets counted", async () => {
+    const { runtime: { app, db } } = await bootApp();
+    const { id: actorId } = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
+    const otherFolder = createFolder(db, actorId, { name: "Other folder" });
+    const folder = createFolder(db, actorId, { name: "Target folder", position: 5 });
+    const childFolder = createFolder(db, actorId, { name: "Child folder", parentId: folder.id });
+    const otherTag = createTag(db, actorId, { dimension: "scene", name: "Other tag" });
+    const tag = createTag(db, actorId, { dimension: "scene", name: "Target tag" });
+    const insertAsset = db.raw.prepare(`INSERT INTO assets
+      (id, folder_id, name, original_filename, asset_type, deleted_at, created_at, updated_at)
+      VALUES (?, ?, 'Taxonomy scope', 'scope.png', 'image', ?, 'fixture', 'fixture')`);
+    insertAsset.run("active-target", folder.id, null);
+    insertAsset.run("second-active-target", folder.id, null);
+    insertAsset.run("trashed-target", folder.id, "fixture");
+    insertAsset.run("active-child", childFolder.id, null);
+    insertAsset.run("active-other", otherFolder.id, null);
+    const link = db.raw.prepare("INSERT INTO asset_tags (asset_id, tag_id, created_at) VALUES (?, ?, 'fixture')");
+    link.run("active-target", tag.id);
+    link.run("trashed-target", tag.id);
+    link.run("second-active-target", otherTag.id);
+    link.run("active-other", otherTag.id);
+
+    const prepare = db.raw.prepare.bind(db.raw);
+    for (const { table, alias, original, assetCount } of [
+      { table: "folders", alias: "f", original: folder, assetCount: 2 },
+      { table: "tags", alias: "t", original: tag, assetCount: 1 }
+    ]) {
+      const oldUpdatedAt = "2000-01-01T00:00:00.000Z";
+      prepare(`UPDATE ${table} SET updated_at = ? WHERE id = ?`).run(oldUpdatedAt, original.id);
+      const reads: Array<{ sql: string; get: MockInstance<StatementSync["get"]> }> = [];
+      const exec = vi.spyOn(db.raw, "exec");
+      const prepareSpy = vi.spyOn(db.raw, "prepare").mockImplementation((sql) => {
+        const stmt = prepare(sql);
+        if (/\bAS\s+asset_count\b/i.test(sql)) {
+          reads.push({ sql, get: vi.spyOn(stmt, "get") });
+        }
+        return stmt;
+      });
+      try {
+        const name = `Edited ${original.name}`;
+        const response = await app.inject({
+          method: "PATCH",
+          url: `/api/v1/${table}/${original.id}`,
+          headers: { "x-assetnest-request": "1" },
+          payload: { name }
+        });
+        expect(response.statusCode).toBe(200);
+        const saved = prepare(`SELECT updated_at FROM ${table} WHERE id = ?`).get(original.id);
+        expect(saved?.updated_at).toEqual(expect.any(String));
+        expect(saved?.updated_at).not.toBe(oldUpdatedAt);
+        expect(response.json()).toEqual({ ...original, name, assetCount, updatedAt: saved?.updated_at });
+
+        expect(reads).toHaveLength(1);
+        const { sql, get } = reads[0]!;
+        expect(get.mock.calls).toEqual([[original.id]]);
+        expect(exec.mock.calls).toEqual([["BEGIN IMMEDIATE;"], ["COMMIT;"]]);
+        const [begin, commit] = exec.mock.invocationCallOrder;
+        const [readOrder] = get.mock.invocationCallOrder;
+        expect(readOrder).toBeGreaterThan(begin!);
+        expect(readOrder).toBeLessThan(commit!);
+
+        const plan = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(original.id);
+        expect(plan.map((step) => step.detail)).toContain(
+          `SEARCH ${alias} USING INDEX sqlite_autoindex_${table}_1 (id=?)`
+        );
+      } finally {
+        prepareSpy.mockRestore();
+        exec.mockRestore();
+        for (const { get } of reads) get.mockRestore();
+      }
+    }
+  });
+
   it("skips FTS rebuilds for non-indexed store, folder, and tag updates and rejects blank trimmed inputs", async () => {
     const { runtime } = await bootApp();
     const actor = runtime.db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
