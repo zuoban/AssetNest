@@ -494,11 +494,13 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     expect(storeRes.statusCode).toBe(201);
     const store = storeRes.json();
 
+    const shippingAttributes = { weightG: 215.5, packageLengthCm: 18.25, packageWidthCm: 10, packageHeightCm: 4.5 };
     const prodRes = await runtime.app.inject({
       method: "POST",
       url: "/api/v1/products",
       headers: authHeaders,
       payload: {
+        ...shippingAttributes,
         spu: "SPU-M4-001",
         nameZh: "无线降噪耳机",
         category: "Audio",
@@ -802,6 +804,7 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     ]));
     const formalRelease = formalReleaseRes.json<ReleaseDetail & { snapshot: ReleaseSnapshotData }>();
     expect(formalRelease.isDraftPackage).toBe(false);
+    expect(formalRelease.snapshot.listing.shippingAttributes).toEqual(shippingAttributes);
     expect(formalRelease.snapshot.skus.map(({ listingSkuId }) => listingSkuId)).toEqual(
       listingSkus.map(({ id }) => id)
     );
@@ -827,7 +830,8 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       skuImageCount: 3,
       videoCount: 0,
       pdpVersionCount: 2,
-      pdpTitle: thaiTitle
+      pdpTitle: thaiTitle,
+      shippingAttributes
     });
 
     const publishedPdp = await getPdp();
@@ -835,6 +839,18 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       { id: formalRelease.pdpVersionId, versionNo: 2 },
       { id: draftRelease.pdpVersionId, versionNo: 1 }
     ]);
+
+    const updateProductRes = await runtime.app.inject({
+      method: "PATCH", url: `/api/v1/products/${product.id}`, headers: authHeaders,
+      payload: { weightG: 230, packageHeightCm: null }
+    });
+    expect(updateProductRes.statusCode).toBe(200);
+    const updatedListing = await runtime.app.inject({
+      method: "GET", url: `/api/v1/listings/${listing.id}`, headers: authHeaders
+    });
+    expect(updatedListing.json<ListingDetail>().shippingAttributes).toEqual({
+      ...shippingAttributes, weightG: 230, packageHeightCm: null
+    });
 
     const formalExportRes = await runtime.app.inject({
       method: "POST",
@@ -886,6 +902,7 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     expect(manifestRaw).not.toContain("X-Amz-Signature");
     const manifest = JSON.parse(manifestRaw);
     expect(manifest.isDraftPackage).toBe(false);
+    expect(manifest.product).toMatchObject(shippingAttributes);
     expect(manifest.assets).toHaveLength(13);
 
     const originalHashes = new Map<string, string>();
@@ -901,11 +918,13 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
     const legacyReleaseId = crypto.randomUUID();
     const legacySnapshot = {
       ...formalRelease.snapshot,
+      listing: { ...formalRelease.snapshot.listing },
       template: {
         ...formalRelease.snapshot.template,
         rules: { ...formalRelease.snapshot.template.rules, review: { requireApprovedForFormal: true } }
       }
     };
+    delete legacySnapshot.listing.shippingAttributes;
     runtime.db.transaction(() => {
       runtime.db.raw.prepare(`
         INSERT INTO releases (
@@ -980,6 +999,8 @@ describe("M4 API integration (Templates, Preflight, Immutable Releases, ZIP Expo
       headers: authHeaders
     });
     const reEntries = await readZipEntries(reZipRes.rawPayload);
+    const legacyManifest = JSON.parse(reEntries.get("manifest.json")!.toString("utf8"));
+    expect(legacyManifest.product).not.toHaveProperty("weightG");
     expect(reEntries.get("05_PDP/Title.txt")!.toString("utf8")).toContain(thaiTitle);
     expect(reEntries.get("05_PDP/Title.txt")!.toString("utf8")).not.toContain("MUTATED TITLE");
     for (const [expPath, expectedHash] of originalHashes.entries()) {

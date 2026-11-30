@@ -20,6 +20,10 @@ interface ListingMetadataRow {
   product_spu: string;
   product_name_zh: string;
   product_name_en: string;
+  weight_g: number | null;
+  package_length_cm: number | null;
+  package_width_cm: number | null;
+  package_height_cm: number | null;
   store_id: string;
   store_name: string;
   platform: string;
@@ -72,6 +76,12 @@ function mapListingMetadata(row: ListingMetadataRow) {
     productSpu: row.product_spu,
     productNameZh: row.product_name_zh,
     productNameEn: row.product_name_en,
+    shippingAttributes: {
+      weightG: row.weight_g,
+      packageLengthCm: row.package_length_cm,
+      packageWidthCm: row.package_width_cm,
+      packageHeightCm: row.package_height_cm
+    },
     storeId: row.store_id,
     storeName: row.store_name,
     platform: row.platform,
@@ -103,6 +113,7 @@ function mapListingSummary(row: ListingSummaryRow): ListingSummary {
 
 const LISTING_METADATA_COLUMNS = `
     l.id, l.product_id, p.spu AS product_spu, p.name_zh AS product_name_zh, p.name_en AS product_name_en,
+    p.weight_g, p.package_length_cm, p.package_width_cm, p.package_height_cm,
     l.store_id, s.name AS store_name, s.platform, s.market,
     l.display_name, l.language, l.external_id, l.external_url, l.notes`;
 

@@ -8,6 +8,7 @@ import type {
   ListingValidationResult,
   PaginatedResponse,
   PdpContent,
+  ProductShippingAttributes,
   ReleaseAssetRecord,
   ReleaseDetail,
   ReleaseSummary
@@ -73,6 +74,7 @@ export interface ReleaseSnapshotData {
     productSpu: string;
     productNameZh: string;
     productNameEn: string;
+    shippingAttributes?: ProductShippingAttributes;
     storeId: string;
     storeName: string;
     platform: string;

@@ -54,8 +54,17 @@ const productCostFields = {
   seaFreightRate: z.number().finite().nonnegative().nullish()
 };
 
+const positiveMeasurement = z.number().finite().positive().nullish();
+const productShippingFields = {
+  weightG: positiveMeasurement,
+  packageLengthCm: positiveMeasurement,
+  packageWidthCm: positiveMeasurement,
+  packageHeightCm: positiveMeasurement
+};
+
 const createProductSchema = z.object({
   ...productCostFields,
+  ...productShippingFields,
   spu: z.string().trim().min(1, "SPU 不能为空").max(80),
   nameZh: z.string().trim().min(1, "商品中文名不能为空").max(200),
   nameEn: z.string().trim().max(200).optional(),
@@ -71,6 +80,7 @@ const createProductSchema = z.object({
 
 const updateProductSchema = z.object({
   ...productCostFields,
+  ...productShippingFields,
   spu: z.string().trim().min(1).max(80).optional(),
   nameZh: z.string().trim().min(1).max(200).optional(),
   nameEn: z.string().trim().max(200).optional(),

@@ -370,7 +370,8 @@ export async function executeReleaseExportJob(
         id: snapshot.listing.productId,
         spu: snapshot.listing.productSpu,
         nameZh: snapshot.listing.productNameZh,
-        nameEn: snapshot.listing.productNameEn
+        nameEn: snapshot.listing.productNameEn,
+        ...snapshot.listing.shippingAttributes
       },
       store: {
         id: snapshot.listing.storeId,

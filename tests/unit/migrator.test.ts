@@ -93,7 +93,39 @@ describe("SQLite database & migrator", () => {
     }
   });
 
-  it("backfills active listing search once when upgrading from v8 to v9", () => {
+  it("adds optional shipping attributes to a v9 database with existing product data", () => {
+    const dir = makeTempDir();
+    const previousMigrationsDir = path.join(dir, "previous-migrations");
+    fs.mkdirSync(previousMigrationsDir);
+    const migrationsDir = getDefaultMigrationsDir();
+    for (const file of fs.readdirSync(migrationsDir).filter((name) => /^000[1-9]_.*\.sql$/.test(name))) {
+      fs.copyFileSync(path.join(migrationsDir, file), path.join(previousMigrationsDir, file));
+    }
+    const db = openDatabase({ dbPath: path.join(dir, "assetnest.db") });
+
+    try {
+      runMigrations(db, previousMigrationsDir);
+      db.raw.exec(
+        `INSERT INTO products (id, spu, name_zh, carton_length_cm, created_at, updated_at)
+         VALUES ('old', 'OLD-SHIPPING', '旧商品', 46.25, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+      );
+
+      expect(runMigrations(db).map(({ version }) => version)).toEqual([10]);
+      expect(getProductDetail(db, "old")).toMatchObject({
+        spu: "OLD-SHIPPING", cartonLengthCm: 46.25,
+        weightG: null, packageLengthCm: null, packageWidthCm: null, packageHeightCm: null
+      });
+      const update = db.raw.prepare("UPDATE products SET weight_g = ? WHERE id = 'old'");
+      for (const value of [0, -1, Infinity]) {
+        expect(() => update.run(value)).toThrow(/CHECK constraint/);
+      }
+      expect(runMigrations(db)).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("backfills active listing search once when upgrading from v8", () => {
     const dir = makeTempDir();
     const previousMigrationsDir = path.join(dir, "previous-migrations");
     fs.mkdirSync(previousMigrationsDir);
@@ -146,8 +178,8 @@ describe("SQLite database & migrator", () => {
       expect(listingFts.all()).toEqual(listingDocs.all());
       expect(matchListing.all("OLDSPU")).toEqual([{ entity_id: "stale" }]);
 
-      expect(runMigrations(db).map(({ version }) => version)).toEqual([9]);
-      expect(getCurrentSchemaVersion(db)).toBe(9);
+      expect(runMigrations(db).map(({ version }) => version)).toEqual([9, 10]);
+      expect(getCurrentSchemaVersion(db)).toBe(10);
       expect(history.all()).toEqual(previousHistory);
       const expectedListings = [
         { entity_id: "missing", search_text: "Missing listing en CURRENTSPU 新商品 CurrentStore shopee PH" },
@@ -165,7 +197,50 @@ describe("SQLite database & migrator", () => {
       const beforeRetry = totalChanges.get();
       expect(runMigrations(db)).toEqual([]);
       expect(totalChanges.get()).toEqual(beforeRetry);
-      expect(() => runMigrations(db, previousMigrationsDir)).toThrow(/v9.*v8.*禁止降级启动/);
+      expect(() => runMigrations(db, previousMigrationsDir)).toThrow(/v10.*v8.*禁止降级启动/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("accepts the applied legacy v9 only with the canonical migration file", () => {
+    const dir = makeTempDir();
+    const migrationsDir = path.join(dir, "migrations");
+    fs.cpSync(getDefaultMigrationsDir(), migrationsDir, {
+      recursive: true,
+      filter: (source) => !/^(0009|0010)_.*\.sql$/.test(path.basename(source))
+    });
+    const db = openDatabase({ dbPath: path.join(dir, "assetnest.db") });
+    const v9Name = "0009_backfill_listing_search.sql";
+    const legacyChecksum = "2fa6da19c948b1bf4daab5b12971c99db3f40a868b60c24bfce07a6cf3c3be76";
+
+    try {
+      runMigrations(db, migrationsDir);
+      expect(getCurrentSchemaVersion(db)).toBe(8);
+      db.raw.prepare(
+        "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (9, ?, ?, ?)"
+      ).run(v9Name, legacyChecksum, "2026-01-01T00:00:00.000Z");
+      const readV9 = db.raw.prepare("SELECT * FROM schema_migrations WHERE version = 9");
+      const legacyV9 = readV9.get();
+
+      const canonicalSql = fs.readFileSync(path.join(getDefaultMigrationsDir(), v9Name), "utf8");
+      const v10Name = "0010_product_shipping_attributes.sql";
+      fs.copyFileSync(path.join(getDefaultMigrationsDir(), v10Name), path.join(migrationsDir, v10Name));
+
+      for (const modifiedSql of [
+        `${canonicalSql}\n-- Modified migration\n`,
+        "-- The migrator rebuilds search documents for non-deleted listings in this migration's transaction.\n"
+      ]) {
+        fs.writeFileSync(path.join(migrationsDir, v9Name), modifiedSql);
+        expect(() => runMigrations(db, migrationsDir)).toThrow(/迁移脚本校验和不匹配: v9/);
+        expect(getCurrentSchemaVersion(db)).toBe(9);
+        expect(readV9.get()).toEqual(legacyV9);
+      }
+
+      expect(runMigrations(db).map(({ version }) => version)).toEqual([10]);
+      expect(getCurrentSchemaVersion(db)).toBe(10);
+      expect(readV9.get()).toEqual(legacyV9);
+      expect(runMigrations(db)).toEqual([]);
     } finally {
       db.close();
     }

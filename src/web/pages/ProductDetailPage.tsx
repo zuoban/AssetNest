@@ -38,7 +38,9 @@ import { AssetLightbox } from "../components/AssetLightbox";
 import { BatchAssetUpload, type PreparedUploadOptions } from "../components/BatchAssetUpload";
 import { ConfirmDialog, type ConfirmDialogState } from "../components/ConfirmDialog";
 import { ProductCostFields } from "../components/ProductCostFields";
+import { ProductShippingFields } from "../components/ProductShippingFields";
 import { parseProductCostDraft, toProductCostDraft } from "../utils/productCosts";
+import { parseProductShippingDraft, toProductShippingDraft } from "../utils/productShipping";
 import { recordRecentVisit } from "../utils/commandPalette";
 import {
   formatAspectRatio,
@@ -77,6 +79,10 @@ function normalizeOverview(draft: OverviewDraft) {
     cartonLengthCm: draft.cartonLengthCm,
     cartonWidthCm: draft.cartonWidthCm,
     cartonHeightCm: draft.cartonHeightCm,
+    weightG: draft.weightG ?? null,
+    packageLengthCm: draft.packageLengthCm ?? null,
+    packageWidthCm: draft.packageWidthCm ?? null,
+    packageHeightCm: draft.packageHeightCm ?? null,
     appearanceConstraints: Object.fromEntries(
       Object.entries(draft.appearanceConstraints ?? {})
         .filter(([, value]) => value !== "")
@@ -209,6 +215,7 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
   const [status, setStatus] = useState<ProductStatus>("active");
   const [notes, setNotes] = useState("");
   const [costDraft, setCostDraft] = useState(() => toProductCostDraft());
+  const [shippingDraft, setShippingDraft] = useState(() => toProductShippingDraft());
   const [specs, setSpecs] = useState<SpecRow[]>([]);
   const [constraints, setConstraints] = useState<AppearanceConstraints>({});
   const [saving, setSaving] = useState(false);
@@ -298,6 +305,7 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
     setStatus(detail.status);
     setNotes(detail.notes);
     setCostDraft(toProductCostDraft(detail));
+    setShippingDraft(toProductShippingDraft(detail));
     setSpecs(
       detail.specs.length > 0
         ? detail.specs.map((s) => ({ specKey: s.specKey, specValue: s.specValue, unit: s.unit }))
@@ -544,10 +552,11 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
     const baseline = overviewBaseline.current;
     if (!id || !product || !baseline || saving) return;
     const { values: costs, errors: costErrors } = parseProductCostDraft(costDraft);
-    if (Object.keys(costErrors).length > 0) return;
+    const { values: shipping, errors: shippingErrors } = parseProductShippingDraft(shippingDraft);
+    if (Object.keys(costErrors).length > 0 || Object.keys(shippingErrors).length > 0) return;
 
     const submitted = normalizeOverview({
-      ...costs, spu, nameZh, nameEn, category, brandModel, supplierName, supplierUrl,
+      ...costs, ...shipping, spu, nameZh, nameEn, category, brandModel, supplierName, supplierUrl,
       status, notes, appearanceConstraints: constraints, specs
     });
     const submittedVersion = overviewEditVersion.current;
@@ -1095,6 +1104,11 @@ function ProductDetailContent({ id }: { id: string | undefined }) {
                 />
               </div>
             </div>
+          </section>
+
+          <section className="rounded-xl border border-gray-200 bg-white p-5" aria-labelledby="product-shipping-heading">
+            <h2 id="product-shipping-heading" className="mb-3.5 text-sm font-semibold text-gray-900">上架属性（选填）</h2>
+            <ProductShippingFields draft={shippingDraft} onChange={setShippingDraft} />
           </section>
 
           <section className="rounded-xl border border-gray-200 bg-white p-5" aria-labelledby="product-cost-heading">

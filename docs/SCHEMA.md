@@ -13,6 +13,7 @@
    - `0003_m2_storage_ops.sql`：存储清理队列、迁移明细表、备份记录表
    - `0004_m3_ecommerce_workflow.sql`：字典配置（平台/市场/语言）、店铺、Listing、Listing SKU、母图锁定、外观约束、Asset Sets/Items、PDP 草稿与不可变版本
    - `0005_m4_templates_releases.sql`：导出模板、不可变 Release、Release 资产引用与防篡改触发器、导出记录
+   - `0010_product_shipping_attributes.sql`：为商品添加可空的重量（g）和包裹长、宽、高（cm）
 3. 每个迁移在单个 `BEGIN IMMEDIATE` 事务内执行；校验已应用迁移的 SHA-256 checksum，如数据库版本高于当前程序支持版本则拒绝启动（防止降级破坏）。
 
 ## 2. 完整表结构 DDL 规划

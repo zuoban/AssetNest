@@ -239,7 +239,14 @@ export interface ProductCostInputs {
   seaFreightRate: number | null;
 }
 
-export interface ProductDetail extends ProductSummary, ProductCostInputs {
+export interface ProductShippingAttributes {
+  weightG: number | null;
+  packageLengthCm: number | null;
+  packageWidthCm: number | null;
+  packageHeightCm: number | null;
+}
+
+export interface ProductDetail extends ProductSummary, ProductCostInputs, ProductShippingAttributes {
   appearanceConstraints: AppearanceConstraints;
   specs: ProductSpec[];
   skus: SkuRecord[];
@@ -570,6 +577,7 @@ export interface ListingSummary {
   productSpu: string;
   productNameZh: string;
   productNameEn: string;
+  shippingAttributes?: ProductShippingAttributes;
   storeId: string;
   storeName: string;
   platform: string;

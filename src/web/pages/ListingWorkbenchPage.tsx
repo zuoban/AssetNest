@@ -54,6 +54,7 @@ import type {
   StoreRecord
 } from "../../shared/types";
 import { api, ApiClientError, isAbortError } from "../api/client";
+import { productShippingFields, productShippingKeys } from "../utils/productShipping";
 import { LatestRequestController } from "../utils/asyncControl";
 import { ConfirmDialog, type ConfirmDialogState } from "../components/ConfirmDialog";
 import { useFileDrop } from "../components/FileDropButton";
@@ -1170,6 +1171,24 @@ function ListingWorkbench({ id }: { id?: string }) {
           )}
         </div>
       )}
+
+      <section className="rounded-xl border border-gray-200 bg-white p-4" aria-labelledby="listing-shipping-heading">
+        <h2 id="listing-shipping-heading" className="mb-2 text-sm font-semibold text-gray-900">商品上架属性</h2>
+        <dl className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+          {productShippingKeys.map((key) => {
+            const { label, unit } = productShippingFields[key];
+            const value = listing.shippingAttributes?.[key];
+            return (
+              <div key={key}>
+                <dt className="text-gray-600">{label}</dt>
+                <dd className="font-mono-tabular mt-1 font-medium text-gray-900">
+                  {value == null ? "未填写" : `${value} ${unit}`}
+                </dd>
+              </div>
+            );
+          })}
+        </dl>
+      </section>
 
       <form
         onSubmit={(e) => void handleSaveMeta(e)}

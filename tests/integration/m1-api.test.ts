@@ -336,6 +336,42 @@ describe("M1 API integration (Products, SKUs, Assets, Deduplication, Search, Sec
     expect(loadedAgain.statusCode).toBe(200);
     expect(loadedAgain.json()).toMatchObject({ ...productFields, ...clearedCosts });
   });
+  it("persists product shipping attributes and allows clearing a single measurement", async () => {
+    const { runtime, config, cookie } = await bootAuthedApp();
+    const headers = { cookie, "x-assetnest-request": "1" };
+    const productsUrl = "/api/v1/products";
+    const productFields = { spu: "SPU-SHIPPING", nameZh: "上架属性测试", cartonLengthCm: 60 };
+    const shipping = { weightG: 215.5, packageLengthCm: 18.25, packageWidthCm: 10, packageHeightCm: 4.5 };
+    const created = await runtime.app.inject({
+      method: "POST", url: productsUrl, headers, payload: { ...productFields, ...shipping }
+    });
+    expect(created.statusCode).toBe(201);
+    expect(created.json()).toMatchObject({ ...productFields, ...shipping });
+    const url = `${productsUrl}/${created.json().id}`;
+
+    const edited = { weightG: 217.25, packageHeightCm: null };
+    const updated = await runtime.app.inject({ method: "PATCH", url, headers, payload: edited });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json()).toMatchObject({ ...productFields, ...shipping, ...edited });
+
+    for (const payload of [{ weightG: 0 }, { packageWidthCm: -1 }, { packageLengthCm: "12" }]) {
+      const rejected = await runtime.app.inject({ method: "PATCH", url, headers, payload });
+      expect(rejected.statusCode).toBe(400);
+    }
+    const rejectedCreate = await runtime.app.inject({
+      method: "POST", url: productsUrl, headers: { ...headers, "content-type": "application/json" },
+      payload: '{"spu":"SPU-BAD-WEIGHT","nameZh":"测试","weightG":1e400}'
+    });
+    expect(rejectedCreate.statusCode).toBe(400);
+
+    await runtime.close();
+    const reopened = await createApp({ config, logger: false, startWorker: false });
+    runtimes.push(reopened);
+    const detail = await reopened.app.inject({ method: "GET", url, headers });
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json()).toMatchObject({ ...productFields, ...shipping, ...edited });
+  });
+
   it("enforces Product/SKU uniqueness and supports content-addressed deduplication with independent asset lifecycles", async () => {
     const { runtime, cookie } = await bootAuthedApp();
     const authHeaders = { cookie, "x-assetnest-request": "1" };

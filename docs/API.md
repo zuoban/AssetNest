@@ -44,9 +44,9 @@
 | Method & Path | 说明 |
 |---|---|
 | `GET /api/v1/products` | 分页搜索商品（支持 `q`、`status`、`category`） |
-| `POST /api/v1/products` | 创建商品（含自定义规格 `specs` 与可选采购及海运成本字段） |
-| `GET /api/v1/products/:id` | 商品详情（含规格、SKU 列表、统计、关联素材概览及采购和海运成本字段） |
-| `PATCH /api/v1/products/:id` | 更新商品字段、规格、外观约束、归档状态及采购和海运成本字段 |
+| `POST /api/v1/products` | 创建商品（含自定义规格 `specs`、可选成本和上架属性字段） |
+| `GET /api/v1/products/:id` | 商品详情（含规格、SKU 列表、统计、关联素材概览及成本和上架属性字段） |
+| `PATCH /api/v1/products/:id` | 更新商品字段、规格、外观约束、归档状态及成本和上架属性字段 |
 | `DELETE /api/v1/products/:id` | 软删除商品（返回历史引用影响提示） |
 | `POST /api/v1/products/:id/skus` | 创建 SKU（校验全空间 code 唯一及同商品规格组合唯一） |
 | `PATCH /api/v1/products/:id/skus/:skuId` | 更新 SKU |
@@ -65,6 +65,8 @@
 | `POST /api/v1/trash/restore` | 恢复软删除对象及其关系 |
 
 商品成本字段包括 `purchasePrice`（元/件）、`cartonLengthCm`、`cartonWidthCm`、`cartonHeightCm`（外箱尺寸，厘米）、`unitsPerCarton`（每箱件数）和 `seaFreightRate`（元/立方米）。创建时可以省略，更新时传 `null` 可清空相应字段。
+
+商品上架属性包括 `weightG`（克）、`packageLengthCm`、`packageWidthCm`、`packageHeightCm`（包裹长、宽、高，厘米）。四个字段分别选填，接受有限正数。创建时省略返回 `null`，更新时省略保留原值，传 `null` 清空该字段。
 
 ### M2：存储运维、迁移、任务控制、GC 与备份
 
@@ -97,6 +99,8 @@
 | `GET /api/v1/listings/:id/asset-sets` / `PUT /api/v1/listings/:id/asset-sets/:kind` | 维护轮播/详情/SKU/视频有序集合（支持拖拽排序、升级版本、SKU 精确绑定） |
 | `GET /api/v1/listings/:id/pdp` / `PUT /api/v1/listings/:id/pdp/draft` | 读写 PDP 草稿（UTF-8 EN/TH/ZH，支持导入商品公共规格） |
 | `POST /api/v1/listings/:id/pdp/versions` / `POST /api/v1/listings/:id/pdp/restore/:versionId` | 冻结不可变 PDP 版本 / 从历史版本恢复为新草稿 |
+
+Listing 返回关联商品当前的 `shippingAttributes`。创建 Release 时将其冻结到快照的 `listing.shippingAttributes`，ZIP 的 `manifest.json` 在 `product` 中提供冻结后的四个字段。
 
 ### M4：导出模板、预检、不可变 Release、ZIP 导出与完整恢复
 

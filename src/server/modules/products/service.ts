@@ -4,6 +4,7 @@ import type {
   PaginatedResponse,
   ProductCostInputs,
   ProductDetail,
+  ProductShippingAttributes,
   ProductSpec,
   ProductStatus,
   ProductSummary,
@@ -28,7 +29,7 @@ export interface ProductListQuery {
   pageSize: number;
 }
 
-export interface CreateProductInput extends Partial<ProductCostInputs> {
+export interface CreateProductInput extends Partial<ProductCostInputs & ProductShippingAttributes> {
   spu: string;
   nameZh: string;
   nameEn?: string;
@@ -42,7 +43,7 @@ export interface CreateProductInput extends Partial<ProductCostInputs> {
   specs?: Array<{ specKey: string; specValue: string; unit?: string; position?: number }>;
 }
 
-export interface UpdateProductInput extends Partial<ProductCostInputs> {
+export interface UpdateProductInput extends Partial<ProductCostInputs & ProductShippingAttributes> {
   spu?: string;
   nameZh?: string;
   nameEn?: string;
@@ -75,16 +76,20 @@ export interface UpdateSkuInput {
   status?: SkuStatus;
 }
 
-const productCostColumns = {
+const productNumericColumns = {
   purchasePrice: "purchase_price",
   cartonLengthCm: "carton_length_cm",
   cartonWidthCm: "carton_width_cm",
   cartonHeightCm: "carton_height_cm",
   unitsPerCarton: "units_per_carton",
-  seaFreightRate: "sea_freight_rate"
-} as const satisfies Record<keyof ProductCostInputs, string>;
+  seaFreightRate: "sea_freight_rate",
+  weightG: "weight_g",
+  packageLengthCm: "package_length_cm",
+  packageWidthCm: "package_width_cm",
+  packageHeightCm: "package_height_cm"
+} as const satisfies Record<keyof (ProductCostInputs & ProductShippingAttributes), string>;
 
-const productCostKeys = Object.keys(productCostColumns) as Array<keyof ProductCostInputs>;
+const productNumericKeys = Object.keys(productNumericColumns) as Array<keyof typeof productNumericColumns>;
 
 interface ProductRow {
   id: string;
@@ -321,14 +326,14 @@ export function getProductDetail(db: AppDatabase, productId: string): ProductDet
          p.id, p.spu, p.name_zh, p.name_en, p.category, p.brand_model,
          p.supplier_name, p.supplier_url, p.cover_version_id,
          (SELECT av.asset_id FROM asset_versions av WHERE av.id = p.cover_version_id) AS cover_asset_id,
-         ${productCostKeys.map((key) => `p.${productCostColumns[key]} AS ${key}`).join(", ")},
+         ${productNumericKeys.map((key) => `p.${productNumericColumns[key]} AS ${key}`).join(", ")},
          p.status, p.notes, p.appearance_constraints_json, p.created_at, p.updated_at,
          (SELECT COUNT(*) FROM skus s WHERE s.product_id = p.id) AS sku_count,
          (SELECT COUNT(*) FROM product_assets pa JOIN assets a ON a.id = pa.asset_id WHERE pa.product_id = p.id AND a.deleted_at IS NULL) AS asset_count
        FROM products p
        WHERE p.id = ? AND p.deleted_at IS NULL`
     )
-    .get(productId) as unknown as (ProductRow & ProductCostInputs) | undefined;
+    .get(productId) as unknown as (ProductRow & ProductCostInputs & ProductShippingAttributes) | undefined;
 
   if (!row) {
     throw new AppError(404, "NOT_FOUND", "商品不存在或已进入回收站");
@@ -375,6 +380,10 @@ export function getProductDetail(db: AppDatabase, productId: string): ProductDet
     cartonHeightCm: row.cartonHeightCm,
     unitsPerCarton: row.unitsPerCarton,
     seaFreightRate: row.seaFreightRate,
+    weightG: row.weightG,
+    packageLengthCm: row.packageLengthCm,
+    packageWidthCm: row.packageWidthCm,
+    packageHeightCm: row.packageHeightCm,
     appearanceConstraints: safeJsonParse<AppearanceConstraints>(row.appearance_constraints_json, {}),
     specs,
     skus: skuRows.map(mapSkuRow)
@@ -406,8 +415,8 @@ export function createProduct(
              id, spu, name_zh, name_en, category, brand_model,
              supplier_name, supplier_url, status, notes,
              appearance_constraints_json, created_at, updated_at,
-             ${productCostKeys.map((key) => productCostColumns[key]).join(", ")}
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${productCostKeys.map(() => "?").join(", ")})`
+             ${productNumericKeys.map((key) => productNumericColumns[key]).join(", ")}
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${productNumericKeys.map(() => "?").join(", ")})`
         )
         .run(
           productId,
@@ -423,7 +432,7 @@ export function createProduct(
           JSON.stringify(input.appearanceConstraints ?? {}),
           now,
           now,
-          ...productCostKeys.map((key) => input[key] ?? null)
+          ...productNumericKeys.map((key) => input[key] ?? null)
         );
 
       if (input.specs && input.specs.length > 0) {
@@ -540,10 +549,10 @@ export function updateProduct(
       const sets: string[] = ["updated_at = ?"];
       const params: Array<string | number | null> = [now];
 
-      for (const key of productCostKeys) {
+      for (const key of productNumericKeys) {
         const value = input[key];
         if (value !== undefined) {
-          sets.push(`${productCostColumns[key]} = ?`);
+          sets.push(`${productNumericColumns[key]} = ?`);
           params.push(value);
         }
       }

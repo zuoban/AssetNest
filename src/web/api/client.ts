@@ -34,6 +34,7 @@ import type {
   PdpContent,
   PdpVersionRecord,
   ProductCostInputs,
+  ProductShippingAttributes,
   ProductDetail,
   ProductMasterImageRecord,
   ProductSpec,
@@ -338,7 +339,7 @@ export const api = {
     const query = qs.toString();
     return requestJson(`/api/v1/products${query ? `?${query}` : ""}`, withSignal(options));
   },
-  createProduct(payload: Partial<ProductCostInputs> & {
+  createProduct(payload: Partial<ProductCostInputs & ProductShippingAttributes> & {
     spu: string;
     nameZh: string;
     nameEn?: string;
@@ -361,7 +362,7 @@ export const api = {
   },
   updateProduct(
     id: string,
-    payload: Partial<ProductCostInputs> & {
+    payload: Partial<ProductCostInputs & ProductShippingAttributes> & {
       spu?: string;
       nameZh?: string;
       nameEn?: string;

@@ -14,7 +14,9 @@ import {
 import type { ProductStatus, ProductSummary } from "../../shared/types";
 import { api, ApiClientError } from "../api/client";
 import { ProductCostFields } from "../components/ProductCostFields";
+import { ProductShippingFields } from "../components/ProductShippingFields";
 import { parseProductCostDraft, toProductCostDraft } from "../utils/productCosts";
+import { parseProductShippingDraft, toProductShippingDraft } from "../utils/productShipping";
 import { formatDateTime, PRODUCT_STATUS_META } from "../utils/format";
 
 const PRODUCT_PAGE_SIZE = 24;
@@ -68,6 +70,7 @@ export function ProductsPage() {
   const [status, setStatus] = useState<ProductStatus>("active");
   const [notes, setNotes] = useState("");
   const [costDraft, setCostDraft] = useState(() => toProductCostDraft());
+  const [shippingDraft, setShippingDraft] = useState(() => toProductShippingDraft());
   const [specs, setSpecs] = useState<DraftSpecRow[]>([{ specKey: "", specValue: "", unit: "" }]);
 
   useLayoutEffect(() => {
@@ -120,6 +123,7 @@ export function ProductsPage() {
     setStatus("active");
     setNotes("");
     setCostDraft(toProductCostDraft());
+    setShippingDraft(toProductShippingDraft());
     setSpecs([{ specKey: "", specValue: "", unit: "" }]);
     setFormError(null);
   }, []);
@@ -152,9 +156,10 @@ export function ProductsPage() {
       return;
     }
     const { values: costs, errors: costErrors } = parseProductCostDraft(costDraft);
-    const [costError] = Object.values(costErrors);
-    if (costError) {
-      setFormError(costError);
+    const { values: shipping, errors: shippingErrors } = parseProductShippingDraft(shippingDraft);
+    const [numericError] = [...Object.values(shippingErrors), ...Object.values(costErrors)];
+    if (numericError) {
+      setFormError(numericError);
       return;
     }
     setCreating(true);
@@ -171,6 +176,7 @@ export function ProductsPage() {
 
       const created = await api.createProduct({
         ...costs,
+        ...shipping,
         spu: spu.trim(),
         nameZh: nameZh.trim(),
         nameEn: nameEn.trim(),
@@ -684,6 +690,11 @@ export function ProductsPage() {
                   className="w-full rounded-lg border border-gray-200 px-3 py-2 focus:border-blue-500 focus:outline-none"
                 />
               </div>
+
+              <fieldset className="rounded-lg border border-gray-200 px-3 pb-2.5 pt-2">
+                <legend className="px-1 font-medium text-gray-700">上架属性（选填）</legend>
+                <ProductShippingFields draft={shippingDraft} onChange={setShippingDraft} />
+              </fieldset>
 
               <details
                 className="rounded-lg border border-gray-200 px-3 py-2.5"

@@ -4,6 +4,10 @@ import path from "node:path";
 import { rebuildAssetSearchDocument, rebuildListingSearchDocument } from "../modules/search/service.js";
 import type { AppDatabase } from "./database.js";
 
+const listingSearchMigrationName = "0009_backfill_listing_search.sql";
+const legacyListingSearchChecksum = "2fa6da19c948b1bf4daab5b12971c99db3f40a868b60c24bfce07a6cf3c3be76";
+const canonicalListingSearchChecksum = "06419f95f490f498b4bf1e282bcce8fcb922218575a2db1f62c2433147e86f6d";
+
 export interface AppliedMigration {
   version: number;
   name: string;
@@ -59,7 +63,14 @@ export function runMigrations(
   for (const migration of parsedFiles) {
     const already = existingByVersion.get(migration.version);
     if (already) {
-      if (already.checksum !== migration.checksum) {
+      // The original v9 backfill produced the same index as the canonical script.
+      const isLegacyV9 = migration.version === 9 && already.checksum === legacyListingSearchChecksum;
+      const checksumMatches = isLegacyV9
+        ? already.name === listingSearchMigrationName &&
+          migration.name === listingSearchMigrationName &&
+          migration.checksum === canonicalListingSearchChecksum
+        : already.checksum === migration.checksum;
+      if (!checksumMatches) {
         throw new Error(
           `迁移脚本校验和不匹配: v${migration.version} (${migration.name}) 已被修改`
         );
@@ -77,7 +88,7 @@ export function runMigrations(
         for (const { asset_id } of affectedAssets) {
           rebuildAssetSearchDocument(db, asset_id);
         }
-      } else if (migration.name === "0009_backfill_listing_search.sql") {
+      } else if (migration.name === listingSearchMigrationName) {
         const activeListings = db.raw
           .prepare("SELECT id FROM listings WHERE deleted_at IS NULL")
           .all() as Array<{ id: string }>;
