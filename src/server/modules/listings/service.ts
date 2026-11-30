@@ -516,7 +516,7 @@ export function duplicateListing(
   const now = new Date().toISOString();
 
   db.transaction(() => {
-    const source = getListingDetail(db, sourceListingId);
+    const source = getListingForWrite(db, sourceListingId);
     const targetStoreId = input.storeId || source.storeId;
     const targetStore = db.raw
       .prepare("SELECT id, default_language FROM stores WHERE id = ?")

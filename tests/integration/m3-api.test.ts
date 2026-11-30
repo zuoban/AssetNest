@@ -7,6 +7,7 @@ import sharp from "sharp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
+import type { ListingAssetSetsResponse, ListingDetail, ListingSkuRecord } from "../../src/shared/types.js";
 
 const tempDirs: string[] = [];
 const runtimes: AppRuntime[] = [];
@@ -896,16 +897,66 @@ describe("M3 API integration (Master Images, Versions, Multi-Store Listings, Ass
     expect(copyPdpRes.json().draft.content.title).toBe("Portable 316 Stainless Vacuum Tumbler 500ml");
 
     // Duplicate PH Shopee as independent draft and verify edits don't affect original
-    const dupRes = await runtime.app.inject({
-      method: "POST",
-      url: `/api/v1/listings/${listingPhShopee.id}/duplicate`,
-      headers: authHeaders,
-      payload: { displayName: "PH Shopee Copy Draft" }
-    });
-    expect(dupRes.statusCode).toBe(201);
-    const dupListing = dupRes.json();
+    const prepare = vi.spyOn(runtime.db.raw, "prepare");
+    let dupRes;
+    try {
+      dupRes = await runtime.app.inject({
+        method: "POST",
+        url: `/api/v1/listings/${listingPhShopee.id}/duplicate`,
+        headers: authHeaders,
+        payload: { displayName: "PH Shopee Copy Draft" }
+      });
+      expect(dupRes.statusCode).toBe(201);
+      const queries = prepare.mock.calls.map(([sql]) => sql);
+      expect({
+        summary: queries.filter((sql) => sql.includes("AS pdp_content_json")).length,
+        skus: queries.filter((sql) => sql.includes("AS sku_attributes_json")).length
+      }).toEqual({ summary: 1, skus: 1 });
+    } finally {
+      prepare.mockRestore();
+    }
+    const dupListing = dupRes.json<ListingDetail>();
     expect(dupListing.status).toBe("draft");
     expect(dupListing.carouselCount).toBe(9);
+    const sourceSkus: ListingSkuRecord[] = phShopeeDetail.skus;
+    const sourceBindingIds = sourceSkus.map((sku) => sku.id);
+    const copiedBindingIds = new Map<string, string>();
+    expect(dupListing.skus).toHaveLength(sourceSkus.length);
+    for (const [index, sourceSku] of sourceSkus.entries()) {
+      const copiedSku = dupListing.skus[index]!;
+      expect(copiedSku.id).toMatch(/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i);
+      expect(sourceBindingIds).not.toContain(copiedSku.id);
+      expect(copiedSku).toEqual({ ...sourceSku, id: copiedSku.id, listingId: dupListing.id });
+      copiedBindingIds.set(sourceSku.id, copiedSku.id);
+    }
+    expect(new Set(copiedBindingIds.values()).size).toBe(sourceSkus.length);
+
+    const dupSetsRes = await runtime.app.inject({
+      method: "GET",
+      url: `/api/v1/listings/${dupListing.id}/asset-sets`,
+      headers: authHeaders
+    });
+    expect(dupSetsRes.statusCode).toBe(200);
+    const sourceSkuImages: ListingAssetSetsResponse["sets"]["sku"]["items"] = skuItems;
+    expect(dupSetsRes.json<ListingAssetSetsResponse>().sets.sku.items.map(({ assetVersionId, listingSkuId, position }) => ({
+      assetVersionId, listingSkuId, position
+    }))).toEqual(sourceSkuImages.map(({ assetVersionId, listingSkuId, position }) => ({
+      assetVersionId, listingSkuId: copiedBindingIds.get(listingSkuId!), position
+    })));
+
+    const dupPdpRes = await runtime.app.inject({
+      method: "GET",
+      url: `/api/v1/listings/${dupListing.id}/pdp`,
+      headers: authHeaders
+    });
+    expect(dupPdpRes.statusCode).toBe(200);
+    expect(dupPdpRes.json().draft).toMatchObject({
+      listingId: dupListing.id,
+      language: dupListing.language,
+      revision: 1,
+      basedOnVersionId: null,
+      content: enPdpSave.json().draft.content
+    });
 
     await runtime.app.inject({
       method: "PUT",
