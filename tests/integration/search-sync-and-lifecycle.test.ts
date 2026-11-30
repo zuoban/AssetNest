@@ -777,7 +777,7 @@ describe("Listing search index synchronization & app lifecycle", () => {
     expect(fts.all()).toEqual(beforeFailure.fts);
   });
 
-  it("restores shared asset indexes once for a product batch and rolls back on audit failure", async () => {
+  it("rebuilds product and shared asset indexes in a batch and rolls back on audit failure", async () => {
     const { runtime: { db } } = await bootApp();
     const { id: actorId } = db.raw.prepare("SELECT id FROM users LIMIT 1").get() as { id: string };
     const addProduct = (spu: string) => createProduct(db, actorId, { spu, nameZh: spu }).id;
@@ -799,8 +799,14 @@ describe("Listing search index synchronization & app lifecycle", () => {
     db.raw.exec("UPDATE assets SET deleted_at = 'fixture' WHERE id = 'trashed'");
     softDeleteProduct(db, actorId, first);
     softDeleteProduct(db, actorId, second);
-    db.raw.prepare("INSERT INTO search_fts (entity_type, entity_id, search_text) VALUES ('asset', ?, ?)")
-      .run("shared", "DuplicateSharedIndex");
+    const insertFts = db.raw.prepare("INSERT INTO search_fts (entity_type, entity_id, search_text) VALUES (?, ?, ?)");
+    insertFts.run("asset", "shared", "DuplicateSharedIndex");
+    for (const id of [first, second]) {
+      insertFts.run("product", id, "StaleProductIndex");
+      insertFts.run("product", id, "StaleProductIndex");
+    }
+    insertFts.run("asset", first, "SameIdOtherEntity");
+    insertFts.run("product", "missing", "MissingProductIndex");
 
     const products = db.raw.prepare("SELECT id, deleted_at, updated_at FROM products ORDER BY id");
     const docs = db.raw.prepare("SELECT * FROM search_documents ORDER BY entity_type, entity_id");
@@ -808,6 +814,7 @@ describe("Listing search index synchronization & app lifecycle", () => {
     const audit = db.raw.prepare("SELECT object_id, details_json FROM activity_events WHERE action = 'trash.restore.product'");
     const state = () => ({ products: products.all(), docs: docs.all(), fts: fts.all(), audit: audit.all() });
     const before = state();
+    const productDeletes: number[] = [];
     const assetDeletes: number[] = [];
     const assetWrites: string[] = [];
     const prepare = db.raw.prepare.bind(db.raw);
@@ -819,6 +826,9 @@ describe("Listing search index synchronization & app lifecycle", () => {
         const run = stmt.run.bind(stmt);
         vi.spyOn(stmt, "run").mockImplementation((...args) => {
           const result = run(...args);
+          if (isDelete && (args[0] === "product" || sql.includes("entity_type = 'product'"))) {
+            productDeletes.push(Number(result.changes));
+          }
           if (isDelete && (args[0] === "asset" || sql.includes("entity_type = 'asset'"))) {
             assetDeletes.push(Number(result.changes));
           }
@@ -836,12 +846,15 @@ describe("Listing search index synchronization & app lifecycle", () => {
       try {
         expect(restore).toThrow("product restore audit failed");
         expect(state()).toEqual(before);
+        expect(productDeletes).toEqual([4]);
       } finally {
         db.raw.exec("DROP TRIGGER fail_product_restore_audit");
       }
+      productDeletes.length = 0;
       assetDeletes.length = 0;
       assetWrites.length = 0;
       expect(restore()).toEqual({ restoredCount: 2 });
+      expect(productDeletes).toEqual([4]);
       expect(assetDeletes).toEqual([4]);
       expect(assetWrites.sort()).toEqual(["first-only", "second-only", "shared"]);
       expect(audit.all()).toEqual([{ object_id: null, details_json: '{"count":2}' }]);
@@ -856,14 +869,29 @@ describe("Listing search index synchronization & app lifecycle", () => {
           { entity_type: "product", entity_id: productId }
         ]);
       }
-      const outside = (row: Record<string, unknown>) => ["outside", "trashed", active].includes(String(row.entity_id));
+      const outside = (row: Record<string, unknown>) =>
+        ["outside", "trashed", active, "missing"].includes(String(row.entity_id)) ||
+        (row.entity_type === "asset" && row.entity_id === first);
       expect(fts.all().filter(outside)).toEqual(before.fts.filter(outside));
       expect(docs.all().filter(outside)).toEqual(before.docs.filter(outside));
+      expect(match.all("StaleProductIndex")).toEqual([]);
       expect(match.all("DuplicateSharedIndex")).toEqual([]);
       expect(fts.all().filter((row) => row.entity_type === "asset" && row.entity_id === "shared")).toHaveLength(1);
 
+      const restored = state();
+      for (const id of [first, second]) {
+        const document = restored.docs.find((row) => row.entity_type === "product" && row.entity_id === id);
+        const ftsRows = restored.fts.filter((row) => row.entity_type === "product" && row.entity_id === id);
+        expect(ftsRows).toHaveLength(1);
+        expect(document?.search_text).toBe(ftsRows[0]!.search_text);
+      }
+
       expect(restore()).toEqual({ restoredCount: 0 });
+      expect(productDeletes).toEqual([4]);
       expect(assetDeletes).toEqual([4]);
+      expect(products.all()).toEqual(restored.products);
+      expect(docs.all()).toEqual(restored.docs);
+      expect(fts.all()).toEqual(restored.fts);
       expect(assetWrites).toEqual(["first-only", "second-only", "shared"]);
     } finally {
       spy.mockRestore();

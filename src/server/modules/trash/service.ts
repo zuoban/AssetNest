@@ -13,8 +13,8 @@ import type { AppDatabase } from "../../db/database.js";
 import {
   rebuildActiveAssetSearchDocuments,
   rebuildActiveListingSearchDocuments,
-  rebuildProductLinkedAssetSearchDocuments,
-  rebuildProductSearchDocument
+  rebuildActiveProductSearchDocuments,
+  rebuildProductLinkedAssetSearchDocuments
 } from "../search/service.js";
 import { recordActivity } from "../system/activity.js";
 
@@ -220,10 +220,10 @@ export function restoreFromTrash(
         const res = stmt.run(now, id);
         if (res.changes > 0) {
           restoredIds.push(id);
-          rebuildProductSearchDocument(db, id);
         }
       }
       restoredCount = restoredIds.length;
+      rebuildActiveProductSearchDocuments(db, restoredIds);
       rebuildProductLinkedAssetSearchDocuments(db, restoredIds);
     } else {
       const stmt = db.raw.prepare(

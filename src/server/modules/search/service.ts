@@ -373,14 +373,30 @@ export function rebuildAssetSearchDocument(
   );
 }
 
+const SEARCH_IDS_FROM_JSON = "SELECT value FROM json_each(?)";
+
+function deleteFtsRowsByIds(db: AppDatabase, entityType: SearchEntityType, idsJson: string): void {
+  db.raw.prepare(
+    `DELETE FROM search_fts
+     WHERE entity_type = '${entityType}' AND entity_id IN (${SEARCH_IDS_FROM_JSON})`
+  ).run(idsJson);
+}
+
+/** Rebuild a set of active products within the caller's transaction. */
+export function rebuildActiveProductSearchDocuments(db: AppDatabase, productIds: readonly string[]): void {
+  if (productIds.length === 0) return;
+
+  deleteFtsRowsByIds(db, "product", JSON.stringify(productIds));
+  for (const productId of productIds) {
+    rebuildProductSearchDocument(db, productId, { insertOnlyFts: true });
+  }
+}
+
 /** Rebuild a set of active assets within the caller's transaction. */
 export function rebuildActiveAssetSearchDocuments(db: AppDatabase, assetIds: readonly string[]): void {
   if (assetIds.length === 0) return;
 
-  db.raw.prepare(
-    `DELETE FROM search_fts
-     WHERE entity_type = 'asset' AND entity_id IN (SELECT value FROM json_each(?))`
-  ).run(JSON.stringify(assetIds));
+  deleteFtsRowsByIds(db, "asset", JSON.stringify(assetIds));
   for (const assetId of assetIds) {
     rebuildAssetSearchDocument(db, assetId, { insertOnlyFts: true });
   }
@@ -452,12 +468,8 @@ export function rebuildActiveListingSearchDocuments(db: AppDatabase, listingIds:
   if (listingIds.length === 0) return;
 
   const idsJson = JSON.stringify(listingIds);
-  const ids = "SELECT value FROM json_each(?)";
-  db.raw.prepare(
-    `DELETE FROM search_fts
-     WHERE entity_type = 'listing' AND entity_id IN (${ids})`
-  ).run(idsJson);
-  writeListingSearchDocuments(db, `l.id IN (${ids}) AND l.deleted_at IS NULL`, idsJson);
+  deleteFtsRowsByIds(db, "listing", idsJson);
+  writeListingSearchDocuments(db, `l.id IN (${SEARCH_IDS_FROM_JSON}) AND l.deleted_at IS NULL`, idsJson);
 }
 
 function writeListingSearchDocuments(db: AppDatabase, scope: string, scopeValue: string): void {
