@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type {
   CacheClearResult,
@@ -40,17 +41,65 @@ async function verifyProviderObjectHash(
   expectedSize: number,
   signal?: AbortSignal
 ): Promise<boolean> {
+  signal?.throwIfAborted();
   try {
-    const result = await provider.get(objectKey, { signal });
-    const hash = crypto.createHash("sha256");
-    let byteCount = 0;
-    for await (const chunk of result.stream) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
-      byteCount += buf.length;
-      hash.update(buf);
+    const { stream } = await provider.get(objectKey, { signal });
+    const ignoreStreamError = () => {};
+    const detachErrorListener = () => {
+      stream.off("error", ignoreStreamError);
+      stream.off("close", detachErrorListener);
+    };
+    const emitsClose =
+      (stream as { _readableState?: { emitClose?: boolean } })._readableState?.emitClose !== false;
+    // Destruction can emit an error before iteration starts or after it exits.
+    if (!stream.closed && emitsClose) {
+      stream.on("error", ignoreStreamError);
+      stream.once("close", detachErrorListener);
+    } else {
+      stream.once("error", ignoreStreamError);
+      if (stream.closed) {
+        setImmediate(detachErrorListener);
+      }
     }
-    return byteCount === expectedSize && hash.digest("hex") === expectedSha256;
-  } catch {
+
+    const abortStream = () => {
+      if (!stream.destroyed) {
+        // Always pass an Error so async iteration wakes up even when emitClose is false.
+        const reason =
+          signal?.reason instanceof Error
+            ? signal.reason
+            : new Error("Aborted", signal?.reason !== undefined ? { cause: signal.reason } : undefined);
+        stream.destroy(reason);
+      }
+    };
+    signal?.addEventListener("abort", abortStream, { once: true });
+    try {
+      if (signal?.aborted) {
+        abortStream();
+        signal.throwIfAborted();
+      }
+      const hash = crypto.createHash("sha256");
+      let byteCount = 0;
+      for await (const chunk of stream) {
+        signal?.throwIfAborted();
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+        byteCount += buf.length;
+        if (byteCount > expectedSize) return false;
+        hash.update(buf);
+      }
+      signal?.throwIfAborted();
+      return byteCount === expectedSize && hash.digest("hex") === expectedSha256;
+    } finally {
+      signal?.removeEventListener("abort", abortStream);
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+      if (!emitsClose && stream.readableEnded && !stream.errored) {
+        setImmediate(detachErrorListener);
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted) throw err;
     return false;
   }
 }
@@ -770,12 +819,23 @@ export async function executeStorageMigrationJob(
             const sourceHash = crypto.createHash("sha256");
             let sourceBytes = 0;
 
-            const writer = fs.createWriteStream(stageFilePath);
-            sourceRes.stream.on("data", (chunk: Buffer) => {
-              sourceBytes += chunk.length;
-              sourceHash.update(chunk);
+            const inspectTransform = new Transform({
+              transform(chunk: Buffer, _encoding, callback) {
+                sourceBytes += chunk.length;
+                if (sourceBytes > expectedSize) {
+                  callback(
+                    new Error(
+                      `来源文件完整性校验失败（file=${fileRow.id}, expectedSize=${expectedSize}, actualBytes=${sourceBytes}）`
+                    )
+                  );
+                  return;
+                }
+                sourceHash.update(chunk);
+                callback(null, chunk);
+              }
             });
-            await pipeline(sourceRes.stream, writer);
+            const writer = fs.createWriteStream(stageFilePath);
+            await pipeline(sourceRes.stream, inspectTransform, writer, { signal: ctx.signal });
 
             const actualSourceSha = sourceHash.digest("hex");
             if (sourceBytes !== expectedSize || actualSourceSha !== fileRow.sha256) {
@@ -785,12 +845,25 @@ export async function executeStorageMigrationJob(
             }
 
             ctx.throwIfCancelled();
-            await targetProvider.put(fileRow.object_key, fs.createReadStream(stageFilePath), {
-              contentType: fileRow.mime_type,
-              contentLength: expectedSize,
-              sha256: fileRow.sha256,
-              signal: ctx.signal
-            });
+            const stageReadStream = fs.createReadStream(stageFilePath);
+            // Some providers can fail before attaching a reader to the stream.
+            const ignoreStageStreamError = () => {};
+            const detachStageStreamError = () => {
+              stageReadStream.off("error", ignoreStageStreamError);
+              stageReadStream.off("close", detachStageStreamError);
+            };
+            stageReadStream.on("error", ignoreStageStreamError);
+            stageReadStream.once("close", detachStageStreamError);
+            try {
+              await targetProvider.put(fileRow.object_key, stageReadStream, {
+                contentType: fileRow.mime_type,
+                contentLength: expectedSize,
+                sha256: fileRow.sha256,
+                signal: ctx.signal
+              });
+            } finally {
+              stageReadStream.destroy();
+            }
 
             const verifiedAfterPut = await verifyProviderObjectHash(
               targetProvider,
@@ -804,6 +877,7 @@ export async function executeStorageMigrationJob(
             }
           }
 
+          ctx.throwIfCancelled();
           const copiedAt = new Date().toISOString();
           db.raw
             .prepare(
@@ -814,6 +888,7 @@ export async function executeStorageMigrationJob(
             .run(copiedAt, item.id);
 
           // Short SQLite transaction to atomically switch or merge metadata
+          ctx.throwIfCancelled();
           const switchKind = db.transaction((): "switched" | "merged" => {
             const now = new Date().toISOString();
             const targetConflict = db.raw

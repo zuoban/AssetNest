@@ -3,12 +3,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { PassThrough } from "node:stream";
 import sharp from "sharp";
 import yauzl from "yauzl";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { StorageCleanupQueueResponse } from "../../src/shared/types.js";
 import { loadConfig } from "../../src/server/config/loader.js";
 import { createApp, type AppRuntime } from "../../src/server/http/app.js";
+import { JobCancelledError, type JobContext } from "../../src/server/modules/jobs/worker.js";
+import { executeStorageMigrationJob } from "../../src/server/modules/storage-ops/service.js";
 import {
   startTestS3Server,
   startTestWebDavServer,
@@ -499,6 +502,103 @@ describe("M2 API integration (S3/WebDAV, Migration, Cleanup, Offline Degradation
       headers
     });
     expect(delReferenced.statusCode).toBe(409);
+  });
+
+  it.each([
+    { name: "cancels during source staging", phase: "source" },
+    { name: "cancels during target read-back verification", phase: "readback" },
+    { name: "cancels during target read-back without close events and non-Error reason", phase: "readback-no-close" },
+    { name: "rejects an oversized source before EOF", phase: "oversized" }
+  ] as const)("migration $name", async ({ phase }) => {
+    const { runtime, config, cookie } = await bootThreeStorageApp({ startWorker: false });
+    // The migration route wakes the worker even when polling was never started.
+    await runtime.worker.stop();
+    const data = await makePng(25, 50, 75);
+    await uploadAsset(runtime, cookie, { filename: "migration.png", contentType: "image/png", data });
+    const payload = { sourceStorageId: "local", targetStorageId: "s3_main", scope: { mode: "all" } };
+    const response = await runtime.app.inject({
+      method: "POST",
+      url: "/api/v1/storage/migrations",
+      headers: { cookie, "x-assetnest-request": "1" },
+      payload
+    });
+    expect(response.statusCode).toBe(202);
+    const { job } = response.json<{ job: { id: string } }>();
+
+    const controller = new AbortController();
+    const ctx: JobContext = {
+      jobId: job.id,
+      type: "storage_migrate",
+      attempts: 1,
+      maxAttempts: 5,
+      signal: controller.signal,
+      isCancelled: () => controller.signal.aborted,
+      throwIfCancelled: () => {
+        if (controller.signal.aborted) throw new JobCancelledError();
+      },
+      updateProgress: () => {},
+      acquireLock: () => true,
+      releaseLock: () => {}
+    };
+    const { db, storageRegistry } = runtime;
+    const source = storageRegistry.require(payload.sourceStorageId);
+    const target = storageRegistry.require(payload.targetStorageId);
+    const isReadback = phase === "readback" || phase === "readback-no-close";
+    const isNoCloseReadback = phase === "readback-no-close";
+    const isOversized = phase === "oversized";
+    const stream = new PassThrough(isNoCloseReadback ? { emitClose: false } : undefined);
+    stream.write(Buffer.alloc(isOversized ? data.length + 1 : 1));
+    const get = vi.spyOn(isReadback ? target : source, "get").mockResolvedValue({ stream });
+    const put = vi.spyOn(target, "put");
+    const migration = executeStorageMigrationJob(db, config, storageRegistry, payload, ctx);
+    void migration.catch(() => {});
+
+    try {
+      if (isOversized) {
+        await vi.waitFor(() => expect(stream.destroyed).toBe(true), { timeout: 2000 });
+        await expect(migration).rejects.toThrow("来源文件完整性校验失败");
+      } else {
+        // The buffered byte must be consumed before triggering cancellation.
+        await vi.waitFor(() => expect(stream.readableDidRead).toBe(true), { timeout: 2000 });
+        expect(stream.destroyed).toBe(false);
+        const reason = phase === "readback" ? new JobCancelledError() : isNoCloseReadback ? "cancelled" : undefined;
+        controller.abort(reason);
+        expect(stream.destroyed).toBe(true);
+        if (reason instanceof JobCancelledError) {
+          // A swallowed verification error would be replaced by a new cancellation error.
+          await expect(migration).rejects.toBe(reason);
+        } else {
+          await expect(migration).rejects.toBeInstanceOf(JobCancelledError);
+        }
+        if (isReadback) {
+          await vi.waitFor(() => {
+            expect(stream.listeners("error").map((fn) => fn.name)).not.toContain("ignoreStreamError");
+            expect(stream.listeners("close").map((fn) => fn.name)).not.toContain("detachErrorListener");
+          }, { timeout: 2000 });
+          if (!isNoCloseReadback) {
+            expect(stream.closed).toBe(true);
+          }
+        }
+      }
+
+      expect(stream.writableEnded).toBe(false);
+      expect(put).toHaveBeenCalledTimes(isReadback ? 1 : 0);
+      expect(fs.readdirSync(config.uploads.tempDir).filter((name) => /^migrate-.*\.part$/.test(name))).toEqual([]);
+      expect(db.raw.prepare(`
+        SELECT files.storage_id, storage_migration_items.status
+        FROM storage_migration_items JOIN files ON files.id = storage_migration_items.file_id
+        WHERE storage_migration_items.job_id = ?
+      `).get(job.id)).toEqual({ storage_id: payload.sourceStorageId, status: isOversized ? "failed" : "pending" });
+      expect(db.raw.prepare("SELECT id FROM storage_cleanup_queue").all()).toEqual([]);
+    } finally {
+      get.mockRestore();
+      put.mockRestore();
+      controller.abort();
+      if (!stream.destroyed) {
+        stream.destroy(new Error("test cleanup"));
+      }
+      await migration.catch(() => {});
+    }
   });
 
   it("T2: executes Local -> S3 -> WebDAV -> Local migration chain with shared-file dry-run, secondary cleanup confirmation, crash/retry resume, and dedup merge", async () => {
